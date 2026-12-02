@@ -407,14 +407,16 @@ extension AppDelegate {
             guard let identity = slot.identity() else { return nil }
             return .claudeCode(source: slot.configDirectory.path, identity: identity)
         case .webSession:
-            return .claudeWeb(
-                reference: account.id,
-                organization: account.userSelectedPreferredOrganizationID ?? account.identity.organizationID)
+            return .claudeWeb(account: account)
         }
     }
 
     private func restoreServerRetry(for service: PopoverService, scope: ServerRetryScope?) {
         guard let deadline = usageAccountsController.serverRetryDeadline(for: scope) else { return }
+        applyServerRetryDeadline(deadline, for: service)
+    }
+
+    private func applyServerRetryDeadline(_ deadline: Date, for service: PopoverService) {
         var state = runtimeProviderState(for: service)
         state.serverRetryNotBefore = max(state.serverRetryNotBefore ?? deadline, deadline)
         state.nextRefreshAllowedAt = max(state.nextRefreshAllowedAt ?? deadline, deadline)
@@ -507,6 +509,15 @@ extension AppDelegate {
                     self.popoverViewModel.nextUsageRetryAt =
                         self.runtimeProviderState(for: .claude).nextRefreshAllowedAt
                     self.syncRuntimePresentation()
+                },
+                webUsageRetryDeadline: { [weak self] scope in
+                    self?.usageAccountsController.serverRetryDeadline(for: scope)
+                },
+                applyWebUsageDeferral: { [weak self] deferred in
+                    guard let self, claudeServerRetryScope()?.admitsClaudeWebUsage(at: deferred.scope) == true
+                    else { return }
+                    claudePreparedRetryScope = deferred.scope
+                    applyServerRetryDeadline(deferred.deadline, for: .claude)
                 }))
     }
 
@@ -552,12 +563,14 @@ extension AppDelegate {
 
     private func applyClaudeFailure(_ error: APIError, metadata: RuntimeProviderFetchMetadata?, syncHealth: Bool) {
         let currentScope = claudeServerRetryScope()
-        if let source = metadata?.account?.source, source.role == .web,
-            let scope = currentScope,
-            scope.claudeWebLoginFallback == ServerRetryScope.claudeWeb(reference: source.reference, organization: nil)
-        {
-            recordServerRetry(
-                error, scope: .claudeWeb(reference: source.reference, organization: source.organizationID))
+        if let source = metadata?.account?.source, source.role == .web {
+            let resolved = ServerRetryScope.claudeWeb(reference: source.reference, organization: source.organizationID)
+            if currentScope?.admitsClaudeWebUsage(at: resolved) == true {
+                recordServerRetry(error, scope: resolved)
+                if RefreshExecutionPolicy.serverRetryAfterSeconds(for: error) != nil {
+                    claudePreparedRetryScope = resolved
+                }
+            }
         } else if claudePreparedRetryScope == currentScope {
             recordServerRetry(error, scope: currentScope?.claudeWebLoginFallback ?? currentScope)
         }

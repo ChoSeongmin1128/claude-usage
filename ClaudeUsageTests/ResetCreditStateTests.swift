@@ -148,23 +148,46 @@ final class ResetCreditStateTests: XCTestCase {
         XCTAssertTrue(ResetCreditSeenStore.isNew(accountKey: b, defaults: defaults))
     }
 
+    func testReadingOneCreditGroupCannotAcknowledgeTheOtherGroups() throws {
+        let receipt = ResetCreditSeenReceipt(service: .claude, accountKey: "team", revision: 3)
+        let items: [ResetCreditSummary.Item] = [
+            .init(id: "a", serverTitle: nil, scope: .fiveHourAndWeekly, expiresAt: nil),
+            .init(id: "b", serverTitle: nil, scope: .unknown, expiresAt: nil),
+        ]
+        let summary = ResetCreditSummary(items: items, availableCount: 3)
+        let rows = ResetCreditRows.make(summary: summary)
+        XCTAssertEqual(rows.count, 3)  // Two reported scopes and one count-only group.
+        var viewed = Set(rows.map { ResetCreditVisibility.SeenRow(receipt: receipt, reading: $0.reading) })
+        XCTAssertTrue(ResetCreditVisibility.hasReadInventory(summary, receipt: receipt, viewed: viewed))
+        let missing = try XCTUnwrap(viewed.first)
+        viewed.remove(missing)
+        for other in [
+            ResetCreditSeenReceipt(service: .claude, accountKey: "home", revision: 3),
+            ResetCreditSeenReceipt(service: .claude, accountKey: "team", revision: 2),
+        ] {
+            viewed.insert(.init(receipt: other, reading: missing.reading))
+        }
+        XCTAssertFalse(ResetCreditVisibility.hasReadInventory(summary, receipt: receipt, viewed: viewed))
+    }
+
     func testOnlyFullyVisibleRowInItsOwnViewportIsAcknowledged() {
         let receipt = ResetCreditSeenReceipt(service: .codex, accountKey: "a", revision: 2)
+        let seen = ResetCreditVisibility.SeenRow(receipt: receipt, reading: .init(scope: nil, count: 1))
         let viewport = CGRect(x: 0, y: 10, width: 300, height: 100)
-        func visible(_ frame: CGRect, compact: Bool = false) -> Set<ResetCreditSeenReceipt> {
+        func visible(_ frame: CGRect, compact: Bool = false) -> Set<ResetCreditVisibility.SeenRow> {
             ResetCreditVisibility.Value(
                 viewports: [false: viewport],
                 rows: [
-                    .init(compact: compact, frame: frame, receipt: receipt)
+                    .init(compact: compact, frame: frame, seen: seen)
                 ]
-            ).visibleReceipts
+            ).visibleRows
         }
-        XCTAssertEqual(visible(CGRect(x: 0, y: 30, width: 300, height: 40)), [receipt])
+        XCTAssertEqual(visible(CGRect(x: 0, y: 30, width: 300, height: 40)), [seen])
         XCTAssertTrue(visible(CGRect(x: 0, y: 90, width: 300, height: 40)).isEmpty)
         XCTAssertTrue(visible(CGRect(x: 0, y: 130, width: 300, height: 40)).isEmpty)
         XCTAssertTrue(visible(CGRect(x: 0, y: 30, width: 0, height: 40)).isEmpty)
         XCTAssertTrue(visible(CGRect(x: 0, y: 30, width: 300, height: 40), compact: true).isEmpty)
-        XCTAssertTrue(ResetCreditVisibility.Value().visibleReceipts.isEmpty)
+        XCTAssertTrue(ResetCreditVisibility.Value().visibleRows.isEmpty)
     }
 
     func testExplicitNullExpiryMeansNoExpirationWhileMissingOrCappedDetailsStayUnknown() throws {

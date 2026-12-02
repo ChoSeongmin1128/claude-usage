@@ -617,48 +617,68 @@ final class ClaudeAccountStore: @unchecked Sendable {
     }
 
     @discardableResult
-    nonisolated func deleteAccount(id: String) -> Bool {
+    nonisolated func deleteAccount(
+        id: String, removeLocalData: (String) -> Void = { ClaudeAccountLocalData.remove(accountID: $0) }
+    ) -> Bool {
         ensureLegacyMigrationIfNeeded()
         lock.lock()
-        var state = rawState()
+        let state = rawState()
         guard let removed = state.accounts.first(where: { $0.id == id }) else {
             lock.unlock()
             return false
         }
-        state.accounts.removeAll { $0.id == id }
+        let remaining = state.accounts.filter { $0.id != id }
         let activeID: String?
         if state.activeAccountID == id {
-            activeID = state.accounts.first(where: { $0.kind == .webSession })?.id
-                ?? state.accounts.first?.id
+            activeID =
+                remaining.first(where: { $0.kind == .webSession })?.id
+                ?? remaining.first?.id
         } else {
             activeID = state.activeAccountID
         }
         var prefs = UsageAccountPreferences.load(from: defaults)
         let previousPreferences = defaults.object(forKey: UsageAccountPreferences.key)
+        let previousAccounts = defaults.object(forKey: Self.accountsDefaultsKey)
+        let previousActive = defaults.object(forKey: Self.activeAccountDefaultsKey)
+        let protectedIDs = loadStoredAccounts()?.protectedIDs ?? []
+        let expectedActive =
+            defaults.string(forKey: Self.activeAccountDefaultsKey).flatMap { current in
+                protectedIDs.contains(current) ? current : nil
+            } ?? activeID
         let removedSelection = prefs.trackedClaudeOrganizations.removeValue(forKey: id) != nil
         if removedSelection, !prefs.commit(to: defaults, intent: .user).accepted { lock.unlock(); return false }
-        guard saveRaw(accounts: state.accounts, activeAccountID: activeID) else {
+        func restoreStoredAccount() {
+            PreferencePersistenceContext.restore(previousAccounts, to: defaults, key: Self.accountsDefaultsKey)
+            PreferencePersistenceContext.restore(previousActive, to: defaults, key: Self.activeAccountDefaultsKey)
             if removedSelection {
                 PreferencePersistenceContext.restore(
                     previousPreferences, to: defaults, key: UsageAccountPreferences.key)
             }
+        }
+        // Keep the original documents for rollback. Do not touch the credential before both writes succeed.
+        guard saveRaw(accounts: remaining, activeAccountID: activeID),
+            defaults.string(forKey: Self.activeAccountDefaultsKey) == expectedActive
+        else {
+            restoreStoredAccount()
             lock.unlock()
             return false
         }
-        lock.unlock()
 
-        var deletedSessionCredential = false
         if removed.kind == .webSession {
             do {
                 try keychainVault.delete(account: ClaudeKeychainStore.accountName(for: removed.id))
-                deletedSessionCredential = true
             } catch {
+                restoreStoredAccount()
+                lock.unlock()
                 Logger.warning("Claude 브라우저 credential 삭제 실패")
+                return false
             }
         }
-        ClaudeAccountLocalData.remove(accountID: removed.id)
+        lock.unlock()
+
+        removeLocalData(removed.id)
         postAccountNotifications(activeAccountChanged: state.activeAccountID == id)
-        if deletedSessionCredential {
+        if removed.kind == .webSession {
             postSessionCredentialNotification(accountID: removed.id)
         }
         return true

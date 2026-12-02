@@ -3,23 +3,37 @@ import SwiftUI
 nonisolated enum ResetCreditVisibility {
     static let coordinateSpace = "reset-credit-popover"
 
+    struct SeenRow: Hashable, Sendable {
+        let receipt: ResetCreditSeenReceipt
+        let reading: ResetCreditRows.Reading
+    }
+
+    // A revision identifies the whole inventory. Without per-grant newness, each current group must be seen.
+    static func hasReadInventory(_ summary: ResetCreditSummary, receipt: ResetCreditSeenReceipt, viewed: Set<SeenRow>)
+        -> Bool
+    {
+        ResetCreditRows.make(summary: summary).allSatisfy {
+            viewed.contains(SeenRow(receipt: receipt, reading: $0.reading))
+        }
+    }
+
     struct Row: Equatable, Sendable {
         let compact: Bool
         let frame: CGRect
-        let receipt: ResetCreditSeenReceipt
+        let seen: SeenRow
     }
 
     struct Value: Equatable, Sendable {
         var viewports: [Bool: CGRect] = [:]
         var rows: [Row] = []
 
-        var visibleReceipts: Set<ResetCreditSeenReceipt> {
+        var visibleRows: Set<SeenRow> {
             Set(
                 rows.compactMap { row in
                     guard row.frame.width > 0, row.frame.height > 0,
                         viewports[row.compact]?.contains(row.frame) == true
                     else { return nil }
-                    return row.receipt
+                    return row.seen
                 })
         }
     }
@@ -53,6 +67,7 @@ struct ResetCreditViewport: ViewModifier {
 struct ResetCreditRowVisibility: ViewModifier {
     let compact: Bool
     let receipt: ResetCreditSeenReceipt?
+    let reading: ResetCreditRows.Reading
 
     func body(content: Content) -> some View {
         content.background {
@@ -65,7 +80,7 @@ struct ResetCreditRowVisibility: ViewModifier {
                                 ResetCreditVisibility.Row(
                                     compact: compact,
                                     frame: proxy.frame(in: .named(ResetCreditVisibility.coordinateSpace)),
-                                    receipt: $0)
+                                    seen: .init(receipt: $0, reading: reading))
                             ]
                         } ?? []))
             }

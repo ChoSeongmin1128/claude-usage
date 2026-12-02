@@ -44,30 +44,35 @@ extension AppDelegate {
         ).receipt
     }
 
-    private func isCurrentResetCreditReceipt(_ receipt: ResetCreditSeenReceipt) -> Bool {
-        guard AppSettings.shared.isProviderEnabled(receipt.service.providerKind) else { return false }
+    private func currentInventory(for receipt: ResetCreditSeenReceipt) -> ResetCreditSummary? {
+        guard AppSettings.shared.isProviderEnabled(receipt.service.providerKind) else { return nil }
         let controller = usageAccountsController
         if controller.isMultiAccount(receipt.service), let provider = controller.provider(for: receipt.service) {
             let rows = controller.comparisonPresentation(
                 provider: provider, runtime: runtimeProviderSnapshot(for: receipt.service),
                 basis: AppSettings.shared.usageValueBasis(for: receipt.service)
             ).rows
-            return rows.contains { $0.resetCreditReceipt == receipt }
+            return rows.first { $0.resetCreditReceipt == receipt }?.resetCreditSummary
         }
-        return currentResetCreditReceipt(for: receipt.service) == receipt
+        guard currentResetCreditReceipt(for: receipt.service) == receipt else { return nil }
+        // The receipt validates the count; compare visibility against the same grouped details the popover rendered.
+        return resetCreditSummary(for: receipt.service)
     }
 
-    func recordVisibleResetCredits(_ receipt: ResetCreditSeenReceipt) {
-        guard popover?.isShown == true, popoverViewModel.selectedService == receipt.service,
-            isCurrentResetCreditReceipt(receipt)
+    func recordVisibleResetCredits(_ row: ResetCreditVisibility.SeenRow) {
+        guard popover?.isShown == true, popoverViewModel.selectedService == row.receipt.service,
+            currentInventory(for: row.receipt) != nil
         else { return }
-        resetCreditViewedReceipts[receipt.accountKey] = receipt
+        viewedResetCreditRows.insert(row)
     }
 
     func markViewedResetCreditsSeen() {
-        let receipts = Array(resetCreditViewedReceipts.values)
-        resetCreditViewedReceipts.removeAll()
-        for receipt in receipts where isCurrentResetCreditReceipt(receipt) {
+        let viewed = viewedResetCreditRows
+        viewedResetCreditRows.removeAll()
+        for receipt in Set(viewed.map(\.receipt)) {
+            guard let summary = currentInventory(for: receipt),
+                ResetCreditVisibility.hasReadInventory(summary, receipt: receipt, viewed: viewed)
+            else { continue }
             ResetCreditSeenStore.markSeen(receipt)
         }
         updateMenuBar()

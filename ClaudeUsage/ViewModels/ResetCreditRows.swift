@@ -3,7 +3,14 @@ import Foundation
 /// Counts are reconciled before rendering. Details are optional and may arrive
 /// after the authoritative count or describe the previous successful lookup.
 nonisolated enum ResetCreditRows {
+    struct Reading: Hashable, Sendable {
+        let scope: ResetCreditSummary.Scope?
+        let count: Int
+    }
+
     struct Row: Equatable, Sendable {
+        var scope: ResetCreditSummary.Scope? = nil
+        var reading: Reading { Reading(scope: scope, count: count) }
         let title: String
         let count: Int
         let expiryText: String?
@@ -55,7 +62,7 @@ nonisolated enum ResetCreditRows {
                     helps ? "소진된 한도를 복구합니다" : nil,
                 ].compactMap { $0 } + Array(Set(group.compactMap(\.serverTitle))).sorted()
             return Row(
-                title: item.scope.title, count: count,
+                scope: item.scope, title: item.scope.title, count: count,
                 expiryText: hasCurrentDetails ? expiryText : summary.detailMetadata?.notice,
                 details: detail.isEmpty ? nil : detail.joined(separator: "\n"),
                 isExpiring: hasCurrentDetails

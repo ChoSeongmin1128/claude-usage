@@ -22,6 +22,8 @@ final class ClaudeRefreshController {
             (_ result: ClaudeRuntimeRefreshSuccess, _ profile: ClaudeProfileMetadata?, _ syncHealth: Bool) -> Void
         let applyFailure: (_ error: APIError, _ metadata: RuntimeProviderFetchMetadata?, _ syncHealth: Bool) -> Void
         let didReleaseRequest: () -> Void
+        var webUsageRetryDeadline: ClaudeAPIService.WebUsageRetryDeadline? = nil
+        var applyWebUsageDeferral: (ClaudeWebUsageDeferred) -> Void = { _ in }
     }
 
     private let apiService: ClaudeAPIService
@@ -49,10 +51,10 @@ final class ClaudeRefreshController {
         let revision = host.beginRequest()
         let task = Task { [weak self] in
             guard let self else { return }
-            await self.run(revision: revision, force: force, syncHealth: syncHealthAfterCompletion)
+            let mayRetry = await self.run(revision: revision, force: force, syncHealth: syncHealthAfterCompletion)
             guard self.host.releaseUnfinishedRequest(revision) else { return }
             self.host.didReleaseRequest()
-            guard !Task.isCancelled, mayRetryCredentialChange else { return }
+            guard !Task.isCancelled, mayRetryCredentialChange, mayRetry else { return }
             await self.refresh(
                 force: true, syncHealthAfterCompletion: syncHealthAfterCompletion,
                 allowWhenDisabled: allowWhenDisabled, mayRetryCredentialChange: false)?.value
@@ -61,15 +63,17 @@ final class ClaudeRefreshController {
         return task
     }
 
-    private func run(revision: UUID, force: Bool, syncHealth: Bool) async {
+    /// 공유된 서버 대기로 멈췄으면 자격 변경에 쓰는 즉시 재시도를 하지 않는다.
+    private func run(revision: UUID, force: Bool, syncHealth: Bool) async -> Bool {
         let requestAccountID = await apiService.currentActiveAccountID()
+        let requestContextRevision = await apiService.currentSessionContextRevision()
         do {
             Logger.debug("사용량 갱신 시작")
             let inputs = host.inputs()
             let result = try await ClaudeRuntimeRefresher.refresh(
                 apiService: apiService, lastOverageAttemptAt: inputs.lastOverageAttemptAt,
                 lastOverageOwnerKey: inputs.overageOwnerKey, knownIdentities: inputs.knownIdentities,
-                bypassOAuthCache: force)
+                bypassOAuthCache: force, webUsageRetryDeadline: host.webUsageRetryDeadline)
             let profile = await apiService.fetchCachedProfileMetadata()
             let responseAccountID = await apiService.currentActiveAccountID()
             let responseContextRevision = await apiService.currentSessionContextRevision()
@@ -80,25 +84,35 @@ final class ClaudeRefreshController {
                 result.credentialGeneration.map({ $0 == responseCredentialGeneration }) ?? true
             else {
                 Logger.info("Claude 계정 귀속이 다른 조회 결과 무시")
-                return
+                return true
             }
             host.applySuccess(result, profile, syncHealth)
+        } catch let deferred as ClaudeWebUsageDeferred {
+            let responseContextRevision = await apiService.currentSessionContextRevision()
+            guard !Task.isCancelled, host.currentRequest() == revision,
+                requestContextRevision == responseContextRevision
+            else { return true }
+            host.applyWebUsageDeferral(deferred)
+            return false
         } catch is CancellationError {
             Logger.debug("Claude credential 변경으로 오래된 사용량 응답 폐기")
         } catch {
             guard !Task.isCancelled else {
                 Logger.debug("Claude 사용량 갱신 취소")
-                return
+                return true
             }
             let apiError = error as? APIError ?? .unknownError(error.localizedDescription)
             Logger.error("Claude 사용량 갱신 실패: \(apiError.errorDescription ?? "")")
-            let responseAccountID = await apiService.currentActiveAccountID()
             let metadata = await apiService.currentFetchMetadataSnapshot()
-            guard !Task.isCancelled, host.currentRequest() == revision, requestAccountID == responseAccountID else {
+            let responseContextRevision = await apiService.currentSessionContextRevision()
+            guard !Task.isCancelled, host.currentRequest() == revision,
+                requestContextRevision == responseContextRevision
+            else {
                 Logger.info("Claude 계정 전환 중 도착한 이전 조회 실패 무시")
-                return
+                return true
             }
             host.applyFailure(apiError, metadata, syncHealth)
         }
+        return true
     }
 }

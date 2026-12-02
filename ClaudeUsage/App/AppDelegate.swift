@@ -22,7 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var antigravityRefreshGeneration: UInt64 = 0
     var resetFollowUpTimers: [PopoverService: Timer] = [:]
     var popoverCloseObserver: NSObjectProtocol?
-    var resetCreditViewedReceipts: [String: ResetCreditSeenReceipt] = [:]
+    var viewedResetCreditRows: Set<ResetCreditVisibility.SeenRow> = []
     let usageAccountsController = AppDelegate.makeUsageAccountsController()
     var usageAccountsObserver: NSObjectProtocol?
     var usageAccountsProviderObservation: AnyCancellable?

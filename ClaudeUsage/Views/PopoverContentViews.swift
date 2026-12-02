@@ -434,7 +434,9 @@ struct ResetCreditsView: View {
                     rows[index], isNew: rows.count == 1 && data.isNew,
                     announcesNewInventory: rows.count > 1 && index == 0 && data.isNew
                 )
-                .modifier(ResetCreditRowVisibility(compact: density.isCompact, receipt: data.receipt))
+                .modifier(
+                    ResetCreditRowVisibility(
+                        compact: density.isCompact, receipt: data.receipt, reading: rows[index].reading))
             }
         }
     }

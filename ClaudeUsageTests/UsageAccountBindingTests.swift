@@ -590,6 +590,259 @@ final class UsageAccountBindingTests: XCTestCase {
         XCTAssertFalse(controller.reconnectClaudeWebLogin(reference: "deleted"))
     }
 
+    func testComparisonChecksRetryAfterForResolvedWebOrganizationBeforeUsageRequest() async throws {
+        let suite = "FallbackOrganizationRetry." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ClaudeAccountStore(
+            defaults: defaults, keychainVault: BindingEmptyVault(), postsNotifications: false)
+        store.upsertWebSessionAccount(sessionKey: "active-fixture")
+        let key = "fallback-fixture"
+        let otherKey = "other-login-fixture"
+        let login = store.upsertWebSessionAccount(
+            sessionKey: key, identity: .init(organizationID: "old-A"), setActive: false)
+        let otherLogin = store.upsertWebSessionAccount(
+            sessionKey: otherKey, identity: .init(organizationID: "actual-B"), setActive: false)
+        let limitedUsageRequests = BindingRequestCounter()
+        let membershipRequests = BindingRequestCounter()
+        let client = session { request in
+            let isOtherLogin = request.value(forHTTPHeaderField: "Cookie") == "sessionKey=" + otherKey
+            switch request.url?.path {
+            case "/api/account":
+                membershipRequests.increment()
+                if isOtherLogin {
+                    return Self.response(
+                        request,
+                        body: #"{"uuid":"another","memberships":[{"organization":{"uuid":"actual-B"}}]}"#)
+                }
+                return Self.response(
+                    request,
+                    body:
+                        #"{"uuid":"owner","memberships":[{"organization":{"uuid":"actual-B","plan":"team"}},{"organization":{"uuid":"C"}}]}"#
+                )
+            case "/api/organizations/actual-B/usage" where !isOtherLogin:
+                limitedUsageRequests.increment()
+                let response = try XCTUnwrap(
+                    HTTPURLResponse(
+                        url: request.url!, statusCode: 429, httpVersion: nil, headerFields: ["Retry-After": "120"]))
+                return (response, Data())
+            case "/api/organizations/actual-B/usage", "/api/organizations/C/usage":
+                return Self.response(request, body: Self.claudeUsage)
+            default:
+                XCTFail("Unexpected request: \(request.url?.path ?? "")")
+                throw URLError(.badURL)
+            }
+        }
+        let keys = [login.id: key, otherLogin.id: otherKey]
+        let provider = ClaudeUsageAccountProvider(
+            store: store, keychain: .none, session: client, loadSessionKey: { keys[$0] })
+        let controller = UsageAccountsController(
+            providers: [provider], defaults: defaults, isServiceEnabled: { $0 == .claude })
+        let fallback = UsageAccountCandidate(
+            source: .init(role: .web, reference: login.id),
+            identity: .init(accountID: "owner", organizationID: "old-A"))
+        let otherOrganization = UsageAccountCandidate(
+            source: .init(role: .web, reference: login.id, organizationID: "C"),
+            identity: .init(accountID: "owner", organizationID: "C"))
+        let anotherLogin = UsageAccountCandidate(
+            source: .init(role: .web, reference: otherLogin.id, organizationID: "actual-B"),
+            identity: .init(accountID: "another", organizationID: "actual-B"))
+        controller.bindRuntimeAccount(fallback, for: .claude)
+        controller.bindRuntimeAccount(nil, for: .claude)
+        let automatic = try XCTUnwrap(controller.accounts[.claude]?.first(where: { $0.matches(fallback) }))
+        controller.setMultiAccountEnabled(true, for: .claude)
+        let firstAttempt = try await awaitComparisonState(controller, rowID: automatic.id) {
+            $0.consecutiveFailures == 1
+        }
+        let scope = ServerRetryScope.claudeWeb(reference: login.id, organization: "actual-B")
+        XCTAssertNotNil(controller.serverRetryDeadline(for: scope))
+        XCTAssertNil(controller.serverRetryDeadline(for: .claudeWeb(reference: login.id, organization: nil)))
+
+        controller.bindRuntimeAccount(otherOrganization, for: .claude)
+        controller.bindRuntimeAccount(anotherLogin, for: .claude)
+        controller.bindRuntimeAccount(nil, for: .claude)
+        let sameLogin = try XCTUnwrap(controller.accounts[.claude]?.first(where: { $0.matches(otherOrganization) }))
+        let differentLogin = try XCTUnwrap(controller.accounts[.claude]?.first(where: { $0.matches(anotherLogin) }))
+        controller.refresh(soon: automatic)
+        controller.refresh(soon: sameLogin)
+        controller.refresh(soon: differentLogin)
+        _ = try await awaitComparisonState(controller, rowID: differentLogin.id) { $0.usage != nil }
+        XCTAssertNotNil(controller.states[sameLogin.id]?.usage)
+        XCTAssertEqual(controller.states[automatic.id], firstAttempt)
+        XCTAssertEqual(limitedUsageRequests.count, 1)
+        XCTAssertEqual(membershipRequests.count, 4)
+
+        store.setActiveAccountID(login.id)
+        let fixture = try BindingAccountFixture()
+        defer { fixture.remove() }
+        let organizationsRequests = BindingRequestCounter()
+        let apiService = ClaudeAPIService(
+            accountStore: store, oauthCredentialReader: BindingOAuthReader(), sessionKeyLoader: { keys[$0] },
+            cacheStorage: .init(defaults: defaults, profileMetadataDirectory: fixture.root),
+            httpRunner: { request in
+                if request.url?.path == "/api/organizations" {
+                    organizationsRequests.increment()
+                    let organization = store.activeWebAccount()?.userSelectedPreferredOrganizationID ?? "actual-B"
+                    let body = try JSONSerialization.data(withJSONObject: [["uuid": organization]])
+                    return (body, Self.response(request, body: "").0)
+                }
+                return try await client.data(for: request)
+            })
+        let deadline = try XCTUnwrap(controller.serverRetryDeadline(for: scope))
+        let requestID = UUID()
+        var requests = 0
+        var releases = 0
+        var deferred: ClaudeWebUsageDeferred?
+        let runtimeController = ClaudeRefreshController(
+            apiService: apiService,
+            host: .init(
+                isEnabled: { true }, prepare: { _ in true },
+                beginRequest: {
+                    requests += 1; return requestID
+                }, currentRequest: { requestID },
+                releaseUnfinishedRequest: { _ in true },
+                inputs: { .init(lastOverageAttemptAt: nil, overageOwnerKey: nil, knownIdentities: [:]) },
+                applySuccess: { _, _, _ in XCTFail("A deferred lookup cannot publish usage") },
+                applyFailure: { _, _, _ in XCTFail("An existing deadline is not a new server failure") },
+                didReleaseRequest: { releases += 1 },
+                webUsageRetryDeadline: { controller.serverRetryDeadline(for: $0) },
+                applyWebUsageDeferral: { deferred = $0 }))
+        await runtimeController.refresh(force: true)?.value
+        XCTAssertEqual(deferred?.scope, scope)
+        XCTAssertEqual(deferred?.deadline, deadline)
+        XCTAssertEqual(organizationsRequests.count, 1)
+        XCTAssertEqual(limitedUsageRequests.count, 1)
+        XCTAssertEqual(requests, 1)
+        XCTAssertEqual(releases, 1)
+
+        // The real request's local cooldown is also scoped to its organization.
+        do {
+            _ = try await apiService.fetchUsageWithRetryOutcome()
+            XCTFail("Expected the fixture's actual 429")
+        } catch {
+            guard case .rateLimited(let retryAfter)? = error as? APIError else {
+                return XCTFail("Expected a usage rate limit, received \(error)")
+            }
+            XCTAssertEqual(retryAfter, 120)
+        }
+        XCTAssertEqual(limitedUsageRequests.count, 2)
+        store.updatePreferredOrganizationID("C", for: login.id)
+        let switched = try await apiService.fetchUsageWithRetryOutcome(
+            webUsageRetryDeadline: { controller.serverRetryDeadline(for: $0) })
+        XCTAssertEqual(switched.identity?.organizationID, "C")
+        XCTAssertEqual(switched.usage.fiveHour?.utilization, 42)
+
+        store.setActiveAccountID(otherLogin.id)
+        let unaffected = try await apiService.fetchUsageWithRetryOutcome(
+            webUsageRetryDeadline: { controller.serverRetryDeadline(for: $0) })
+        XCTAssertEqual(unaffected.provenance.accountID, otherLogin.id)
+        XCTAssertEqual(unaffected.usage.fiveHour?.utilization, 42)
+    }
+
+    func testRuntimeAutomaticOrganizationCanLeaveItsPreviousOrganizationsRetryDeadlineBehind() async throws {
+        let suite = "RuntimeAutomaticRetryScope." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let fixture = try BindingAccountFixture()
+        defer { fixture.remove() }
+        let store = ClaudeAccountStore(
+            defaults: defaults, keychainVault: BindingEmptyVault(), postsNotifications: false)
+        let key = "runtime-automatic-fixture"
+        let login = store.upsertWebSessionAccount(sessionKey: key, identity: .init(organizationID: "A"))
+        let organizationRequests = BindingRequestCounter()
+        let aUsageRequests = BindingRequestCounter()
+        let bUsageRequests = BindingRequestCounter()
+        let service = ClaudeAPIService(
+            accountStore: store, oauthCredentialReader: BindingOAuthReader(), sessionKeyLoader: { _ in key },
+            cacheStorage: .init(defaults: defaults, profileMetadataDirectory: fixture.root),
+            httpRunner: { request in
+                let body: String
+                switch request.url?.path {
+                case "/api/organizations":
+                    organizationRequests.increment()
+                    body = organizationRequests.count == 1 ? #"[{"uuid":"A"}]"# : #"[{"uuid":"B"}]"#
+                case "/api/account":
+                    body =
+                        organizationRequests.count == 1
+                        ? #"{"uuid":"owner","memberships":[{"organization":{"uuid":"A"}}]}"#
+                        : #"{"uuid":"owner","memberships":[{"organization":{"uuid":"B"}}]}"#
+                case "/api/organizations/A/usage":
+                    aUsageRequests.increment()
+                    body = Self.claudeUsage
+                case "/api/organizations/B/usage":
+                    bUsageRequests.increment()
+                    body = Self.claudeUsage
+                default:
+                    XCTFail("Unexpected request: \(request.url?.path ?? "")")
+                    throw URLError(.badURL)
+                }
+                let (response, data) = Self.response(request, body: body)
+                return (data, response)
+            })
+        let first = try await service.fetchUsageWithRetryOutcome()
+        XCTAssertEqual(first.identity?.organizationID, "A")
+        let controller = UsageAccountsController(providers: [], defaults: defaults, isServiceEnabled: { _ in true })
+        let oldScope = ServerRetryScope.claudeWeb(reference: login.id, organization: "A")
+        controller.recordServerRetry(120, for: oldScope)
+        let selected = try XCTUnwrap(store.activeWebAccount())
+        XCTAssertEqual(selected.identity.organizationID, "A")
+        let initialScope = ServerRetryScope.claudeWeb(account: selected)
+        XCTAssertNil(controller.serverRetryDeadline(for: initialScope))
+        let newScope = ServerRetryScope.claudeWeb(reference: login.id, organization: "B")
+        XCTAssertTrue(initialScope.admitsClaudeWebUsage(at: newScope))
+        XCTAssertFalse(oldScope.admitsClaudeWebUsage(at: newScope))
+
+        let next = try await service.fetchUsageWithRetryOutcome(
+            webUsageRetryDeadline: { controller.serverRetryDeadline(for: $0) })
+        XCTAssertEqual(next.identity?.organizationID, "B")
+        XCTAssertEqual(aUsageRequests.count, 1)
+        XCTAssertEqual(bUsageRequests.count, 1)
+        XCTAssertEqual(organizationRequests.count, 2)
+        XCTAssertNotNil(controller.serverRetryDeadline(for: oldScope))
+    }
+
+    private func awaitComparisonState(
+        _ controller: UsageAccountsController, rowID: String, matching: (UsageAccountState) -> Bool
+    ) async throws -> UsageAccountState {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while ContinuousClock.now < deadline {
+            if let state = controller.states[rowID], matching(state) { return state }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("Comparison state did not arrive")
+        throw URLError(.timedOut)
+    }
+
+    func testPreferredWebOrganizationChangedWhileReadingMembershipsPreventsUsageRequest() async throws {
+        let suite = "ChangedWebOrganization." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ClaudeAccountStore(
+            defaults: defaults, keychainVault: BindingEmptyVault(), postsNotifications: false)
+        let key = "changed-preference-fixture"
+        let login = store.upsertWebSessionAccount(sessionKey: key, preferredOrganizationID: "old-A")
+        let requests = BindingRequestCounter()
+        let client = session { request in
+            requests.increment()
+            XCTAssertEqual(request.url?.path, "/api/account")
+            store.updatePreferredOrganizationID("new-B", for: login.id)
+            return Self.response(
+                request, body: #"{"uuid":"owner","memberships":[{"organization":{"uuid":"old-A"}}]}"#)
+        }
+        let provider = ClaudeUsageAccountProvider(
+            store: store, keychain: .none, session: client, loadSessionKey: { _ in key })
+        let source = UsageAccountSource(role: .web, reference: login.id)
+        let identity = UsageAccountIdentity(accountID: "owner", organizationID: "old-A")
+        let row = UsageAccount(
+            id: UsageAccount.id(service: .claude, identity: identity, source: source),
+            service: .claude, identity: identity, sources: [source])
+        do {
+            _ = try await provider.fetchUsage(for: row, interactive: false)
+            XCTFail("A superseded preferred organization cannot start a usage request")
+        } catch { XCTAssertEqual(error as? UsageAccountFetchError, .accountChanged) }
+        XCTAssertEqual(requests.count, 1)
+    }
+
     func testExplicitWebOrganizationNeverFallsBackToAnotherMembershipOrOwner() async throws {
         for organization in ["removed", "work"] {
             let requests = BindingRequestCounter()

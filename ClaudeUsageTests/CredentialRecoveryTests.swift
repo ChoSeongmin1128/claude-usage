@@ -484,7 +484,7 @@ final class CredentialRecoveryTests: XCTestCase, @unchecked Sendable {
         }
     }
 
-    func testResetSuspendsKnownPendingRecordAndRestartDoesNotApplyIt() async throws {
+    func testResetSettlesKnownSuccessorBeforeCheckingWhetherToKeepTheAppCredential() async throws {
         let fixture = refreshFixture()
         let id = try await fixture.coordinator.beginRefresh(originalPayload: fixture.original, accountID: nil)
         try await fixture.coordinator.markRefreshStarted(id)
@@ -494,14 +494,46 @@ final class CredentialRecoveryTests: XCTestCase, @unchecked Sendable {
 
         let prepared = await fixture.coordinator.prepareForReset(timeout: .zero)
         XCTAssertTrue(prepared)
-        let suspended = try XCTUnwrap(fixture.store.loadRefresh())
-        XCTAssertFalse(suspended.automaticRecoveryAllowed)
-        XCTAssertEqual(suspended.originalPayload, fixture.original)
-        XCTAssertEqual(suspended.successorPayload, successor)
-        try fixture.appVault.deletePayload()  // Only the fake app cache is reset.
-        _ = await fixture.restarted().recoverPending()
-        XCTAssertNil(fixture.appVault.payload)
-        XCTAssertEqual(try fixture.store.loadRefresh(), suspended)
+        XCTAssertEqual(fixture.appVault.payload, successor)
+        XCTAssertNil(try fixture.store.loadRefresh())
+        let resetPlan = await AppDataResetPlan(keepsClaudeCodeTokenCopy: false)
+            .rechecked(reader: makeReader(fixture: fixture))
+        XCTAssertTrue(resetPlan.keepsClaudeCodeTokenCopy)
+
+        let restarted = fixture.restarted()
+        _ = await restarted.recoverPending()
+        XCTAssertEqual(fixture.appVault.payload, successor)
+        XCTAssertEqual(fixture.appVault.saveCount, 1)
+    }
+
+    func testResetPreparationSaveFailurePreservesAutomaticRecoveryAndAllowsRetry() async throws {
+        let fixture = refreshFixture()
+        let id = try await fixture.coordinator.beginRefresh(originalPayload: fixture.original, accountID: nil)
+        try await fixture.coordinator.markRefreshStarted(id)
+        let successor = Self.managedPayload(access: "successor", refresh: "successor-refresh", expired: false)
+        fixture.recordVault.failSuccessorWrites(1)
+        do {
+            try await fixture.coordinator.preserveSuccessor(successor, operationID: id)
+            XCTFail("the fixture must initially hold the successor in memory")
+        } catch {}
+        await fixture.coordinator.releaseRefresh(id)
+        fixture.appVault.failNextSaves(1)
+
+        let prepared = await fixture.coordinator.prepareForReset(timeout: .zero)
+        XCTAssertFalse(prepared)
+        let lease = try await fixture.coordinator.beginRead()
+        XCTAssertTrue(fixture.coordinator.isReadCurrent(lease))
+        XCTAssertEqual(fixture.appVault.payload, fixture.original)
+        let retained = try XCTUnwrap(fixture.store.loadRefresh())
+        XCTAssertTrue(retained.automaticRecoveryAllowed)
+        XCTAssertEqual(retained.phase, .successor)
+        XCTAssertEqual(retained.successorPayload, successor)
+
+        let restarted = fixture.restarted()
+        let retried = await restarted.prepareForReset(timeout: .zero)
+        XCTAssertTrue(retried)
+        XCTAssertEqual(fixture.appVault.payload, successor)
+        XCTAssertNil(try fixture.store.loadRefresh())
     }
 
     func testResetPreparationReadFailurePreservesRecordsAndReopensReadGate() async throws {
@@ -542,7 +574,7 @@ final class CredentialRecoveryTests: XCTestCase, @unchecked Sendable {
         }
     }
 
-    func testResetTimeoutSuspendsIntentAndSealsEveryLateCallbackWrite() async throws {
+    func testResetTimeoutLeavesLateRefreshRecoverableAfterRestart() async throws {
         let fixture = refreshFixture()
         let started = expectation(description: "POST held across reset")
         let http = RecoveryDeferredHTTP(started: started)
@@ -550,22 +582,36 @@ final class CredentialRecoveryTests: XCTestCase, @unchecked Sendable {
             fixture: fixture,
             refresher: ClaudeOAuthTokenRefresher(httpRunner: { try await http.run($0) }, clientIDOverride: "fixture"))
         let task = Task { try await reader.readCredential() }
-        await fulfillment(of: [started], timeout: 2)
+        let didStart = await XCTWaiter().fulfillment(of: [started], timeout: 2)
+        guard didStart == .completed else {
+            task.cancel()
+            await http.finish(body: Self.refreshResponse)
+            _ = try? await task.value
+            return XCTFail("the fake POST did not start")
+        }
+        let intent = try fixture.store.loadRefresh()
 
         let prepared = await fixture.coordinator.prepareForReset(timeout: .zero)
-        XCTAssertTrue(prepared)
-        let sealedIntent = try fixture.recordVault.loadPayload(reference: CredentialRecoveryStore.refreshReference)
-        XCTAssertFalse(try XCTUnwrap(fixture.store.loadRefresh()).automaticRecoveryAllowed)
-        try fixture.appVault.deletePayload()
+        XCTAssertFalse(prepared)
+        XCTAssertEqual(try fixture.store.loadRefresh(), intent)
+        let lease = try await fixture.coordinator.beginRead()
+        XCTAssertTrue(fixture.coordinator.isReadCurrent(lease))
+
+        fixture.appVault.failNextSaves(1)
         await http.finish(body: Self.refreshResponse)
         _ = try? await task.value
 
-        XCTAssertNil(fixture.appVault.payload)
-        XCTAssertEqual(fixture.appVault.saveCount, 0)
-        XCTAssertEqual(
-            try fixture.recordVault.loadPayload(reference: CredentialRecoveryStore.refreshReference), sealedIntent)
-        let status = await fixture.coordinator.status(provider: .claude)
-        XCTAssertEqual(status, .closing)
+        let retained = try XCTUnwrap(fixture.store.loadRefresh())
+        XCTAssertTrue(retained.automaticRecoveryAllowed)
+        XCTAssertEqual(retained.phase, .successor)
+        XCTAssertNotNil(retained.successorPayload)
+        XCTAssertEqual(fixture.appVault.payload, fixture.original)
+
+        let restarted = fixture.restarted()
+        let recovered = await restarted.recoverPending()
+        XCTAssertTrue(recovered.didRecover)
+        XCTAssertEqual(fixture.appVault.payload, retained.successorPayload)
+        XCTAssertNil(try fixture.store.loadRefresh())
     }
 
     func testNormalClosingDrainsPOSTPreservesSuccessorAndDoesNotApplyActiveVault() async throws {

@@ -89,7 +89,7 @@ final class PopoverViewModel: ObservableObject {
 
     @Published var resetCreditReceipts: [PopoverService: ResetCreditSeenReceipt] = [:]
     @Published var resetCreditNewness: [PopoverService: Bool] = [:]
-    var onResetCreditVisible: ((ResetCreditSeenReceipt) -> Void)?
+    var onResetCreditVisible: ((ResetCreditVisibility.SeenRow) -> Void)?
 
     var onRefreshService: ((PopoverService) -> Void)?
     var onOpenSettingsDestination: ((SettingsDestination) -> Void)?

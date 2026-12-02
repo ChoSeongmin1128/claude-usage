@@ -668,7 +668,7 @@ final class PopoverResizeTests: XCTestCase {
                 try withNativePopover(service: .claude, compact: compact) { _, coordinator, host, _ in
                     let receipt = ResetCreditSeenReceipt(service: .claude, accountKey: "fixture", revision: 1)
                     var seen: Set<ResetCreditSeenReceipt> = []
-                    coordinator.viewModel.onResetCreditVisible = { seen.insert($0) }
+                    coordinator.viewModel.onResetCreditVisible = { seen.insert($0.receipt) }
                     coordinator.viewModel.resetCreditReceipts = [.claude: receipt]
                     coordinator.viewModel.update(snapshots: [
                         claudeScrollSnapshot(modelCount: modelCount, resetGrant: true)

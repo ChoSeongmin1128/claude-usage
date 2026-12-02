@@ -214,17 +214,35 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
         }
     }
 
-    func usageOrganization(for source: UsageAccountSource) -> String? {
-        let stored = store.accounts().first { $0.id == source.reference }
-        return source.organizationID ?? stored?.userSelectedPreferredOrganizationID ?? stored?.identity.organizationID
+    func explicitUsageOrganization(for source: UsageAccountSource) -> String? {
+        source.organizationID
+            ?? store.accounts().first { $0.id == source.reference }?.userSelectedPreferredOrganizationID
+    }
+
+    private func usageOrganization(for source: UsageAccountSource) -> String? {
+        explicitUsageOrganization(for: source)
+            ?? store.accounts().first { $0.id == source.reference }?.identity.organizationID
     }
 
     func fetchUsage(for account: UsageAccount, interactive: Bool) async throws -> UsageAccountFetchResult {
+        try await fetchUsage(for: account, interactive: interactive, beforeWebUsageRequest: { _ in })
+    }
+
+    func fetchUsage(
+        for account: UsageAccount, interactive: Bool,
+        beforeWebUsageRequest: @escaping @MainActor @Sendable (String) throws -> Void
+    ) async throws -> UsageAccountFetchResult {
         if let web = account.source(.web) {
             guard let sessionKey = loadSessionKey(web.reference) else {
                 throw UsageAccountFetchError.loginExpired
             }
             let organization = usageOrganization(for: web)
+            let explicitOrganization = explicitUsageOrganization(for: web)
+            if let explicitOrganization, let capturedOrganization = account.identity.organizationID,
+                explicitOrganization != capturedOrganization
+            {
+                throw UsageAccountFetchError.accountChanged
+            }
             let stored = store.accounts().first { $0.id == web.reference }
             let requiredOwner =
                 web.organizationID == nil
@@ -233,11 +251,22 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
             let result = try await ClaudeWebUsageFetcher.fetch(
                 sessionKey: sessionKey, organizationID: organization, requiredOwner: requiredOwner,
                 verifiedSessionOwner: store.verifiedWebIdentity(for: web.reference, sessionKey: sessionKey),
-                session: session, reportsRateLimitOrganization: true)
+                session: session, reportsRateLimitOrganization: true,
+                allowsOrganizationFallback: explicitOrganization == nil,
+                beforeUsageRequest: { [weak self] resolvedOrganization in
+                    guard let self else { throw CancellationError() }
+                    try await self.authorizeWebUsage(
+                        for: web, sessionKey: sessionKey, organization: organization,
+                        explicitOrganization: explicitOrganization, resolvedOrganization: resolvedOrganization,
+                        authorize: beforeWebUsageRequest)
+                })
             let binding = UsageAccountFetchBinding(
                 account: .init(source: web, identity: result.identity),
                 credentialRevision: try UsageAccountCredentialRevision.web(
                     sessionKey: sessionKey, organizationID: organization))
+            guard explicitUsageOrganization(for: web) == explicitOrganization else {
+                throw UsageAccountFetchError.accountChanged
+            }
             try await validateFetchBinding(binding)
             return UsageAccountFetchResult(
                 usage: UsageAccountUsage(claude: result.usage), binding: binding, displayPayload: .claude(result.usage),
@@ -280,6 +309,19 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
             binding: .init(
                 account: .init(source: source, identity: result.identity),
                 credentialRevision: result.credentialRevision), displayPayload: .claude(result.usage))
+    }
+
+    private func authorizeWebUsage(
+        for source: UsageAccountSource, sessionKey: String, organization: String?, explicitOrganization: String?,
+        resolvedOrganization: String, authorize: @MainActor @Sendable (String) throws -> Void
+    ) throws {
+        try Task.checkCancellation()
+        guard store.accounts().contains(where: { $0.id == source.reference }),
+            loadSessionKey(source.reference) == sessionKey,
+            usageOrganization(for: source) == organization,
+            explicitUsageOrganization(for: source) == explicitOrganization
+        else { throw UsageAccountFetchError.accountChanged }
+        try authorize(resolvedOrganization)
     }
 
     func validateFetchBinding(_ binding: UsageAccountFetchBinding) async throws {

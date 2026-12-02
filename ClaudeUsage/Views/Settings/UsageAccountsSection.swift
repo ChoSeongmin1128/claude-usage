@@ -16,8 +16,8 @@ struct UsageAccountsSection: View {
     @State private var reconnectFailed = false
     @State private var isAdding = false
     @State private var deletingWebLogin: ClaudeWebLoginOption?
-    @State private var deletingManagedLogin: UsageAccount?
-    @State private var managedLoginDeleteFailed = false
+    @State private var deletingManagedLogin: UsageAccountsController.ManagedLoginDeletion?
+    @State private var managedLoginDeleteError: String?
     @State private var renaming: UsageAccount?
     @State private var newName = ""
     @State private var switching: SwitchRequest?
@@ -57,6 +57,17 @@ struct UsageAccountsSection: View {
                         .font(AppDesign.Typography.caption).foregroundStyle(.orange)
                     Spacer()
                     Button("확인") { controller.dismissRevertNotice(service) }.controlSize(.small)
+                }
+            }
+            if let locations = controller.managedLoginRecoveryLocations[service], !locations.isEmpty {
+                Text("원래 위치로 돌려놓지 못한 로그인 폴더가 보존되어 있습니다.")
+                    .font(AppDesign.Typography.caption).foregroundStyle(.orange)
+                ForEach(locations, id: \.self) { location in
+                    Button("Finder에서 보기") {
+                        NSWorkspace.shared.activateFileViewerSelecting([location])
+                    }
+                    .controlSize(.small)
+                    .help(location.path)
                 }
             }
             if let message = controller.preferenceSaveError {
@@ -124,18 +135,37 @@ struct UsageAccountsSection: View {
             "로그인 폴더를 휴지통으로 옮길까요?",
             isPresented: Binding(get: { deletingManagedLogin != nil }, set: { if !$0 { deletingManagedLogin = nil } }),
             presenting: deletingManagedLogin
-        ) { account in
+        ) { request in
             Button("휴지통으로 옮기기", role: .destructive) {
-                managedLoginDeleteFailed = !controller.deleteManagedLogin(account)
                 deletingManagedLogin = nil
+                switch controller.deleteManagedLogin(request) {
+                case .deleted: break
+                case .changed:
+                    managedLoginDeleteError = "로그인 또는 폴더가 바뀌었습니다. 목록에서 다시 확인해 주세요."
+                case .failed:
+                    managedLoginDeleteError = "로그인 폴더를 옮기지 못했습니다. 목록에서 다시 시도할 수 있습니다."
+                case .partial(let moved, let remaining):
+                    managedLoginDeleteError = "폴더 \(moved)개를 옮겼습니다. 남은 \(remaining)개는 목록에서 다시 확인해 주세요."
+                case .retained(let recovery, let moved):
+                    let movedMessage = moved == 0 ? "" : "폴더 \(moved)개를 휴지통으로 옮겼습니다.\n"
+                    managedLoginDeleteError =
+                        movedMessage
+                        + "원래 위치로 돌려놓지 못한 폴더가 아래에 보존되어 있습니다.\n\(recovery.path)"
+                }
             }
             Button("취소", role: .cancel) { deletingManagedLogin = nil }
-        } message: { account in
-            let paths = controller.managedFolders(of: account).map(\.path).joined(separator: "\n")
-            Text("\(controller.displayName(for: account))의 앱 관리 로그인 폴더를 휴지통으로 옮깁니다.\n\(paths)")
+        } message: { request in
+            let paths = request.folders.map(\.path).joined(separator: "\n")
+            Text("\(request.name)의 앱 관리 로그인 폴더를 휴지통으로 옮깁니다.\n\(paths)")
         }
-        .alert("로그인 폴더를 옮기지 못했습니다", isPresented: $managedLoginDeleteFailed) {
-            Button("확인") { managedLoginDeleteFailed = false }
+        .alert(
+            "로그인 폴더 옮기기",
+            isPresented: Binding(
+                get: { managedLoginDeleteError != nil }, set: { if !$0 { managedLoginDeleteError = nil } })
+        ) {
+            Button("확인") { managedLoginDeleteError = nil }
+        } message: {
+            Text(managedLoginDeleteError ?? "")
         }
         .alert("이름 바꾸기", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("이름", text: $newName)
@@ -185,7 +215,7 @@ struct UsageAccountsSection: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if let reconnect = controller.reconnectTarget, reconnect.id == account.id,
-                    reconnect.sources.allSatisfy({ $0.role != .web }), let provider = controller.provider(for: service)
+                    account.sources.allSatisfy({ $0.role != .web }), let provider = controller.provider(for: service)
                 {
                     Text("터미널에서 해당 폴더의 로그인을 갱신한 뒤 다시 확인하세요.")
                         .font(AppDesign.Typography.caption).foregroundStyle(AppDesign.Text.secondary)
@@ -199,7 +229,7 @@ struct UsageAccountsSection: View {
                         if controller.isMenuBarSelected(account) {
                             refreshMenuBarUsage?()
                         } else {
-                            controller.refresh(soon: account)
+                            controller.recheckCLILogin(account)
                         }
                     }.controlSize(.small)
                 }
@@ -277,7 +307,14 @@ struct UsageAccountsSection: View {
         }
         if !controller.managedFolders(of: account).isEmpty {
             Divider()
-            Button("앱에서 추가한 로그인 지우기", role: .destructive) { deletingManagedLogin = account }
+            Button("앱에서 추가한 로그인 지우기", role: .destructive) {
+                if let request = controller.prepareManagedLoginDeletion(account) {
+                    deletingManagedLogin = request
+                } else {
+                    controller.rediscover()
+                    managedLoginDeleteError = "로그인 폴더의 소유자를 확인하지 못했습니다. 목록에서 다시 확인해 주세요."
+                }
+            }
         }
         if let first = logins.first {
             Divider()
