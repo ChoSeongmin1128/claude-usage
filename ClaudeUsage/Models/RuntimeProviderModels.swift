@@ -466,13 +466,14 @@ struct RuntimeProviderSnapshot {
 
     var isStaleRecoverable: Bool { displayPayload != nil && lastAttemptState == .temporaryFailure }
     var freshness: RuntimeProviderFreshness {
-        if cachedAccountObservation == .stale, displayPayload != nil { return .stale }
+        if displayPayload != nil,
+            cachedAccountObservation == .stale
+                || StaleDataPolicy.showsPreviousValue(afterConsecutiveFailures: consecutiveFailures)
+        {
+            return .stale
+        }
         if isLoading { return .loading }
-        guard displayPayload != nil else { return .unavailable }
-        guard lastAttemptError != nil,
-            StaleDataPolicy.showsPreviousValue(afterConsecutiveFailures: consecutiveFailures)
-        else { return .fresh }
-        return .stale
+        return displayPayload == nil ? .unavailable : .fresh
     }
 
     var fetchState: RuntimeProviderFetchState {
@@ -556,10 +557,7 @@ struct RuntimeProviderActivationState: Sendable {
 
 extension RuntimeProviderSnapshot {
     func quotaAvailability(now: Date = Date()) -> QuotaAvailability {
-        let isPreviousReading =
-            freshness == .stale
-            || StaleDataPolicy.showsPreviousValue(afterConsecutiveFailures: consecutiveFailures)
-        let current = !isPreviousReading && !hasAuthError && hasCredential && error?.isDefinitiveAuthFailure != true
+        let current = freshness != .stale && !hasAuthError && hasCredential && error?.isDefinitiveAuthFailure != true
         let paid =
             !claudeOverageIsStale
             && claudeOverage.map { overage in

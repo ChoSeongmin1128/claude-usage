@@ -26,6 +26,20 @@ final class NotificationManagerTests: XCTestCase {
         try await super.tearDown()
     }
 
+    func testDisablingAServiceResetsItsNotificationBaselineWithoutAUsageSample() {
+        let settings = AppSettings.shared
+        settings.setProviderEnabled(true, for: .claude)
+        checkClaude(percentage: 89, resetAt: nil)
+        settings.setProviderEnabled(false, for: .claude)
+        checkClaude(percentage: 89, resetAt: nil)  // A disabled service can still validate a login.
+        XCTAssertFalse(manager.hasIdentifiedAccount(for: .claude))
+        settings.setProviderEnabled(true, for: .claude)
+        checkClaude(percentage: 91, resetAt: nil)
+        XCTAssertTrue(deliverer.delivered.isEmpty)
+        checkClaude(percentage: 96, resetAt: nil)
+        XCTAssertEqual(deliverer.delivered.count, 1)
+    }
+
     func testReenabledSettingsAndTargetsStartFromNextMeasuredValue() throws {
         let settings = AppSettings.shared
         checkClaude(percentage: 89, resetAt: nil)
@@ -741,6 +755,7 @@ final class NotificationManagerTests: XCTestCase {
 
     private func configureNotifications() {
         let settings = AppSettings.shared
+        for service in PopoverService.allCases { settings.setProviderEnabled(true, for: service.providerKind) }
         settings.notificationTargets = .init()
         settings.notificationsEnabled = true
         settings.claudeAlertEnabled = true

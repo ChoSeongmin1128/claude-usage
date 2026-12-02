@@ -1,3 +1,4 @@
+import Darwin
 import XCTest
 @testable import ClaudeUsage
 
@@ -613,6 +614,91 @@ final class UsageAccountsControllerTests: XCTestCase {
         await sut.discoverAndWait()
     }
 
+    func testManagedDeletionRejectsChangedOwnerBeforeDiscoveryAndAfterNewOwnerIsListed() async throws {
+        let root = URL(fileURLWithPath: "/fixture/managed", isDirectory: true)
+        let path = root.appendingPathComponent("shared").path
+        let provider = FakeAccountProvider(service: .codex, accounts: [(path, .directory)])
+        provider.managedDirectoryRoot = root
+        provider.identities[path] = .init(accountID: "first", organizationID: "workspace")
+        let sut = controller([provider])
+        await sut.discoverAndWait()
+        let account = try XCTUnwrap(sut.accounts[.codex]?.first)
+        let confirmation = try XCTUnwrap(sut.prepareManagedLoginDeletion(account))
+
+        provider.identities[path] = .init(accountID: "second", organizationID: "workspace")
+        XCTAssertEqual(sut.deleteManagedLogin(confirmation) { _ in XCTFail("Moved replacement") }, .changed)
+        await sut.discoverAndWait()
+        XCTAssertEqual(sut.accounts[.codex]?.first?.identity.accountID, "second")
+        XCTAssertEqual(sut.deleteManagedLogin(confirmation) { _ in XCTFail("Moved replacement") }, .changed)
+        await sut.discoverAndWait()
+    }
+
+    func testManagedDeletionRejectsSameOwnerWithNewRevisionAndNewSource() async throws {
+        let root = URL(fileURLWithPath: "/fixture/managed", isDirectory: true)
+        let path = root.appendingPathComponent("first").path
+        let extra = root.appendingPathComponent("additional").path
+        let provider = FakeAccountProvider(service: .codex, accounts: [(path, .directory)])
+        provider.managedDirectoryRoot = root
+        provider.identities[path] = .init(accountID: "owner", organizationID: "workspace")
+        let sut = controller([provider])
+        await sut.discoverAndWait()
+        let account = try XCTUnwrap(sut.accounts[.codex]?.first)
+        let confirmation = try XCTUnwrap(sut.prepareManagedLoginDeletion(account))
+
+        provider.managedRevisions[path] = "changed"
+        XCTAssertEqual(sut.deleteManagedLogin(confirmation) { _ in XCTFail("Moved updated folder") }, .changed)
+        await sut.discoverAndWait()
+        let current = try XCTUnwrap(sut.accounts[.codex]?.first)
+        let updatedConfirmation = try XCTUnwrap(sut.prepareManagedLoginDeletion(current))
+        provider.identities[extra] = provider.identities[path]
+        provider.accountRoles.append((extra, .directory))
+        await sut.discoverAndWait()
+        XCTAssertEqual(sut.deleteManagedLogin(updatedConfirmation) { _ in XCTFail("Moved changed sources") }, .changed)
+        await sut.discoverAndWait()
+    }
+
+    func testManagedDeletionPartialFailureUpdatesListAndInvalidatesOnlyAffectedObservation() async throws {
+        let root = URL(fileURLWithPath: "/fixture/managed", isDirectory: true)
+        let paths = ["first", "second"].map { root.appendingPathComponent($0).path }
+        let other = "/fixture/external"
+        let provider = FakeAccountProvider(
+            service: .codex, accounts: (paths + [other]).map { ($0, .directory) })
+        provider.managedDirectoryRoot = root
+        let owner = UsageAccountIdentity(accountID: "owner", organizationID: "workspace")
+        provider.identities = Dictionary(uniqueKeysWithValues: paths.map { ($0, owner) })
+        provider.identities[other] = .init(accountID: "other", organizationID: "workspace")
+        let sut = controller([provider])
+        await sut.discoverAndWait()
+        let account = try XCTUnwrap(sut.accounts[.codex]?.first(where: { $0.identity == owner }))
+        let unrelated = try XCTUnwrap(sut.accounts[.codex]?.first(where: { $0.id != account.id }))
+        let confirmation = try XCTUnwrap(sut.prepareManagedLoginDeletion(account))
+        sut.setMultiAccountEnabled(true, for: .codex)
+        try await waitUntil { sut.states[account.id]?.usage != nil && sut.states[unrelated.id]?.usage != nil }
+        let before = provider.discoveries
+
+        let result = sut.deleteManagedLogin(confirmation) { folder in
+            guard folder.path == paths[0] else { throw CocoaError(.fileWriteNoPermission) }
+            provider.accountRoles.removeAll { $0.0 == folder.path }
+        }
+        XCTAssertEqual(result, .partial(moved: 1, remaining: 1))
+        XCTAssertNil(sut.states[account.id])
+        XCTAssertNotNil(sut.states[unrelated.id]?.usage)
+        XCTAssertEqual(
+            sut.accounts[.codex]?.first(where: { $0.id == account.id })?.sources.map(\.reference), [paths[1]])
+        try await waitUntil { provider.discoveries > before }
+
+        let remaining = try XCTUnwrap(sut.accounts[.codex]?.first(where: { $0.id == account.id }))
+        let retry = try XCTUnwrap(sut.prepareManagedLoginDeletion(remaining))
+        XCTAssertEqual(
+            sut.deleteManagedLogin(retry) { folder in
+                XCTAssertEqual(folder.path, paths[1])
+                provider.accountRoles.removeAll { $0.0 == folder.path }
+            }, .deleted)
+        await sut.discoverAndWait()
+        XCTAssertEqual(sut.accounts[.codex]?.map(\.id), [unrelated.id])
+        XCTAssertNotNil(sut.states[unrelated.id]?.usage)
+    }
+
     func testDisabledServiceIsNotDiscoveredOrFetched() async {
         let codex = FakeAccountProvider(service: .codex, accounts: [("live", .defaultLogin), ("other", .directory)])
         let sut = controller([codex], enabled: [])
@@ -714,6 +800,47 @@ final class UsageAccountsControllerTests: XCTestCase {
         sut.recordServerRetry(180, for: .claudeWeb(reference: "web-a", organization: nil))
         XCTAssertNotNil(sut.serverRetryDeadline(for: .claudeWeb(reference: "web-a", organization: "B")))
         XCTAssertNil(sut.serverRetryDeadline(for: .claudeWeb(reference: "another-login", organization: "A")))
+    }
+
+    func testExplicitCLIRecheckReadsOnlyItsRowWhileComparisonIsDisabled() async throws {
+        let provider = FakeAccountProvider(
+            service: .codex, accounts: [("live", .defaultLogin), ("first", .directory), ("second", .directory)])
+        let sut = controller([provider])
+        await sut.discoverAndWait()
+        let first = try XCTUnwrap(sut.accounts[.codex]?.first { $0.source(.directory)?.reference == "first" })
+        let second = try XCTUnwrap(sut.accounts[.codex]?.first { $0.source(.directory)?.reference == "second" })
+        XCTAssertFalse(sut.isMultiAccountEnabled(.codex))
+        sut.requestReconnect(service: .codex, accountID: first.id)
+        sut.recheckCLILogin(first)
+        sut.recheckCLILogin(first)
+        sut.refreshIfNeeded()
+        sut.refreshIfNeeded(force: true)
+        try await waitUntil { sut.states[first.id]?.fetchedAt != nil }
+
+        XCTAssertEqual(provider.fetches, ["first"])
+        XCTAssertNil(sut.states[second.id])
+        XCTAssertFalse(sut.isMultiAccountEnabled(.codex))
+    }
+
+    func testCLIRecheckWhileDisablingComparisonSurvivesAQueuedPeriodicRead() async throws {
+        let provider = FakeAccountProvider(
+            service: .codex, accounts: [("live", .defaultLogin), ("first", .directory), ("second", .directory)])
+        let sut = controller([provider])
+        let gate = UsageAccountFetchGate()
+        provider.beforeFetch = { reference in
+            if reference == "first" { await gate.wait() }
+        }
+        await sut.discoverAndWait()
+        let second = try XCTUnwrap(sut.accounts[.codex]?.first { $0.source(.directory)?.reference == "second" })
+        sut.setMultiAccountEnabled(true, for: .codex)
+        try await waitUntil { provider.fetches == ["first"] }
+        sut.setMultiAccountEnabled(false, for: .codex)
+        sut.recheckCLILogin(second)
+        await gate.resume()
+        try await waitUntil { sut.states[second.id]?.fetchedAt != nil }
+
+        XCTAssertEqual(provider.fetches, ["first", "second"])
+        XCTAssertFalse(sut.isMultiAccountEnabled(.codex))
     }
 
     func testRetryAfterBlocksBulkPermissionAndSingleAccountRecheck() async throws {
@@ -910,6 +1037,15 @@ final class FakeAccountProvider: UsageAccountProvider, UsageAccountMenuBarPolicy
     let configDirectoryVariable = "FAKE_HOME"
     let addMethods: [UsageAccountAddMethod] = [.folder]
     var managedDirectoryRoot: URL?
+    var managedRevisions: [String: String] = [:]
+
+    func managedLoginRevision(at folder: URL) -> ManagedLoginRevision? {
+        guard accountRoles.contains(where: { $0.0 == folder.path }), let identity = identities[folder.path] else {
+            return nil
+        }
+        return ManagedLoginRevision(identity: identity, revision: managedRevisions[folder.path] ?? "original")
+    }
+
     var menuBar: (any UsageAccountMenuBarPolicy)? { hasMenuBar ? self : nil }
 
     private let hasMenuBar: Bool
@@ -1014,7 +1150,11 @@ final class UsageAccountSourceTests: XCTestCase {
     private var home: URL!
 
     override func setUpWithError() throws {
-        home = FileManager.default.temporaryDirectory.appendingPathComponent("accounts-\(UUID().uuidString)")
+        // Foundation keeps macOS's /var alias even after resolvingSymlinksInPath().
+        let temporaryDirectory = try XCTUnwrap(realpath(FileManager.default.temporaryDirectory.path, nil))
+        defer { free(temporaryDirectory) }
+        home = URL(fileURLWithPath: String(cString: temporaryDirectory), isDirectory: true)
+            .appendingPathComponent("accounts-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
     }
 
@@ -1024,6 +1164,128 @@ final class UsageAccountSourceTests: XCTestCase {
         let url = home.appendingPathComponent(path)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try JSONSerialization.data(withJSONObject: object).write(to: url)
+    }
+
+    func testManagedCodexRevisionPinsCredentialContentsAndFileIdentity() throws {
+        let root = home.appendingPathComponent("managed", isDirectory: true)
+        let folder = root.appendingPathComponent("owner", isDirectory: true)
+        let auth = CodexHomeAccount.authFile(in: folder)
+        try write(
+            ["tokens": ["access_token": "fixture-token", "account_id": "workspace"]], to: "managed/owner/auth.json")
+        let original = try XCTUnwrap(CodexHomeAccount.managedLoginRevision(home: folder, root: root))
+        XCTAssertEqual(original.identity.organizationID, "workspace")
+
+        let data = try Data(contentsOf: auth)
+        try data.write(to: auth, options: .atomic)
+        let replacement = try XCTUnwrap(CodexHomeAccount.managedLoginRevision(home: folder, root: root))
+        XCTAssertNotEqual(replacement.revision, original.revision)
+        XCTAssertEqual(replacement.identity, original.identity)
+
+        try write(
+            ["tokens": ["access_token": "updated-token", "account_id": "workspace"]], to: "managed/owner/auth.json")
+        XCTAssertNotEqual(
+            CodexHomeAccount.managedLoginRevision(home: folder, root: root)?.revision, replacement.revision)
+        let link = root.appendingPathComponent("linked", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: folder)
+        XCTAssertNil(CodexHomeAccount.managedLoginRevision(home: link, root: root))
+    }
+
+    func testManagedCodexDeletionRejectsSymlinkedStorageAncestor() throws {
+        try write(
+            ["tokens": ["access_token": "fixture", "account_id": "workspace"]], to: "external/root/owner/auth.json")
+        let external = home.appendingPathComponent("external", isDirectory: true)
+        let link = home.appendingPathComponent("channel", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: external)
+        let root = link.appendingPathComponent("root", isDirectory: true)
+        let folder = root.appendingPathComponent("owner", isDirectory: true)
+        let realRoot = external.appendingPathComponent("root", isDirectory: true)
+        let revision = try XCTUnwrap(
+            CodexHomeAccount.managedLoginRevision(
+                home: realRoot.appendingPathComponent("owner", isDirectory: true), root: realRoot))
+
+        XCTAssertNil(CodexHomeAccount.managedLoginRevision(home: folder, root: root))
+        XCTAssertEqual(
+            CodexHomeAccount.trashManagedLogin(
+                home: folder, root: root, expected: revision,
+                trash: { _ in
+                    XCTFail("An external folder must never be sent to Trash")
+                }), .changed)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: CodexHomeAccount.authFile(in: folder).path))
+    }
+
+    func testManagedCodexDeletionRestoresReplacementCapturedAfterLastCheck() throws {
+        try write(["tokens": ["access_token": "original", "account_id": "first"]], to: "root/owner/auth.json")
+        try write(["tokens": ["access_token": "replacement", "account_id": "second"]], to: "replacement/auth.json")
+        let root = home.appendingPathComponent("root", isDirectory: true)
+        let folder = root.appendingPathComponent("owner", isDirectory: true)
+        let held = home.appendingPathComponent("held", isDirectory: true)
+        let replacement = home.appendingPathComponent("replacement", isDirectory: true)
+        let revision = try XCTUnwrap(CodexHomeAccount.managedLoginRevision(home: folder, root: root))
+
+        let result = CodexHomeAccount.trashManagedLogin(
+            home: folder, root: root, expected: revision,
+            beforeCapture: {
+                try FileManager.default.moveItem(at: folder, to: held)
+                try FileManager.default.moveItem(at: replacement, to: folder)
+            },
+            trash: { _ in XCTFail("A replacement must never be sent to Trash") })
+
+        XCTAssertEqual(result, .changed)
+        XCTAssertEqual(CodexHomeAccount.identity(home: folder)?.organizationID, "second")
+        XCTAssertEqual(CodexHomeAccount.identity(home: held)?.organizationID, "first")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["owner"])
+    }
+
+    func testManagedCodexRestartRestoresAnInterruptedMoveWhenOriginalSlotIsFree() throws {
+        let (root, folder, staged) = try stageInterruptedCodexLogin()
+        let newLogin = home.appendingPathComponent("new-login", isDirectory: true)
+        try FileManager.default.moveItem(at: folder, to: newLogin)
+
+        XCTAssertEqual(CodexHomeAccount.recoverManagedLoginMoves(root: root), [])
+        XCTAssertEqual(CodexHomeAccount.identity(home: folder)?.organizationID, "first")
+        XCTAssertEqual(CodexHomeAccount.identity(home: newLogin)?.organizationID, "second")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staged.deletingLastPathComponent().path))
+    }
+
+    func testManagedCodexRestartPreservesBothLoginsWhenOriginalSlotIsOccupied() throws {
+        let (root, folder, staged) = try stageInterruptedCodexLogin()
+
+        XCTAssertEqual(CodexHomeAccount.recoverManagedLoginMoves(root: root).map(\.path), [staged.path])
+        XCTAssertEqual(CodexHomeAccount.identity(home: folder)?.organizationID, "second")
+        XCTAssertEqual(CodexHomeAccount.identity(home: staged)?.organizationID, "first")
+    }
+
+    func testManagedCodexRestartIgnoresAnUnmarkedStagingDirectory() throws {
+        let stagingName = ".pending-trash-\(UUID().uuidString)"
+        try write(
+            ["tokens": ["access_token": "unmarked", "account_id": "other"]], to: "root/\(stagingName)/owner/auth.json")
+        let root = home.appendingPathComponent("root", isDirectory: true)
+
+        XCTAssertEqual(CodexHomeAccount.recoverManagedLoginMoves(root: root), [])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("owner").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(stagingName).path))
+    }
+
+    private func stageInterruptedCodexLogin() throws -> (root: URL, folder: URL, staged: URL) {
+        try write(["tokens": ["access_token": "original", "account_id": "first"]], to: "root/owner/auth.json")
+        let root = home.appendingPathComponent("root", isDirectory: true)
+        let folder = root.appendingPathComponent("owner", isDirectory: true)
+        let revision = try XCTUnwrap(CodexHomeAccount.managedLoginRevision(home: folder, root: root))
+
+        let result = CodexHomeAccount.trashManagedLogin(
+            home: folder, root: root, expected: revision,
+            trash: { staged in
+                XCTAssertNotEqual(staged, folder)
+                XCTAssertEqual(CodexHomeAccount.identity(home: staged)?.organizationID, "first")
+                try self.write(["tokens": ["access_token": "new", "account_id": "second"]], to: "root/owner/auth.json")
+                throw CocoaError(.fileWriteNoPermission)
+            })
+
+        let recovery: URL? = if case .retained(let location) = result { location } else { nil }
+        let staged = try XCTUnwrap(recovery, "Missing the login recovery location")
+        XCTAssertEqual(CodexHomeAccount.identity(home: folder)?.organizationID, "second")
+        XCTAssertEqual(CodexHomeAccount.identity(home: staged)?.organizationID, "first")
+        return (root, folder, staged)
     }
 
     func testClaudeSiblingFoldersExposeIdentityFromTheirOwnProfile() throws {
@@ -1260,6 +1522,29 @@ extension UsageAccountsControllerTests {
 extension UsageAccountsControllerTests {
     private var ownerA: UsageAccountIdentity { .init(accountID: "a", organizationID: "team", email: "a@example.com") }
     private var ownerB: UsageAccountIdentity { .init(accountID: "b", organizationID: "team", email: "b@example.com") }
+
+    func testAccountChangedClearsPublishedComparisonUntilOwnershipIsRevalidated() async throws {
+        let provider = FakeAccountProvider(service: .codex, accounts: [("live", .defaultLogin), ("other", .directory)])
+        provider.identities["other"] = ownerA
+        let sut = controller([provider])
+        await sut.discoverAndWait()
+        let account = try XCTUnwrap(sut.accounts[.codex]?.first { !$0.isDefaultLogin })
+        sut.setMultiAccountEnabled(true, for: .codex)
+        try await waitUntil { sut.states[account.id]?.status(isArchived: false) == .current }
+
+        provider.validateBinding = { _ in throw UsageAccountFetchError.accountChanged }
+        sut.refresh(soon: account)
+        try await waitUntil { provider.discoveries >= 2 }
+        XCTAssertNil(sut.states[account.id]?.usage)
+
+        let gate = UsageAccountFetchGate()
+        provider.validateBinding = { _ in await gate.wait() }
+        sut.refresh(soon: account)
+        try await waitUntil { provider.validations == 3 }
+        XCTAssertNil(sut.states[account.id]?.usage)
+        await gate.resume()
+        try await waitUntil { sut.states[account.id]?.status(isArchived: false) == .current }
+    }
 
     func testChangedDirectoryOwnerIsNeverAppliedToTheCapturedAccount() async throws {
         let provider = FakeAccountProvider(service: .codex, accounts: [("live", .defaultLogin), ("other", .directory)])

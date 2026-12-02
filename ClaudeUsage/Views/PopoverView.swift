@@ -44,9 +44,9 @@ struct PopoverView: View {
         }
         .coordinateSpace(name: ResetCreditVisibility.coordinateSpace)
         .onPreferenceChange(ResetCreditVisibilityKey.self) { value in
-            let receipts = value.visibleReceipts
+            let rows = value.visibleRows
             Task { @MainActor in
-                for receipt in receipts { viewModel.onResetCreditVisible?(receipt) }
+                for row in rows { viewModel.onResetCreditVisible?(row) }
             }
         }
         .environment(\.usagePaceMarkerVisible, settings.usagePaceMarkerVisible)

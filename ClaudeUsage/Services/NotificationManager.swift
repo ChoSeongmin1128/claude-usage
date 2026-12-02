@@ -15,6 +15,12 @@ final class NotificationManager: ObservableObject {
     init(deliverer: NotificationDelivering = UserNotificationDeliverer(), settings: AppSettings = .shared) {
         self.deliverer = deliverer
         self.settings = settings
+        settings.$providerSelectionRevision.sink { [weak self] _ in
+            guard let self else { return }
+            for service in PopoverService.allCases where !self.settings.isProviderEnabled(service.providerKind) {
+                self.updateAccountBoundary(service, accountID: nil)
+            }
+        }.store(in: &settingsObservers)
         settings.$notificationsEnabled.filter { !$0 }.sink { [weak self] _ in
             self?.trackers.removeAll()
         }.store(in: &settingsObservers)
@@ -118,6 +124,10 @@ final class NotificationManager: ObservableObject {
         provider: PopoverService, accountID: String?, limits: [UsageLimit], isEnabled: Bool,
         policy: ClaudeNotificationPolicy? = nil, legacySelection: (UsageLimit) -> Bool
     ) {
+        guard settings.isProviderEnabled(provider.providerKind) else {
+            updateAccountBoundary(provider, accountID: nil)
+            return
+        }
         updateAccountBoundary(provider, accountID: accountID)
         let limits = limits.filter { $0.provider == provider }
         var selection = settings.notificationTargets

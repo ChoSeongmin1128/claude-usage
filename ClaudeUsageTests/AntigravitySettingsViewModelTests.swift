@@ -6,6 +6,23 @@ import XCTest
 final class AntigravitySettingsViewModelTests:
     XCTestCase
 {
+    func testLegacyMenuBarPresetSelectionIncludesResetOnlyLanesWithoutAnArrangement() async {
+        var display = AntigravityDisplaySettings.default
+        display.menuBar.arrangement = nil
+        display.menuBar.gaugeLaneIDs = []
+        display.menuBar.percentageLaneIDs = [.geminiFiveHour]
+        display.menuBar.resetLaneIDs = [.geminiWeekly, .geminiFiveHour]
+        display.menuBar.additionalLaneIDs = []
+        let controller = AntigravitySettingsRuntimeControllerDouble(snapshot: Self.snapshot(display: display))
+        let model = AntigravitySettingsViewModel(runtimeController: controller)
+        await model.load()
+        defer { model.stopObserving() }
+        let selection = MenuBarPresetApplication(settings: .shared, antigravity: model)
+        XCTAssertEqual(
+            selection.selectedAntigravityQuotaIDs(),
+            [AntigravityQuotaLaneID.geminiFiveHour.rawValue, AntigravityQuotaLaneID.geminiWeekly.rawValue])
+    }
+
     func testAppOwnedSettingsRefreshUsesTheInjectedLifecycle() async {
         let controller = AntigravitySettingsRuntimeControllerDouble(snapshot: Self.snapshot())
         let finished = Self.snapshot(revision: 8)

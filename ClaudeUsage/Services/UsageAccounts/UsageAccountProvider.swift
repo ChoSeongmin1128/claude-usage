@@ -12,6 +12,9 @@ protocol UsageAccountProvider: AnyObject, Sendable {
     var addMethods: [UsageAccountAddMethod] { get }
     /// 앱이 만든 계정 폴더 위치. 그 아래 폴더는 사용자가 추가한 것으로 본다.
     var managedDirectoryRoot: URL? { get }
+    func managedLoginRevision(at folder: URL) -> ManagedLoginRevision?
+    func trashManagedLogin(at folder: URL, expected: ManagedLoginRevision) -> ManagedLoginMoveResult
+    func recoverManagedLoginMoves() -> [URL]
     /// 메뉴바에 기본 로그인이 아닌 계정도 올릴 수 있는 서비스만 준다.
     var menuBar: (any UsageAccountMenuBarPolicy)? { get }
 
@@ -30,6 +33,24 @@ protocol UsageAccountProvider: AnyObject, Sendable {
     func canSwitch(to account: UsageAccount) -> Bool
     func switchPlan(for account: UsageAccount, name: String) -> UsageAccountSwitchPlan
     func switchDefault(to account: UsageAccount, plan: UsageAccountSwitchPlan) async throws
+}
+
+extension UsageAccountProvider {
+    func managedLoginRevision(at folder: URL) -> ManagedLoginRevision? { nil }
+    func trashManagedLogin(at folder: URL, expected: ManagedLoginRevision) -> ManagedLoginMoveResult { .failed }
+    func recoverManagedLoginMoves() -> [URL] { [] }
+}
+
+nonisolated enum ManagedLoginMoveResult: Equatable, Sendable {
+    case moved
+    case changed
+    case failed
+    case retained(URL)
+}
+
+nonisolated struct ManagedLoginRevision: Equatable, Sendable {
+    let identity: UsageAccountIdentity
+    let revision: String
 }
 
 nonisolated struct UsageAccountDiscoveryInput: Equatable, Sendable {

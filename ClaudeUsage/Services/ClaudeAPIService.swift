@@ -11,6 +11,7 @@ import CryptoKit
 /// Claude.ai API 서비스 (Thread-Safe Actor)
 actor ClaudeAPIService {
     typealias HTTPRunner = @Sendable (URLRequest) async throws -> (Data, URLResponse)
+    typealias WebUsageRetryDeadline = @MainActor @Sendable (ServerRetryScope) -> Date?
     /// UserDefaults operations are thread-safe; cache state transitions remain actor-isolated.
     nonisolated struct CacheStorage: @unchecked Sendable {
         private let defaults: UserDefaults
@@ -61,6 +62,7 @@ actor ClaudeAPIService {
     private var cachedOrganizationID: String?
     private var preferredOrganizationID: String?
     private var sessionCooldown = ClaudeSessionPathCooldown()
+    private var organizationUsageCooldowns: [String: ClaudeSessionPathCooldown] = [:]
     /// OAuth 경로 보호: 토큰별 rate limit 예산이 작아서 (과거 429 → 2500초 대기 관측)
     /// 성공 결과를 짧게 캐시하고, 429 는 Retry-After 만큼 경로 쿨다운한다.
     private var oauthPathCooldownUntil: Date?
@@ -211,6 +213,10 @@ actor ClaudeAPIService {
                 sessionKey = nil
                 preferredOrganizationID = nil
             }
+            if previousSessionKey != sessionKey {
+                sessionCooldown.reset()
+                organizationUsageCooldowns.removeAll()
+            }
             if previousPreferredOrganizationID != preferredOrganizationID || previousSessionKey != sessionKey {
                 sessionContextRevision &+= 1
                 cachedOrganizationID = nil
@@ -234,6 +240,7 @@ actor ClaudeAPIService {
         lastKnownUsagePercent = nil
         lastSuccessfulUsageSource = nil
         sessionCooldown.reset()
+        organizationUsageCooldowns.removeAll()
         // 계정이 바뀌면 OAuth 캐시/쿨다운도 무효 (토큰이 계정별이므로)
         oauthPathCooldownUntil = nil
         lastOAuthSuccess = nil
@@ -283,6 +290,7 @@ actor ClaudeAPIService {
         webAccountSnapshot = nil
         lastValidatedWebSession = nil
         self.sessionCooldown.reset()
+        organizationUsageCooldowns.removeAll()
         if previousFingerprint != currentSessionFingerprint() {
             self.clearCachedOrganizations()
         }
@@ -297,6 +305,7 @@ actor ClaudeAPIService {
         webAccountSnapshot = nil
         lastValidatedWebSession = nil
         self.sessionCooldown.reset()
+        organizationUsageCooldowns.removeAll()
         self.clearCachedOrganizations()
     }
 
@@ -634,7 +643,9 @@ actor ClaudeAPIService {
     }
 
     /// 사용량과 실제 조회 출처/계정 귀속을 함께 반환한다.
-    func fetchUsageOutcome(bypassOAuthCache: Bool = false) async throws -> ClaudeUsageFetchOutcome {
+    func fetchUsageOutcome(
+        bypassOAuthCache: Bool = false, webUsageRetryDeadline: WebUsageRetryDeadline? = nil
+    ) async throws -> ClaudeUsageFetchOutcome {
         reloadActiveAccount()
         Logger.info("사용량 데이터 요청 시작")
         let initialActiveKind: ClaudeAccountKind? = {
@@ -722,7 +733,7 @@ actor ClaudeAPIService {
                     continue
                 }
                 do {
-                    let result = try await fetchSessionUsage(sessionKey)
+                    let result = try await fetchSessionUsage(sessionKey, retryDeadline: webUsageRetryDeadline)
                     sessionCooldown.reset()
                     rememberSuccessfulUsage(result.usage, source: .webSession, accountID: requestAccountID)
                     return makeFetchOutcome(
@@ -733,6 +744,8 @@ actor ClaudeAPIService {
                         webIdentity: result.identity)
                 } catch is CancellationError {
                     throw CancellationError()
+                } catch let deferred as ClaudeWebUsageDeferred {
+                    throw deferred
                 } catch let apiError as APIError {
                     sourceErrors[.webSession] = apiError
                     markAccountValidationFailedIfDefinitive(apiError, accountID: requestAccountID)
@@ -983,11 +996,29 @@ actor ClaudeAPIService {
         try await fetchSessionUsage(sessionKey).usage
     }
 
-    private func fetchSessionUsage(_ sessionKey: String) async throws -> (
+    private func fetchSessionUsage(
+        _ sessionKey: String, retryDeadline: WebUsageRetryDeadline? = nil
+    ) async throws -> (
         usage: ClaudeUsageResponse, identity: UsageAccountIdentity
     ) {
         let accountID = activeAccount?.id
         let revision = sessionContextRevision
+        if let accountID, let retryDeadline, preferredOrganizationID == nil, let cached = cachedOrganizationID {
+            let cachedScope = ServerRetryScope.claudeWeb(reference: accountID, organization: cached)
+            let cachedDeadline = await retryDeadline(cachedScope)
+            try Task.checkCancellation()
+            guard isCurrentRequest(accountID: accountID, sessionKey: sessionKey, revision: revision) else {
+                throw CancellationError()
+            }
+            // A waiting automatic organization may have left the membership list.
+            if cachedOrganizationID == cached,
+                cachedDeadline != nil || organizationUsageCooldowns[cached]?.remainingSeconds() != nil
+            {
+                cachedOrganizationID = nil
+                lastResolvedSessionOrganization = nil
+                webAccountSnapshot = nil
+            }
+        }
         let orgID = try await getOrganizationID(for: sessionKey)
         guard isCurrentRequest(accountID: accountID, sessionKey: sessionKey, revision: revision) else {
             throw CancellationError()
@@ -1000,6 +1031,15 @@ actor ClaudeAPIService {
                 account: .init(
                     source: .init(role: .web, reference: accountID, organizationID: orgID),
                     identity: .init(organizationID: orgID)))
+        }
+        if let accountID, let retryDeadline {
+            let scope = ServerRetryScope.claudeWeb(reference: accountID, organization: orgID)
+            let deadline = await retryDeadline(scope)
+            try Task.checkCancellation()
+            guard isCurrentRequest(accountID: accountID, sessionKey: sessionKey, revision: revision) else {
+                throw CancellationError()
+            }
+            if let deadline { throw ClaudeWebUsageDeferred(deadline: deadline, scope: scope) }
         }
         let usage = try await fetchUsageWithSessionKey(sessionKey, organizationID: orgID)
         guard isCurrentRequest(accountID: accountID, sessionKey: sessionKey, revision: revision) else {
@@ -1052,7 +1092,10 @@ actor ClaudeAPIService {
     ) async throws -> ClaudeUsageResponse {
         let requestAccountID = activeAccount?.id
         let requestRevision = sessionContextRevision
-        if recordsPathHealth { health.recordAttempt(.session) }
+        if recordsPathHealth {
+            if let cooldownError = organizationUsageCooldowns[orgID]?.currentError() { throw cooldownError }
+            health.recordAttempt(.session)
+        }
 
         let url = ClaudeEndpoints.webUsageURL(organizationID: orgID)
         var request = URLRequest(url: url)
@@ -1081,7 +1124,7 @@ actor ClaudeAPIService {
             let apiError = ClaudeHTTPTransport.classify(
                 statusCode: httpResponse.statusCode, data: data, response: httpResponse)
             if recordsPathHealth {
-                sessionCooldown.apply(after: apiError)
+                organizationUsageCooldowns[orgID, default: .init()].apply(after: apiError)
                 health.recordFailure(.session, error: apiError)
             }
             throw apiError
@@ -1097,7 +1140,10 @@ actor ClaudeAPIService {
             let usageResponse = try decoder.decode(ClaudeUsageResponse.self, from: data)
 
             Logger.info("사용량 데이터 수신 성공: \(usageResponse.usageSummaryText)")
-            if recordsPathHealth { health.recordSuccess(.session) }
+            if recordsPathHealth {
+                organizationUsageCooldowns[orgID] = nil
+                health.recordSuccess(.session)
+            }
             return usageResponse
 
         } catch {
@@ -1147,6 +1193,7 @@ actor ClaudeAPIService {
     private func fetchOverageSpendLimitWithSessionKey(_ sessionKey: String, organizationID orgID: String) async throws -> OverageSpendLimitResponse {
         let requestAccountID = activeAccount?.id
         let requestRevision = sessionContextRevision
+        if let cooldownError = organizationUsageCooldowns[orgID]?.currentError() { throw cooldownError }
         let url = URL(string: "\(baseURL)/organizations/\(orgID)/overage_spend_limit")!
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
@@ -1259,6 +1306,9 @@ actor ClaudeAPIService {
         }
 
         if let preferredOrganizationID {
+            if usesStoredActiveAccount {
+                throw APIError.permissionDenied("선택한 Claude 조직의 멤버십을 확인할 수 없습니다.")
+            }
             Logger.warning("선호 Organization ID 미발견(\(preferredOrganizationID)) → 자동 선택으로 대체")
         }
 
@@ -1400,16 +1450,19 @@ actor ClaudeAPIService {
 
     /// provenance를 유지하는 재시도 API. 런타임 refresh는 이 경로만 사용한다.
     func fetchUsageWithRetryOutcome(
-        maxAttempts: Int = 3, bypassOAuthCache: Bool = false
+        maxAttempts: Int = 3, bypassOAuthCache: Bool = false, webUsageRetryDeadline: WebUsageRetryDeadline? = nil
     ) async throws -> ClaudeUsageFetchOutcome {
         var lastError: Error?
 
         for attempt in 1...maxAttempts {
             do {
-                return try await fetchUsageOutcome(bypassOAuthCache: bypassOAuthCache)
+                return try await fetchUsageOutcome(
+                    bypassOAuthCache: bypassOAuthCache, webUsageRetryDeadline: webUsageRetryDeadline)
 
             } catch is CancellationError {
                 throw CancellationError()
+            } catch let deferred as ClaudeWebUsageDeferred {
+                throw deferred
             } catch {
                 // 인증 에러는 재시도 없이 즉시 throw
                 if let apiError = error as? APIError, apiError.isDefinitiveAuthFailure {
@@ -1730,7 +1783,12 @@ actor ClaudeAPIService {
             sessionCredentialAvailable: hasSessionCredential,
             oauthCredentialAvailable: hasOAuthCredential || oauthCredentialAvailable
         )
-        let sessionCooldownRemaining = sessionCooldown.remainingSeconds(now: now)
+        let currentOrganization = preferredOrganizationID ?? cachedOrganizationID
+        let organizationCooldownRemaining = currentOrganization.flatMap {
+            organizationUsageCooldowns[$0]?.remainingSeconds(now: now)
+        }
+        let sessionCooldownRemaining = [sessionCooldown.remainingSeconds(now: now), organizationCooldownRemaining]
+            .compactMap { $0 }.max()
         let oauthPreferredRemaining: Int? = nil
 
         let activePath: RuntimeAuthSnapshot.ActivePath = {

@@ -819,11 +819,85 @@ private final class FakeClaudeLegacySandboxCredentialStore: ClaudeLegacySandboxC
     }
 }
 
+final class ClaudeWebDeletionTests: XCTestCase {
+    func testFailedKeychainDeletionPreservesRowSelectionAndOtherLoginForRetry() throws {
+        try assertDeleteCanBeRetried { _, vault, key in
+            vault.accountsThatFailOnDelete.insert(key)
+        } recover: { _, vault, key in
+            vault.accountsThatFailOnDelete.remove(key)
+        }
+    }
+
+    func testFailedInventoryOrActiveSelectionWriteLeavesKeychainUntouchedForRetry() throws {
+        for key in [ClaudeAccountStore.accountsDefaultsKey, ClaudeAccountStore.activeAccountDefaultsKey] {
+            try assertDeleteCanBeRetried { defaults, _, _ in
+                defaults.rejectedKey = key
+            } recover: { defaults, _, _ in
+                defaults.rejectedKey = nil
+            }
+        }
+    }
+
+    private func assertDeleteCanBeRetried(
+        configure: (RejectingClaudeDeletionDefaults, FakeClaudeSessionKeyVault, String) -> Void,
+        recover: (RejectingClaudeDeletionDefaults, FakeClaudeSessionKeyVault, String) -> Void
+    ) throws {
+        let suite = "ClaudeWebDeletion.\(UUID())"
+        let defaults = try XCTUnwrap(RejectingClaudeDeletionDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(ClaudeAccountStore.currentMigrationVersion, forKey: ClaudeAccountStore.migrationVersionDefaultsKey)
+        let vault = FakeClaudeSessionKeyVault()
+        let store = ClaudeAccountStore(defaults: defaults, keychainVault: vault, postsNotifications: false)
+        let target = store.upsertWebSessionAccount(sessionKey: "target")
+        let other = store.upsertWebSessionAccount(sessionKey: "other", setActive: false)
+        let key = ClaudeKeychainStore.accountName(for: target.id)
+        let otherKey = ClaudeKeychainStore.accountName(for: other.id)
+        try vault.saveString("target", account: key)
+        try vault.saveString("other", account: otherKey)
+        var prefs = UsageAccountPreferences.load(from: defaults)
+        prefs.trackedClaudeOrganizations[target.id] = ["target-org": .init(organizationID: "target-org")]
+        prefs.trackedClaudeOrganizations[other.id] = ["other-org": .init(organizationID: "other-org")]
+        XCTAssertTrue(prefs.commit(to: defaults, intent: .user).accepted)
+        configure(defaults, vault, key)
+
+        var cleanup: [String] = []
+        XCTAssertFalse(store.deleteAccount(id: target.id) { cleanup.append($0) })
+        XCTAssertEqual(Set(store.accounts().map(\.id)), Set([target.id, other.id]))
+        XCTAssertEqual(store.activeAccount()?.id, target.id)
+        XCTAssertEqual(
+            UsageAccountPreferences.load(from: defaults).trackedClaudeOrganizations, prefs.trackedClaudeOrganizations)
+        XCTAssertEqual(try vault.loadString(account: key), "target")
+        XCTAssertEqual(try vault.loadString(account: otherKey), "other")
+        XCTAssertTrue(cleanup.isEmpty)
+
+        recover(defaults, vault, key)
+        XCTAssertTrue(store.deleteAccount(id: target.id) { cleanup.append($0) })
+        XCTAssertEqual(store.accounts().map(\.id), [other.id])
+        XCTAssertEqual(store.activeAccount()?.id, other.id)
+        XCTAssertEqual(
+            UsageAccountPreferences.load(from: defaults).trackedClaudeOrganizations,
+            [other.id: try XCTUnwrap(prefs.trackedClaudeOrganizations[other.id])])
+        XCTAssertNil(try vault.loadString(account: key))
+        XCTAssertEqual(try vault.loadString(account: otherKey), "other")
+        XCTAssertEqual(cleanup, [target.id])
+    }
+}
+
+private final class RejectingClaudeDeletionDefaults: UserDefaults, @unchecked Sendable {
+    nonisolated(unsafe) var rejectedKey: String?
+
+    override func set(_ value: Any?, forKey defaultName: String) {
+        guard defaultName != rejectedKey else { return }
+        super.set(value, forKey: defaultName)
+    }
+}
+
 private final class FakeClaudeSessionKeyVault: ClaudeSessionKeyVault, @unchecked Sendable {
     private let lock = NSLock()
     private nonisolated(unsafe) var values: [String: String] = [:]
     nonisolated(unsafe) var accountsThatFailOnSave = Set<String>()
     nonisolated(unsafe) var accountsThatDropSave = Set<String>()
+    nonisolated(unsafe) var accountsThatFailOnDelete = Set<String>()
 
     nonisolated func saveString(_ value: String, account: String) throws {
         lock.lock()
@@ -845,7 +919,10 @@ private final class FakeClaudeSessionKeyVault: ClaudeSessionKeyVault, @unchecked
 
     nonisolated func delete(account: String) throws {
         lock.lock()
+        defer { lock.unlock() }
+        if accountsThatFailOnDelete.contains(account) {
+            throw ClaudeKeychainStoreError.unexpectedStatus(errSecNotAvailable)
+        }
         values.removeValue(forKey: account)
-        lock.unlock()
     }
 }

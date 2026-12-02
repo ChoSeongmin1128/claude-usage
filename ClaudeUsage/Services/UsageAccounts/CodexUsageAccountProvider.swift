@@ -9,6 +9,21 @@ final class CodexUsageAccountProvider: UsageAccountProvider {
     let configDirectoryVariable = "CODEX_HOME"
     let addMethods: [UsageAccountAddMethod] = [.deviceLogin, .folder]
     var managedDirectoryRoot: URL? { AppStoragePaths.codexAccountsDirectory() }
+    func managedLoginRevision(at folder: URL) -> ManagedLoginRevision? {
+        guard let root = managedDirectoryRoot else { return nil }
+        return CodexHomeAccount.managedLoginRevision(home: folder, root: root)
+    }
+
+    func trashManagedLogin(at folder: URL, expected: ManagedLoginRevision) -> ManagedLoginMoveResult {
+        guard let root = managedDirectoryRoot else { return .changed }
+        return CodexHomeAccount.trashManagedLogin(home: folder, root: root, expected: expected)
+    }
+
+    func recoverManagedLoginMoves() -> [URL] {
+        guard let root = managedDirectoryRoot else { return [] }
+        return CodexHomeAccount.recoverManagedLoginMoves(root: root)
+    }
+
     let menuBar: (any UsageAccountMenuBarPolicy)? = nil
     private let owner: any CodexOwnedRateLimitsReading
 

@@ -17,10 +17,12 @@ enum ClaudeRuntimeRefresher {
         lastOverageAttemptAt: Date?,
         lastOverageOwnerKey: String? = nil,
         knownIdentities: [String: UsageAccountIdentity] = [:],
-        bypassOAuthCache: Bool = false
+        bypassOAuthCache: Bool = false,
+        webUsageRetryDeadline: ClaudeAPIService.WebUsageRetryDeadline? = nil
     ) async throws -> ClaudeRuntimeRefreshSuccess {
         let contextRevision = await apiService.currentSessionContextRevision()
-        let outcome = try await apiService.fetchUsageWithRetryOutcome(bypassOAuthCache: bypassOAuthCache)
+        let outcome = try await apiService.fetchUsageWithRetryOutcome(
+            bypassOAuthCache: bypassOAuthCache, webUsageRetryDeadline: webUsageRetryDeadline)
         guard contextRevision == (await apiService.currentSessionContextRevision()) else { throw CancellationError() }
         let metadata = RuntimeProviderFetchMetadata(
             sourceLabel: outcome.provenance.source.displayName, accountID: outcome.provenance.accountID,

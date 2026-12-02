@@ -38,6 +38,7 @@ final class UsageAccountsController: ObservableObject {
         return commitPreferences(candidate, intent: .user).accepted
     }
     @Published private(set) var revertedSwitch: [PopoverService: String] = [:]
+    @Published private(set) var managedLoginRecoveryLocations: [PopoverService: [URL]] = [:]
     @Published private(set) var recoveryNotices: [String: String] = [:]
     @Published private(set) var reconnectTarget: UsageAccount?
 
@@ -105,8 +106,11 @@ final class UsageAccountsController: ObservableObject {
     private var refreshTasks: [UUID: Task<Void, Never>] = [:]
     private let isAutomaticRefreshEnabled: () -> Bool
     private var isStopped = false
+    private var managedLoginDeletionGeneration = 0
+    private var managedLoginRecoveryChecked: Set<PopoverService> = []
     /// 조회를 기다리거나 조회 중인 계정. 같은 계정을 겹쳐 조회하지 않는다.
     private var queued: Set<String> = []
+    private var pendingCLIRechecks: Set<String> = []
     private var lastAttempts: [String: Date] = [:]
     /// 서버가 기다리라고 한 계정은 이 시각 전에는 다시 조회하지 않는다.
     private var retryNotBefore: [String: Date] = [:]
@@ -411,10 +415,9 @@ final class UsageAccountsController: ObservableObject {
         await rediscover().value
         guard
             let next = enqueueRefresh({ controller in
-                guard let provider = controller.provider(for: .claude) else { return }
                 let affected = (controller.accounts[.claude] ?? []).filter { account in
                 account.sources.contains { $0.role == .web && $0.reference == newReference }
-                        && controller.canRefresh(account, provider: provider)
+                        && controller.canRefresh(account)
             }
             for account in affected {
                 guard !Task.isCancelled else { return }
@@ -540,6 +543,7 @@ final class UsageAccountsController: ObservableObject {
     }
 
     private func discover() async {
+        let deletionGeneration = managedLoginDeletionGeneration
         // Login verification/replacement can update the same store outside this controller.
         storedPreferences = UsageAccountPreferences.load(from: defaults)
         var found: [PopoverService: [UsageAccount]] = [:]
@@ -547,6 +551,10 @@ final class UsageAccountsController: ObservableObject {
         for provider in activeProviders {
             guard !Task.isCancelled, !isStopped else { return }
             let service = provider.service
+            // A single app-instance lease and the MainActor serialize this startup recovery with deletion.
+            if provider.managedDirectoryRoot != nil, managedLoginRecoveryChecked.insert(service).inserted {
+                managedLoginRecoveryLocations[service] = provider.recoverManagedLoginMoves()
+            }
             var input = provider.discoveryInput(
                 directories: preferences[service].directories, knownIdentities: preferences.knownIdentities)
             input.trackedClaudeOrganizations = preferences.trackedClaudeOrganizations
@@ -563,6 +571,7 @@ final class UsageAccountsController: ObservableObject {
                     candidatesWithObservedOwners(candidates, service: service), service: service),
                 service: service)
         }
+        guard deletionGeneration == managedLoginDeletionGeneration else { return }
         discardConflictingCachedUsage(in: found)
         carryOverRenamedAccounts(from: accounts, to: found)
         accounts = found
@@ -634,11 +643,12 @@ final class UsageAccountsController: ObservableObject {
             }
         }
         for account in found.values.flatMap({ $0 }) {
-            guard let binding = successfulBindings[account.id], !binding.matchesOwner(of: account.identity) else {
-                continue
-            }
+            guard let binding = successfulBindings[account.id],
+                !account.sources.contains(binding.account.source) || !binding.matchesOwner(of: account.identity)
+            else { continue }
             states[account.id] = nil
             successfulBindings[account.id] = nil
+            displayObservations[account.id] = nil
         }
     }
 
@@ -785,6 +795,7 @@ final class UsageAccountsController: ObservableObject {
         refreshTasks.values.forEach { $0.cancel() }
         discoveryTask?.cancel()
         queued.removeAll()
+        pendingCLIRechecks.removeAll()
     }
 
     func refreshIfNeeded(force: Bool = false) {
@@ -792,7 +803,7 @@ final class UsageAccountsController: ObservableObject {
         let now = Date()
         let due = activeProviders.filter { preferences[$0.service].isMultiAccountEnabled }.flatMap { provider in
             (accounts[provider.service] ?? []).filter { account in
-                canRefresh(account, provider: provider) && !queued.contains(account.id)
+                canRefresh(account) && !queued.contains(account.id) && !pendingCLIRechecks.contains(account.id)
                     && isRetryAllowed(account, now: now) && (force || isDue(account.id, now: now))
             }
         }
@@ -830,7 +841,7 @@ final class UsageAccountsController: ObservableObject {
             if let web = account.source(.web) {
                 let organization: String?
                 if let provider = provider(for: .claude) as? ClaudeUsageAccountProvider {
-                    organization = provider.usageOrganization(for: web)
+                    organization = provider.explicitUsageOrganization(for: web)
                 } else {
                     organization = web.organizationID ?? account.identity.organizationID
                 }
@@ -877,6 +888,17 @@ final class UsageAccountsController: ObservableObject {
         enqueueRefresh { controller in await controller.refresh(account) }
     }
 
+    /// 설정에서 다시 확인한 CLI 로그인 한 행만 조회한다.
+    func recheckCLILogin(_ account: UsageAccount) {
+        guard !isStopped, canRefresh(account, isCLIRecheck: true), isRetryAllowed(account, now: Date()),
+            pendingCLIRechecks.insert(account.id).inserted
+        else { return }
+        enqueueRefresh { controller in
+            defer { controller.pendingCLIRechecks.remove(account.id) }
+            await controller.refresh(account, isCLIRecheck: true)
+        }
+    }
+
     @discardableResult
     private func enqueueRefresh(
         _ operation: @escaping @MainActor (UsageAccountsController) async -> Void
@@ -896,12 +918,15 @@ final class UsageAccountsController: ObservableObject {
         return task
     }
 
-    private func refresh(_ queuedAccount: UsageAccount, preferredWebReference: String? = nil) async {
-        defer { queued.remove(queuedAccount.id) }
+    private func refresh(
+        _ queuedAccount: UsageAccount, preferredWebReference: String? = nil, isCLIRecheck: Bool = false
+    ) async {
+        defer { if !isCLIRecheck { queued.remove(queuedAccount.id) } }
         guard !isStopped, !Task.isCancelled,
             let provider = provider(for: queuedAccount.service),
             let account = accounts[queuedAccount.service]?.first(where: { $0.id == queuedAccount.id }),
-            canRefresh(account, provider: provider)
+            canRefresh(account, isCLIRecheck: isCLIRecheck),
+            isCLIRecheck ? account == queuedAccount : !pendingCLIRechecks.contains(account.id)
         else { return }
         var queryAccount = account
         if let preferredWebReference,
@@ -913,27 +938,52 @@ final class UsageAccountsController: ObservableObject {
         }
         guard isRetryAllowed(queryAccount, now: Date()) else { return }
         let interactive = interactiveOnce.remove(account.id) != nil
+        let previousFetchedAt = states[account.id]?.fetchedAt
         var state = states[account.id] ?? UsageAccountState()
         state.attemptedAt = Date()
         // 계정 불일치나 전환으로 끝나 상태를 남기지 않아도 다음 주기 전에는 다시 조회하지 않는다.
         lastAttempts[account.id] = state.attemptedAt
         do {
-            let result = try await provider.fetchUsage(for: queryAccount, interactive: interactive)
+            let result: UsageAccountFetchResult
+            if let claude = provider as? ClaudeUsageAccountProvider, let web = queryAccount.source(.web) {
+                result = try await claude.fetchUsage(
+                    for: queryAccount, interactive: interactive,
+                    beforeWebUsageRequest: { [weak self] organization in
+                        guard let self, !self.isStopped,
+                            let current = self.accounts[account.service]?.first(where: { $0.id == account.id }),
+                            current.sources.contains(web),
+                            preferredWebReference != nil || current.source(.web) == web,
+                            self.canRefresh(current)
+                        else { throw CancellationError() }
+                        let scope = ServerRetryScope.claudeWeb(reference: web.reference, organization: organization)
+                        if let deadline = self.serverRetryDeadline(for: scope) {
+                            throw ClaudeWebUsageDeferred(deadline: deadline, scope: scope)
+                        }
+                    })
+            } else {
+                result = try await provider.fetchUsage(for: queryAccount, interactive: interactive)
+            }
             try Task.checkCancellation()
             guard account.sources.contains(result.binding.account.source) else {
+                invalidateObservation(for: account.id, previouslyFetchedAt: previousFetchedAt)
                 rediscover()
                 return
             }
             try await provider.validateFetchBinding(result.binding)
             try Task.checkCancellation()
-            guard let current = currentAccount(for: account, binding: result.binding),
-                canRefresh(current, provider: provider)
-            else {
+            guard let current = currentAccount(for: account, binding: result.binding) else {
+                invalidateObservation(for: account.id, previouslyFetchedAt: previousFetchedAt)
                 rediscover()
+                return
+            }
+            guard canRefresh(current, isCLIRecheck: isCLIRecheck) else { return }
+            guard !isCLIRecheck || current.sources == account.sources else { return }
+            if let web = queryAccount.source(.web), preferredWebReference == nil, current.source(.web) != web {
                 return
             }
             guard result.binding.matchesOwner(of: account.identity), result.binding.matchesOwner(of: current.identity)
             else {
+                invalidateObservation(for: account.id, previouslyFetchedAt: previousFetchedAt)
                 rememberLearnedIdentity(result)
                 rediscover()
                 return
@@ -941,7 +991,7 @@ final class UsageAccountsController: ObservableObject {
             let destination =
                 current.identity.mergeKey == nil
                 ? adoptObservedAccount(result.binding.account, replacing: current) : current
-            guard canRefresh(destination, provider: provider) else { return }
+            guard canRefresh(destination, isCLIRecheck: isCLIRecheck) else { return }
             state.usage = result.usage
             let fetchedAt = Date()
             state.fetchedAt = fetchedAt
@@ -967,8 +1017,11 @@ final class UsageAccountsController: ObservableObject {
             if learned { rediscover() }
             return
         } catch UsageAccountFetchError.accountChanged {
-            displayObservations[account.id] = nil
+            guard !Task.isCancelled else { return }
+            invalidateObservation(for: account.id, previouslyFetchedAt: previousFetchedAt)
             rediscover()
+            return
+        } catch is ClaudeWebUsageDeferred {
             return
         } catch UsageAccountFetchError.loginExpired {
             state.issue = .loginExpired
@@ -996,17 +1049,30 @@ final class UsageAccountsController: ObservableObject {
         }
         guard !Task.isCancelled, let current = accounts[account.service]?.first(where: { $0.id == account.id }),
             current.identity == account.identity, current.sources == account.sources,
-            canRefresh(current, provider: provider)
+            canRefresh(current, isCLIRecheck: isCLIRecheck)
         else { return }
         if state.issue != nil { displayObservations[account.id] = nil }
         states[account.id] = state
         onChange?()
     }
 
-    private func canRefresh(_ account: UsageAccount, provider: any UsageAccountProvider) -> Bool {
-        isServiceEnabled(account.service) && preferences[account.service].isMultiAccountEnabled
+    private func canRefresh(_ account: UsageAccount, isCLIRecheck: Bool = false) -> Bool {
+        let isEnabled =
+            isCLIRecheck
+            ? !account.sources.isEmpty && account.sources.allSatisfy { $0.role != .web }
+            : preferences[account.service].isMultiAccountEnabled
+        return isEnabled && isServiceEnabled(account.service)
             && !preferences.hidden.contains(account.id) && !preferences.archived.contains(account.id)
             && !isRuntime(account)
+    }
+
+    private func invalidateObservation(for id: String, previouslyFetchedAt: Date?) {
+        // The selected-account path can publish a newer observation while the comparison read is suspended.
+        guard states[id]?.fetchedAt == previouslyFetchedAt else { return }
+        states[id] = nil
+        successfulBindings[id] = nil
+        displayObservations[id] = nil
+        onChange?()
     }
 
     private func currentAccount(for captured: UsageAccount, binding: UsageAccountFetchBinding) -> UsageAccount? {
@@ -1105,22 +1171,136 @@ final class UsageAccountsController: ObservableObject {
         rediscover()
     }
 
-    /// 앱이 만든 로그인 폴더를 휴지통으로 옮긴다. 그 계정의 로그인은 서비스에서 끊기지 않는다.
-    func deleteManagedLogin(_ account: UsageAccount) -> Bool {
+    struct ManagedLoginDeletion {
+        let account: UsageAccount
+        let name: String
+        let folders: [URL]
+        fileprivate let revisions: [URL: ManagedLoginRevision]
+    }
+
+    enum ManagedLoginDeletionResult: Equatable {
+        case deleted
+        case changed
+        case failed
+        case partial(moved: Int, remaining: Int)
+        case retained(URL, moved: Int)
+    }
+
+    func prepareManagedLoginDeletion(_ account: UsageAccount) -> ManagedLoginDeletion? {
         let folders = managedFolders(of: account)
-        guard !folders.isEmpty else { return false }
+        guard !isStopped, !folders.isEmpty,
+            let provider = provider(for: account.service),
+            let current = accounts[account.service]?.first(where: { $0.id == account.id }),
+            Set(current.sources) == Set(account.sources)
+        else { return nil }
+
+        var revisions: [URL: ManagedLoginRevision] = [:]
         for folder in folders {
-            guard (try? FileManager.default.trashItem(at: folder, resultingItemURL: nil)) != nil else { return false }
+            guard let revision = provider.managedLoginRevision(at: folder),
+                let owner = current.identity.mergeKey, revision.identity.mergeKey == owner
+            else { return nil }
+            revisions[folder] = revision
         }
-        states[account.id] = nil
-        successfulBindings[account.id] = nil
-        if account.sources.allSatisfy({ source in
-            folders.contains { source.reference == $0.path || source.reference.hasPrefix($0.path + "/") }
-        }) {
-            ResetCreditSeenStore.remove(accountKey: account.id, defaults: defaults)
+        return ManagedLoginDeletion(
+            account: current, name: displayName(for: current), folders: folders, revisions: revisions)
+    }
+
+    /// 앱이 만든 로그인 폴더를 휴지통으로 옮긴다. 그 계정의 로그인은 서비스에서 끊기지 않는다.
+    func deleteManagedLogin(
+        _ request: ManagedLoginDeletion,
+        trash: ((URL) throws -> Void)? = nil
+    ) -> ManagedLoginDeletionResult {
+        let account = request.account
+        guard !isStopped, let provider = provider(for: account.service),
+            let current = accounts[account.service]?.first(where: { $0.id == account.id }),
+            current.identity.mergeKey == account.identity.mergeKey,
+            Set(current.sources) == Set(account.sources), managedFolders(of: current) == request.folders,
+            request.folders.allSatisfy({ provider.managedLoginRevision(at: $0) == request.revisions[$0] })
+        else {
+            rediscover()
+            return .changed
+        }
+
+        var moved: Set<String> = []
+        var unavailable: Set<String> = []
+        var failure: ManagedLoginDeletionResult = .failed
+        folderLoop: for folder in request.folders {
+            // A previous move may have given another process time to replace one of the remaining folders.
+            guard let expected = request.revisions[folder],
+                provider.managedLoginRevision(at: folder) == expected
+            else {
+                failure = .changed
+                break
+            }
+            let result: ManagedLoginMoveResult
+            if let trash {
+                do {
+                    try trash(folder)
+                    result = .moved
+                } catch {
+                    result = .failed
+                }
+            } else {
+                result = provider.trashManagedLogin(at: folder, expected: expected)
+            }
+            switch result {
+            case .moved: moved.insert(folder.path)
+            case .changed:
+                failure = .changed
+                break folderLoop
+            case .failed:
+                break folderLoop
+            case .retained(let recovery):
+                if !(managedLoginRecoveryLocations[account.service] ?? []).contains(recovery) {
+                    managedLoginRecoveryLocations[account.service, default: []].append(recovery)
+                }
+                unavailable.insert(folder.path)
+                failure = .retained(recovery, moved: moved.count)
+                break folderLoop
+            }
+        }
+        unavailable.formUnion(moved)
+        if !unavailable.isEmpty {
+            forgetMovedManagedSources(unavailable, in: current, preserveResetCreditHistory: unavailable != moved)
         }
         rediscover()
-        return true
+        if case .retained = failure { return failure }
+        if moved.count == request.folders.count { return .deleted }
+        return moved.isEmpty ? failure : .partial(moved: moved.count, remaining: request.folders.count - moved.count)
+    }
+
+    private func forgetMovedManagedSources(
+        _ moved: Set<String>, in account: UsageAccount, preserveResetCreditHistory: Bool
+    ) {
+        managedLoginDeletionGeneration += 1
+        var remaining = account
+        remaining.sources.removeAll { $0.role == .directory && moved.contains($0.reference) }
+        accounts[account.service] = accounts[account.service]?.compactMap { row in
+            guard row.id == account.id else { return row }
+            return remaining.sources.isEmpty ? nil : remaining
+        }
+        let bindingSource = successfulBindings[account.id]?.account.source
+        let displaySource = displayObservations[account.id]?.metadata.account?.source
+        let runtimeSource = runtimeAccounts[account.service]?.source
+        func wasMoved(_ source: UsageAccountSource?) -> Bool {
+            guard let source else { return false }
+            return source.role == .directory && moved.contains(source.reference)
+        }
+
+        if wasMoved(runtimeSource) { runtimeAccounts[account.service] = nil }
+        if wasMoved(bindingSource) { successfulBindings[account.id] = nil }
+        if wasMoved(displaySource) || remaining.sources.isEmpty { displayObservations[account.id] = nil }
+        if wasMoved(displaySource ?? bindingSource) || (displaySource == nil && wasMoved(runtimeSource))
+            || remaining.sources.isEmpty
+        {
+            states[account.id] = nil
+            lastAttempts[account.id] = nil
+            resetCreditObservations[account.id] = nil
+        }
+        if remaining.sources.isEmpty && !preserveResetCreditHistory {
+            ResetCreditSeenStore.remove(accountKey: account.id, defaults: defaults)
+        }
+        onChange?()
     }
 
     func restoreAutomaticClaudeOrganization(reference: String, expectedOrganizationID: String) -> Bool {

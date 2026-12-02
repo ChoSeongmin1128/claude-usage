@@ -95,12 +95,12 @@ extension SettingsView {
 
     func deleteClaudeWebAccount(_ account: ClaudeAccount) {
         guard account.kind == .webSession else { return }
-        cancelUsageHealthLoad(clearSnapshot: true)
-        profileMetadata = nil
         guard claudeAccountStore.deleteAccount(id: account.id) else {
-            claudeAccountMessage = SettingsNotice("웹 로그인을 지우지 못했습니다.", isWarning: true)
+            claudeAccountMessage = SettingsNotice("웹 로그인을 지우지 못했습니다. 다시 시도할 수 있습니다.", isWarning: true)
             return
         }
+        cancelUsageHealthLoad(clearSnapshot: true)
+        profileMetadata = nil
         usageAccounts?.removeResetCreditStateForDeletedWebLogin(account.id)
         syncClaudeAccountsState()
         syncStoredSessionKeyState()

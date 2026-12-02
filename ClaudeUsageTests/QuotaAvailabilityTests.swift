@@ -7,6 +7,32 @@ import XCTest
 final class QuotaAvailabilityTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_795_150_000)
 
+    func testStaleAccountDoesNotBecomeCurrentUntilARetrySucceeds() {
+        let payload = RuntimeProviderPayload.claude(
+            .init(
+                fiveHour: .init(utilization: 0, resetsAt: nil), sevenDay: .init(utilization: 100, resetsAt: nil)))
+        var state = RuntimeProviderState()
+        func snapshot() -> RuntimeProviderSnapshot {
+            RuntimeProviderSnapshot(
+                service: .claude, payload: state.lastSuccessfulPayload,
+                error: state.lastAttemptError, isLoading: state.isLoading, lastUpdated: state.lastSuccessfulAt,
+                credentialState: .usable, isDetected: true, canAttemptRefresh: true, hasAuthError: false,
+                consecutiveFailures: state.consecutiveFailures)
+        }
+        RuntimeProviderRefreshCoordinator.applySuccess(state: &state, payload: payload, updatedAt: now)
+        for _ in 0..<StaleDataPolicy.consecutiveFailures {
+            _ = RuntimeProviderRefreshCoordinator.applyFailure(
+                state: &state, error: .serverError(503), minimumInterval: 0)
+        }
+        XCTAssertEqual(RuntimeProviderRefreshCoordinator.prepareForRefresh(state: &state, force: true), .start)
+        XCTAssertTrue(snapshot().isLoading)
+        XCTAssertEqual(snapshot().accountRowStatus(hasUsage: true), .stale)
+        XCTAssertNil(snapshot().quotaAvailability(now: now).row(legacyKey: "fiveHour"))
+        RuntimeProviderRefreshCoordinator.applySuccess(state: &state, payload: payload, updatedAt: now)
+        XCTAssertEqual(snapshot().accountRowStatus(hasUsage: true), .current)
+        XCTAssertNotNil(snapshot().quotaAvailability(now: now).row(legacyKey: "fiveHour"))
+    }
+
     func testHiddenClaudeWeeklyBlocksSessionAndFableWithoutChangingMeasurements() throws {
         let usage = try decode(
             ClaudeUsageResponse.self,

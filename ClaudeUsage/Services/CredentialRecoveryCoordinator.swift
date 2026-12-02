@@ -11,22 +11,30 @@ nonisolated struct CredentialRecoveryReadLease: Sendable {
 /// return while a protected synchronous mutation is still running.
 nonisolated private final class CredentialRecoveryWriteGate: @unchecked Sendable {
     private let lock = NSRecursiveLock()
-    private var closing = false
-    private var sealed = false
+    private enum State { case open, preparingReset, closing, sealed }
+    private var state: State = .open
     private var generation: UInt64 = 0
     private var asyncWrites: [UUID: Task<Bool, Never>] = [:]
 
     func beginClosing() {
         lock.withLock {
-            closing = true; generation &+= 1
-            asyncWrites.values.forEach { $0.cancel() }
+            guard state != .sealed else { return }
+            close(to: .closing)
         }
     }
-    func sealWrites() {
+    func beginResetPreparation() -> Bool {
         lock.withLock {
-            closing = true; sealed = true; generation &+= 1
-            asyncWrites.values.forEach { $0.cancel() }
+            guard state == .open else { return false }
+            close(to: .preparingReset)
+            return true
         }
+    }
+    func sealWrites() { lock.withLock { close(to: .sealed) } }
+
+    private func close(to state: State) {
+        self.state = state
+        generation &+= 1
+        asyncWrites.values.forEach { $0.cancel() }
     }
     func startAsyncWrite(_ operation: @escaping @Sendable () async -> Bool) throws -> (UUID, Task<Bool, Never>) {
         try perform {
@@ -39,14 +47,21 @@ nonisolated private final class CredentialRecoveryWriteGate: @unchecked Sendable
         }
     }
     func finishAsyncWrite(_ id: UUID) { _ = lock.withLock { asyncWrites.removeValue(forKey: id) } }
-    func abortClosing() { lock.withLock { if !sealed { closing = false; generation &+= 1 } } }
+    func abortClosing(resetOnly: Bool = false) {
+        lock.withLock {
+            guard state == .preparingReset || (!resetOnly && state == .closing) else { return }
+            state = .open
+            generation &+= 1
+        }
+    }
     func invalidateReads() { lock.withLock { generation &+= 1 } }
-    var isClosing: Bool { lock.withLock { closing } }
+    var isClosing: Bool { lock.withLock { state != .open } }
+    var isPreparingReset: Bool { lock.withLock { state == .preparingReset } }
     var currentGeneration: UInt64 { lock.withLock { generation } }
 
     func perform<T>(allowClosing: Bool = false, _ operation: () throws -> T) throws -> T {
         try lock.withLock {
-            guard !sealed, allowClosing || !closing else { throw CredentialRecoveryError.sealed }
+            guard state != .sealed, allowClosing || state == .open else { throw CredentialRecoveryError.sealed }
             return try operation()
         }
     }
@@ -774,9 +789,11 @@ actor CredentialRecoveryCoordinator {
         }
     }
 
-    private func restoreRefresh(_ initial: CredentialRecoveryRefreshRecord) throws -> String? {
+    private func restoreRefresh(
+        _ initial: CredentialRecoveryRefreshRecord, allowClosing: Bool = false
+    ) throws -> String? {
         var record = initial
-        return try gate.perform {
+        return try gate.perform(allowClosing: allowClosing) {
             guard record.automaticRecoveryAllowed, activeImport == nil,
                 try store.loadSwitch()?.provider != .claude
             else { throw CredentialRecoveryError.busy }
@@ -846,8 +863,7 @@ actor CredentialRecoveryCoordinator {
         return result
     }
 
-    /// No new/late apply may race a reset. False preserves unresolved records;
-    /// a five-second shutdown timeout must seal, never pretend this succeeded.
+    /// Ordinary shutdown drains operations and retries durable successor writes.
     func finishClosing() async {
         while activeSwitch != nil || activeRefresh != nil || activeImport != nil || pendingSuccessor != nil {
             if Task.isCancelled { return }
@@ -870,16 +886,32 @@ actor CredentialRecoveryCoordinator {
     }
 
     func prepareForReset(timeout: Duration = .seconds(5)) async -> Bool {
-        beginClosing()
+        guard gate.beginResetPreparation() else { return false }
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: timeout)
         while activeSwitch != nil || activeRefresh != nil || activeImport != nil {
             guard clock.now < deadline, !Task.isCancelled else { break }
             do { try await Task.sleep(for: .milliseconds(20)) } catch { break }
         }
+        // Keep the app running if a POST may still rotate the credential. Only
+        // the live operation can save its response, so sealing here would lose it.
+        guard activeSwitch == nil, activeRefresh == nil, activeImport == nil,
+            gate.isPreparingReset, !Task.isCancelled
+        else {
+            gate.abortClosing(resetOnly: true)
+            return false
+        }
         do {
+            try persistPendingSuccessor()
+            if let record = try store.loadRefresh(), record.automaticRecoveryAllowed,
+                record.phase == .successor || record.phase == .verified
+            {
+                // Reset's retention check must see the newest credential. A
+                // failed save leaves this exact successor recoverable on retry.
+                _ = try restoreRefresh(record, allowClosing: true)
+            }
             if var record = try store.loadSwitch() {
-                if let verified = record.verifiedStates, activeSwitch == nil,
+                if let verified = record.verifiedStates,
                     (try? await readStates(record)) == verified
                 {
                     try gate.perform(allowClosing: true) {
@@ -891,11 +923,7 @@ actor CredentialRecoveryCoordinator {
                 }
             }
             if var record = try store.loadRefresh() {
-                if let pendingSuccessor, pendingSuccessor.operationID == record.operationID {
-                    record.successorPayload = pendingSuccessor.payload
-                    record.phase = .successor
-                }
-                if record.phase == .verified, activeRefresh == nil, let successor = record.successorPayload,
+                if record.phase == .verified, let successor = record.successorPayload,
                     try appVault.loadPayload() == successor
                 {
                     try gate.perform(allowClosing: true) { try store.deleteRefresh(record) }
@@ -904,13 +932,13 @@ actor CredentialRecoveryCoordinator {
                     try gate.perform(allowClosing: true) { try store.update(record) }
                 }
             }
-            guard try store.loadSwitch()?.automaticRecoveryAllowed != true,
+            guard gate.isPreparingReset,
+                try store.loadSwitch()?.automaticRecoveryAllowed != true,
                 try store.loadRefresh()?.automaticRecoveryAllowed != true
             else { throw CredentialRecoveryError.writeFailed }
-            if activeSwitch != nil || activeRefresh != nil || activeImport != nil { sealWrites() }
             return true
         } catch {
-            abortClosing()
+            gate.abortClosing(resetOnly: true)
             return false
         }
     }

@@ -31,6 +31,7 @@ final class MenuBarPresetApplication {
             (menuBar.arrangement?.orderedIDs ?? [])
             + (menuBar.gaugeLaneIDs ?? []).map(\.rawValue)
             + (menuBar.percentageLaneIDs ?? []).map(\.rawValue)
+            + (menuBar.resetLaneIDs ?? []).map(\.rawValue)
             + (menuBar.additionalLaneIDs ?? []).map(\.rawValue) + fixed.map(\.rawValue)
         var seen = Set<String>()
         return ordered.filter { selected.contains(AntigravityQuotaLaneID(rawValue: $0)) && seen.insert($0).inserted }

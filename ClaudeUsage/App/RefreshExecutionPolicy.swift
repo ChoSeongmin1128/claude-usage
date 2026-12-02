@@ -76,6 +76,11 @@ enum RefreshExecutionPolicy {
     }
 }
 
+nonisolated struct ClaudeWebUsageDeferred: Error {
+    let deadline: Date
+    let scope: ServerRetryScope
+}
+
 nonisolated struct ServerRetryScope: Hashable, Sendable {
     let service: PopoverService
     let owner: String
@@ -84,6 +89,14 @@ nonisolated struct ServerRetryScope: Hashable, Sendable {
     var claudeWebLoginFallback: Self? {
         guard service == .claude, source.hasPrefix("web:") else { return nil }
         return Self(service: .claude, owner: "", source: source)
+    }
+
+    static func claudeWeb(account: ClaudeAccount) -> Self {
+        claudeWeb(reference: account.id, organization: account.userSelectedPreferredOrganizationID)
+    }
+
+    func admitsClaudeWebUsage(at resolved: Self) -> Bool {
+        self == resolved || self == resolved.claudeWebLoginFallback
     }
 
     static func claudeWeb(reference: String, organization: String?) -> Self {
