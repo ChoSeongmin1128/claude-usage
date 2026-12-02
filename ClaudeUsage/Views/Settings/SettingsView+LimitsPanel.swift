@@ -87,6 +87,9 @@ extension SettingsView {
 
     func providerLimitRows(for provider: AppProviderKind) -> [LimitSettingsRow] {
         let _ = runtimeEnvironmentRefreshTick
+        guard let service = provider.runtimeService else { return [] }
+        let selectedNotifications = settings.notificationTargets.providers[service.rawValue]?.selectedIDs ?? []
+        let inventory = notificationManager.inventories[service] ?? []
         if provider == .antigravity {
             let selected =
                 (antigravitySettings.state.display?.menuBar.textLaneIDs(
@@ -95,13 +98,14 @@ extension SettingsView {
             let unique = selected.reduce(into: [AntigravityQuotaLaneID]()) { result, id in
                 if !result.contains(id) { result.append(id) }
             }
-            return LimitSettingsTable.antigravityRows(
+            let rows = LimitSettingsTable.antigravityRows(
                 lanes: antigravityObservedLanes.map { ($0.id.rawValue, "\($0.scopeTitle) · \($0.cadenceTitle)") },
-                limits: notificationManager.inventories[.antigravity] ?? [],
+                limits: inventory,
                 selectedIDs: unique, titles: gaugeSelection(.antigravity).titles)
+            return LimitSettingsTable.includingMissingNotificationTargets(
+                rows, service: service, selectedIDs: selectedNotifications, inventory: inventory)
         }
-        guard let service = provider.runtimeService,
-            let catalog = UsageItemCatalogRegistry.catalog(for: service)
+        guard let catalog = UsageItemCatalogRegistry.catalog(for: service)
         else { return [] }
         let codexUsage = service == .codex ? codexLastUsage?() : nil
         let storedItems = settings.popoverItems(for: service)
@@ -125,7 +129,8 @@ extension SettingsView {
                 rows.append(LimitSettingsRow(id: id, title: "\(selection.titles[id] ?? "한도") (데이터 없음)", quotaID: id))
             }
         }
-        return rows
+        return LimitSettingsTable.includingMissingNotificationTargets(
+            rows, service: service, selectedIDs: selectedNotifications, inventory: inventory)
     }
 
     private func isNotificationSelected(_ limit: UsageLimit) -> Bool {

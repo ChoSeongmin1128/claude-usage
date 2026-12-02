@@ -48,7 +48,22 @@ struct PopoverAccountRowData: Identifiable, Equatable {
     var resetCreditSummary: ResetCreditSummary?
     var resetCreditIsNew = false
     var resetCreditReceipt: ResetCreditSeenReceipt?
-    var resetCreditAvailability: QuotaAvailability = .empty
+    var comparisonExpiresAt: Date?
+    var quotaAvailability: QuotaAvailability = .empty
+    var codexSessionSlot: String?
+    var codexWeeklySlot: String?
+
+    func quota(weekly: Bool) -> QuotaAvailability.Row? {
+        switch service {
+        case .claude:
+            return quotaAvailability.row(legacyKey: weekly ? "weekly" : "fiveHour")
+        case .codex:
+            guard let slot = weekly ? codexWeeklySlot : codexSessionSlot else { return nil }
+            return quotaAvailability.row(legacyKey: "base", slot: slot)
+        case .antigravity:
+            return nil
+        }
+    }
 }
 
 /// 여러 계정을 켜고 계정이 2개 이상일 때 팝오버에 넘기는 계정 목록
@@ -98,7 +113,7 @@ struct MultiAccountPresentation: Equatable {
             let credits = row.resetCreditSummary.map {
                 PopoverResetCreditsSectionData(
                     summary: $0, isNew: row.resetCreditIsNew, receipt: row.resetCreditReceipt,
-                    availability: row.resetCreditAvailability)
+                    availability: row.quotaAvailability)
             }
             return AccountResetCreditGroup.Entry(row: row, label: label, credits: credits)
         }
@@ -122,6 +137,17 @@ struct AccountQuotaGroup {
     let entries: [Entry]
     let timeStyle: TimeFormatStyle
     let runtimeMetric: PopoverUsageSectionData?
+
+    var compactRowCount: Int {
+        1
+            + entries.reduce(0) { rows, entry in
+                rows + (entry.window != nil && entry.row.status != .current ? 2 : 1)
+            }
+    }
+
+    func quota(for entry: Entry) -> QuotaAvailability.Row? {
+        entry.row.isRuntime ? runtimeMetric?.quota : entry.row.quota(weekly: weekly)
+    }
 
     var expectedSeconds: Int { weekly ? UsageWindowLength.weekly : UsageWindowLength.fiveHour }
     var periods: Set<Int> { Set(entries.compactMap { $0.window.map { $0.lengthSeconds ?? expectedSeconds } }) }

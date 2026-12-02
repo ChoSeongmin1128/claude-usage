@@ -330,7 +330,7 @@ class AppSettings: ObservableObject {
     @Published var menuBarQuotaPreferences: MenuBarQuotaPreferences {
         didSet { menuBarQuotaPreferences.save(to: defaults) }
     }
-    @Published private var storedNotificationTargets: NotificationTargetPreferences
+    @Published private(set) var storedNotificationTargets: NotificationTargetPreferences
     @Published private(set) var preferenceSaveError: String?
     var notificationTargets: NotificationTargetPreferences {
         get { storedNotificationTargets }
@@ -1348,6 +1348,7 @@ class AppSettings: ObservableObject {
     /// 표시, 알림, 동작 설정을 처음 설치한 상태로 되돌린다. 계정 연결, 서비스 사용 여부, 조직 선택,
     /// 로그인 시 자동 시작은 사용자의 환경이라 건드리지 않는다.
     func resetToDefaults() {
+        menuBarDesign = MenuBarDesign.defaultForNewInstall
         menuBarColorMode = .always
         timeFormat = .h24
         circularDisplayMode = .usage

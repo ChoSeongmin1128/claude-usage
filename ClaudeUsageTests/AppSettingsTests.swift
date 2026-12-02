@@ -4,6 +4,19 @@ import XCTest
 
 @MainActor
 final class AppSettingsTests: XCTestCase {
+    func testRestoringDefaultsUsesTheNewInstallMenuBarDesign() throws {
+        let suite = "AppSettingsTests.menuBarDesign.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = AppSettings(defaults: defaults)
+        settings.menuBarDesign = .classic
+
+        settings.resetToDefaults()
+
+        XCTAssertEqual(settings.menuBarDesign, .modern)
+        XCTAssertEqual(AppSettings(defaults: defaults).menuBarDesign, .modern)
+    }
+
     func testHoverDelayPersistsRestoresSnapshotAndResets() throws {
         let suite = "AppSettingsTests.hoverDelay.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

@@ -21,9 +21,11 @@ enum RuntimeProviderRefreshCoordinator {
         force: Bool,
         respectBackoffWithoutPayload: Bool = true
     ) -> RuntimeRefreshPreparation {
-        let shouldRespectBackoff = !force && (respectBackoffWithoutPayload || state.lastSuccessfulPayload != nil)
-        if shouldRespectBackoff,
-           let nextAllowedAt = state.nextRefreshAllowedAt,
+        let shouldRespectLocalBackoff = !force && (respectBackoffWithoutPayload || state.lastSuccessfulPayload != nil)
+        let nextAllowedAt = [
+            state.serverRetryNotBefore, shouldRespectLocalBackoff ? state.nextRefreshAllowedAt : nil,
+        ].compactMap { $0 }.max()
+        if let nextAllowedAt,
            let remainingSeconds = RefreshExecutionPolicy.remainingBackoffSeconds(until: nextAllowedAt)
         {
             return .skip(.backoff(remainingSeconds: remainingSeconds, nextAllowedAt: nextAllowedAt))
@@ -67,6 +69,7 @@ enum RuntimeProviderRefreshCoordinator {
         state.isLoading = false
         state.loadingStartedAt = nil
         state.nextRefreshAllowedAt = nil
+        state.serverRetryNotBefore = nil
         state.hasAuthError = false
     }
 
@@ -79,6 +82,11 @@ enum RuntimeProviderRefreshCoordinator {
         state.isLoading = false
         state.loadingStartedAt = nil
         state.lastAttemptMetadata = metadata
+
+        if let seconds = RefreshExecutionPolicy.serverRetryAfterSeconds(for: error), seconds > 0 {
+            let retryNotBefore = Date().addingTimeInterval(TimeInterval(seconds))
+            state.serverRetryNotBefore = max(state.serverRetryNotBefore ?? retryNotBefore, retryNotBefore)
+        }
 
         if error.isTemporaryFailure {
             let backoff = RefreshExecutionPolicy.nextBackoffDate(

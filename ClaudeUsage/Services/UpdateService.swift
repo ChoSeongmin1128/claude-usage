@@ -52,7 +52,6 @@ private enum UpdateEngineMessages {
     nonisolated static let githubFallback = "새 버전이 있으면 다운로드 페이지로 안내합니다"
     nonisolated static let sparkleSchedulerReady = "30분마다 새 버전을 확인하고, 있으면 자동으로 준비합니다"
     nonisolated static let sparkleInteractiveStarted = "업데이트 확인 창을 열었습니다"
-    nonisolated static let updateSessionInProgress = "이미 업데이트를 확인하는 중입니다"
     nonisolated static let downloadCancelled = "업데이트 다운로드를 취소했습니다"
     nonisolated static let checkDidNotFinish = "업데이트 확인이 끝나지 않았습니다. 잠시 뒤 다시 확인합니다"
 
@@ -68,6 +67,7 @@ private enum UpdateSessionOrigin: Sendable {
 }
 
 nonisolated enum UpdateCheckResult: Sendable {
+    case alreadyChecking
     case available(UpdateInfo)
     case upToDate(message: String?)
     case error(String)
@@ -208,14 +208,7 @@ final class GitHubReleaseUpdateEngine: AppUpdateEngine {
 
     private func finishCheck(result: UpdateCheckResult) async -> UpdateCheckResult {
         await MainActor.run {
-            switch result {
-            case .available(let update):
-                UpdateRuntimeState.shared.markUpdateAvailable(update)
-            case .upToDate(let message):
-                UpdateRuntimeState.shared.markUpToDate(message: message ?? "최신 버전입니다")
-            case .error(let message):
-                UpdateRuntimeState.shared.markFailed(message: message)
-            }
+            UpdateRuntimeState.shared.applyCheckResult(result)
         }
 
         return result
@@ -341,6 +334,7 @@ final class SparkleUpdateEngine: NSObject, AppUpdateEngine, SPUUpdaterDelegate, 
     private var activeSessionOrigin: UpdateSessionOrigin?
     private var pendingCheckContinuation: CheckedContinuation<UpdateCheckResult, Never>?
     private var pendingCheckID: UUID?
+    private var timedOutWaitingForSparkle = false
     /// Sparkle이 확인을 시작하지 않으면 콜백이 오지 않는다. 다운로드까지 기다릴 수 있게 넉넉히 잡는다.
     private static let checkCompletionTimeout: Duration = .seconds(600)
     private var lastCycleResult: UpdateCheckResult?
@@ -372,9 +366,15 @@ final class SparkleUpdateEngine: NSObject, AppUpdateEngine, SPUUpdaterDelegate, 
         ensureUpdaterStartedIfNeeded()
         publishEngineMetadata()
 
-        if updater.sessionInProgress {
-            return .error(UpdateEngineMessages.updateSessionInProgress)
+        if updater.sessionInProgress || pendingCheckContinuation != nil {
+            if timedOutWaitingForSparkle, case .error = UpdateRuntimeState.shared.phase {
+                let result = UpdateCheckResult.error("이전 업데이트 확인이 아직 응답하지 않습니다. 앱을 다시 열면 새로 확인할 수 있습니다.")
+                UpdateRuntimeState.shared.applyCheckResult(result)
+                return result
+            }
+            return .alreadyChecking
         }
+        timedOutWaitingForSparkle = false
 
         activeSessionOrigin = .background
         lastCycleResult = nil
@@ -389,7 +389,10 @@ final class SparkleUpdateEngine: NSObject, AppUpdateEngine, SPUUpdaterDelegate, 
             Task { [weak self] in
                 try? await Task.sleep(for: Self.checkCompletionTimeout)
                 guard let self, self.pendingCheckID == checkID else { return }
-                self.resumePendingCheckIfNeeded(with: .error(UpdateEngineMessages.checkDidNotFinish))
+                self.timedOutWaitingForSparkle = true
+                let result = UpdateCheckResult.error(UpdateEngineMessages.checkDidNotFinish)
+                if UpdateRuntimeState.shared.isChecking { UpdateRuntimeState.shared.applyCheckResult(result) }
+                self.resumePendingCheckIfNeeded(with: result)
             }
         }
     }
@@ -439,7 +442,7 @@ final class SparkleUpdateEngine: NSObject, AppUpdateEngine, SPUUpdaterDelegate, 
         publishEngineMetadata()
 
         if runImmediate {
-            beginBackgroundCheck(origin: .background)
+            Task { _ = await self.checkForUpdates() }
         }
     }
 
@@ -486,18 +489,6 @@ final class SparkleUpdateEngine: NSObject, AppUpdateEngine, SPUUpdaterDelegate, 
     private func publishEngineMetadata() {
         synchronizeFeedConfiguration(resetCycle: false)
         UpdateRuntimeState.shared.applyEngineStatus(Self.sparkleConfigurationStatus())
-    }
-
-    private func beginBackgroundCheck(origin: UpdateSessionOrigin) {
-        synchronizeFeedConfiguration(resetCycle: false)
-        ensureUpdaterStartedIfNeeded()
-        guard updater.sessionInProgress == false else { return }
-
-        activeSessionOrigin = origin
-        lastCycleResult = nil
-        updater.automaticallyDownloadsUpdates = true
-        UpdateRuntimeState.shared.beginChecking()
-        updater.checkForUpdatesInBackground()
     }
 
     private func updateInfo(for item: SUAppcastItem) -> UpdateInfo {
@@ -604,14 +595,7 @@ final class SparkleUpdateEngine: NSObject, AppUpdateEngine, SPUUpdaterDelegate, 
         let result = defaultResult(for: error)
         lastCycleResult = result
 
-        switch result {
-        case .available(let update):
-            UpdateRuntimeState.shared.markUpdateAvailable(update)
-        case .upToDate(let message):
-            UpdateRuntimeState.shared.markUpToDate(message: message ?? "최신 버전입니다")
-        case .error(let message):
-            UpdateRuntimeState.shared.markFailed(message: message)
-        }
+        UpdateRuntimeState.shared.applyCheckResult(result)
 
         resumePendingCheckIfNeeded(with: result)
     }
@@ -689,19 +673,14 @@ final class SparkleUpdateEngine: NSObject, AppUpdateEngine, SPUUpdaterDelegate, 
         let result = SparkleUpdateResultInterpreter.resolve(error: error, fallback: lastCycleResult)
         lastCycleResult = result
 
-        switch result {
-        case .available(let update):
-            UpdateRuntimeState.shared.markUpdateAvailable(update)
-        case .upToDate(let message):
-            UpdateRuntimeState.shared.markUpToDate(message: message ?? "최신 버전입니다")
-        case .error(let message):
-            UpdateRuntimeState.shared.markFailed(message: message)
-        }
+        UpdateRuntimeState.shared.applyCheckResult(result)
 
         resumePendingCheckIfNeeded(with: result)
     }
 
     func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
+        let finishedAfterTimeout = timedOutWaitingForSparkle
+        timedOutWaitingForSparkle = false
         let foundUpdate: Bool
         if case .available = lastCycleResult { foundUpdate = true } else { foundUpdate = false }
         OperationalLog.record(
@@ -711,15 +690,10 @@ final class SparkleUpdateEngine: NSObject, AppUpdateEngine, SPUUpdaterDelegate, 
         cycleStartedAt = nil
         let result = defaultResult(for: error)
 
-        if case .checking = UpdateRuntimeState.shared.phase {
-            switch result {
-            case .available(let update):
-                UpdateRuntimeState.shared.markUpdateAvailable(update)
-            case .upToDate(let message):
-                UpdateRuntimeState.shared.markUpToDate(message: message ?? "최신 버전입니다")
-            case .error(let message):
-                UpdateRuntimeState.shared.markFailed(message: message)
-            }
+        if UpdateRuntimeState.shared.isChecking {
+            UpdateRuntimeState.shared.applyCheckResult(result)
+        } else if finishedAfterTimeout, case .error = UpdateRuntimeState.shared.phase {
+            UpdateRuntimeState.shared.applyCheckResult(result)
         }
 
         resumePendingCheckIfNeeded(with: result)

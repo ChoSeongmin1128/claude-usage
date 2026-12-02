@@ -6,34 +6,65 @@ import Foundation
 /// 배치 진단에 필요한 항목만 담는 별도 채널을 둔다. 여기에 들어가는 값은
 /// 위치/불리언/치수뿐이다.
 enum StatusItemDiagnosticsLog {
-    nonisolated private static let queue = DispatchQueue(
-        label: "claudeusage.status-item-diagnostics",
-        qos: .utility
-    )
-    nonisolated private static let rotateBytes = 256 * 1024
-
-    nonisolated private static let fileURL: URL = {
-        let directory = FileManager.default.homeDirectoryForCurrentUser
+    nonisolated private static let writer = Writer(
+        directory: FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs")
             .appendingPathComponent(AppDistribution.current.applicationSupportDirectoryName)
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        return directory.appendingPathComponent("status-item.log")
-    }()
+    )
 
-    nonisolated static var path: String { fileURL.path }
+    nonisolated static var path: String { writer.fileURL.path }
 
     nonisolated static func record(_ message: String) {
-        let line = "\(timestamp()) \(message)\n"
-        queue.async {
-            rotateIfNeeded()
-            guard let data = line.data(using: .utf8) else { return }
-            guard let handle = try? FileHandle(forWritingTo: fileURL) else {
-                try? data.write(to: fileURL)
-                return
+        writer.record("\(timestamp()) \(message)\n")
+    }
+
+    nonisolated static func sealWritesForReset() async {
+        await writer.sealWrites()
+    }
+
+    nonisolated final class Writer: @unchecked Sendable {
+        private let queue = DispatchQueue(label: "claudeusage.status-item-diagnostics", qos: .utility)
+        private let rotateBytes = 256 * 1024
+        let fileURL: URL
+        // Accessed only on queue.
+        private var isSealed = false
+
+        init(directory: URL) {
+            fileURL = directory.appendingPathComponent("status-item.log")
+        }
+
+        func record(_ line: String) {
+            queue.async { [self] in
+                guard !isSealed else { return }
+                rotateIfNeeded()
+                let data = Data(line.utf8)
+                guard let handle = try? FileHandle(forWritingTo: fileURL) else {
+                    try? FileManager.default.createDirectory(
+                        at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try? data.write(to: fileURL)
+                    return
+                }
+                handle.seekToEndOfFile()
+                try? handle.write(contentsOf: data)
+                try? handle.close()
             }
-            handle.seekToEndOfFile()
-            try? handle.write(contentsOf: data)
-            try? handle.close()
+        }
+
+        func sealWrites() async {
+            await withCheckedContinuation { continuation in
+                queue.async { [self] in
+                    isSealed = true
+                    continuation.resume()
+                }
+            }
+        }
+
+        private func rotateIfNeeded() {
+            let size = (try? FileManager.default.attributesOfItem(atPath: fileURL.path))?[.size] as? Int ?? 0
+            guard size > rotateBytes else { return }
+            let old = fileURL.deletingLastPathComponent().appendingPathComponent("status-item.log.old")
+            try? FileManager.default.removeItem(at: old)
+            try? FileManager.default.moveItem(at: fileURL, to: old)
         }
     }
 
@@ -54,13 +85,5 @@ enum StatusItemDiagnosticsLog {
             parts.second ?? 0,
             (parts.nanosecond ?? 0) / 1_000_000
         )
-    }
-
-    nonisolated private static func rotateIfNeeded() {
-        let size = (try? FileManager.default.attributesOfItem(atPath: fileURL.path))?[.size] as? Int ?? 0
-        guard size > rotateBytes else { return }
-        let old = fileURL.deletingLastPathComponent().appendingPathComponent("status-item.log.old")
-        try? FileManager.default.removeItem(at: old)
-        try? FileManager.default.moveItem(at: fileURL, to: old)
     }
 }

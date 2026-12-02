@@ -16,6 +16,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     lazy var refreshConfiguration = RuntimeRefreshConfiguration(settings: .shared)
     let sessionActivityMonitor = SessionActivityMonitor()
     var lastPopoverOpenedAt: Date?
+    var claudePreparedRetryScope: ServerRetryScope?
+    var resetFollowUpDueDates: [PopoverService: Date] = [:]
+    var antigravityRefreshTask: Task<Void, Never>?
+    var antigravityRefreshGeneration: UInt64 = 0
     var resetFollowUpTimers: [PopoverService: Timer] = [:]
     var popoverCloseObserver: NSObjectProtocol?
     var resetCreditViewedReceipts: [String: ResetCreditSeenReceipt] = [:]

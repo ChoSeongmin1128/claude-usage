@@ -96,6 +96,8 @@ extension AppDelegate {
                 guard let self else { return }
                 self.refreshConfiguration = configuration
                 self.syncRefreshTimerState()
+                self.scheduleResetFollowUps()
+                self.usageAccountsController.refreshIfNeeded()
             },
             onUpdateConfigurationChanged: { [weak self] in
                 self?.syncUpdateCheckState(runImmediate: true)
@@ -113,6 +115,9 @@ extension AppDelegate {
             },
             onClaudeCredentialContextChanged: { [weak self] in
                 self?.handleClaudeCredentialContextChanged()
+            },
+            onAntigravityDisabled: { [weak self] in
+                self?.cancelAntigravityRefresh()
             },
             onUsageDisplayModeChanged: { [weak self] in
                 guard let self else { return }
@@ -300,7 +305,7 @@ extension AppDelegate {
             if isCodexDisplayAccountAvailable {
                 codexError = nil
                 hasCodexAuthError = false
-                nextCodexRefreshAllowedAt = nil
+                nextCodexRefreshAllowedAt = runtimeProviderState(for: .codex).serverRetryNotBefore
             }
         case .antigravity:
             return
@@ -342,6 +347,7 @@ extension AppDelegate {
     func clearRuntimeServiceState(_ service: PopoverService) {
         if service == .codex { codexRefreshController.cancel() }
         if service == .antigravity {
+            cancelAntigravityRefresh()
             syncRuntimePresentation()
             return
         }
@@ -393,11 +399,50 @@ extension AppDelegate {
         }
     }
 
+    private func claudeServerRetryScope() -> ServerRetryScope? {
+        guard let account = ClaudeAccountStore.shared.activeAccount() else { return nil }
+        switch account.kind {
+        case .claudeCodeExternal:
+            let slot = ClaudeCodeLoginSlot.defaultSlot()
+            guard let identity = slot.identity() else { return nil }
+            return .claudeCode(source: slot.configDirectory.path, identity: identity)
+        case .webSession:
+            return .claudeWeb(
+                reference: account.id,
+                organization: account.userSelectedPreferredOrganizationID ?? account.identity.organizationID)
+        }
+    }
+
+    private func restoreServerRetry(for service: PopoverService, scope: ServerRetryScope?) {
+        guard let deadline = usageAccountsController.serverRetryDeadline(for: scope) else { return }
+        var state = runtimeProviderState(for: service)
+        state.serverRetryNotBefore = max(state.serverRetryNotBefore ?? deadline, deadline)
+        state.nextRefreshAllowedAt = max(state.nextRefreshAllowedAt ?? deadline, deadline)
+        setRuntimeProviderState(state, for: service)
+    }
+
+    private func recordServerRetry(_ error: APIError, scope: ServerRetryScope?) {
+        if let seconds = RefreshExecutionPolicy.serverRetryAfterSeconds(for: error) {
+            usageAccountsController.recordServerRetry(seconds, for: scope)
+        }
+    }
+
     func prepareRefresh(
         for service: PopoverService,
         force: Bool,
         respectBackoffWithoutPayload: Bool = true
     ) -> Bool {
+        if service == .claude {
+            let scope = claudeServerRetryScope()
+            if scope != claudePreparedRetryScope {
+                claudePreparedRetryScope = scope
+                updateRuntimeProviderState(for: service) { state in
+                    if state.serverRetryNotBefore != nil { state.nextRefreshAllowedAt = nil }
+                    state.serverRetryNotBefore = nil
+                }
+            }
+            restoreServerRetry(for: service, scope: scope)
+        }
         var state = runtimeProviderState(for: service)
         let preparation = RuntimeProviderRefreshCoordinator.prepareForRefresh(
             state: &state,
@@ -408,6 +453,7 @@ extension AppDelegate {
 
         switch preparation {
         case .start:
+            consumeResetFollowUp(for: service)
             if service == .claude {
                 popoverViewModel.nextUsageRetryAt = state.nextRefreshAllowedAt
             }
@@ -505,6 +551,16 @@ extension AppDelegate {
     }
 
     private func applyClaudeFailure(_ error: APIError, metadata: RuntimeProviderFetchMetadata?, syncHealth: Bool) {
+        let currentScope = claudeServerRetryScope()
+        if let source = metadata?.account?.source, source.role == .web,
+            let scope = currentScope,
+            scope.claudeWebLoginFallback == ServerRetryScope.claudeWeb(reference: source.reference, organization: nil)
+        {
+            recordServerRetry(
+                error, scope: .claudeWeb(reference: source.reference, organization: source.organizationID))
+        } else if claudePreparedRetryScope == currentScope {
+            recordServerRetry(error, scope: currentScope?.claudeWebLoginFallback ?? currentScope)
+        }
         if error.isDefinitiveAuthFailure { usageAccountsController.forgetDisplayObservation(for: .claude) }
         var state = runtimeProviderState(for: .claude)
         let resolution = RuntimeProviderRefreshCoordinator.applyFailure(
@@ -555,7 +611,10 @@ extension AppDelegate {
                 }
                 applyCodexFailure(error, attemptedAccount: account)
             },
-            onSelectedAccountChanged: { [weak self] in self?.usageAccountsController.rediscover() }
+            onSelectedAccountChanged: { [weak self] in self?.usageAccountsController.rediscover() },
+            restoreServerRetry: { [weak self] scope in self?.restoreServerRetry(for: .codex, scope: scope) },
+            recordServerRetry: { [weak self] error, scope in self?.recordServerRetry(error, scope: scope) },
+            didFinishPreparation: { [weak self] in self?.scheduleResetFollowUps() }
         )
     }
 
@@ -616,40 +675,42 @@ extension AppDelegate {
         syncRuntimePresentation()
     }
 
-    func refreshAntigravityUsage(force: Bool = false) {
-        guard ServiceSelectionHelper
-            .isEnabled(
-                .antigravity,
-                settings: AppSettings.shared
-            )
-        else {
-            return
-        }
-        // 자동 조회는 2분 하한을 지킨다. 실패 상태에서는 팝오버를 열 때마다 조회가 요청되고, AGY 보고는
-        // 로그아웃 상태에서 제한 시간까지 기다리므로 여기서 막는다.
+    func cancelAntigravityRefresh() {
+        antigravityRefreshGeneration &+= 1
+        antigravityRefreshTask?.cancel()
+    }
+
+    @discardableResult
+    func refreshAntigravityUsage(force: Bool = false) -> Bool {
+        guard !isTerminating, AppSettings.shared.isProviderEnabled(.antigravity) else { return false }
+        let previous = antigravityRefreshTask
+        guard previous == nil || previous?.isCancelled == true else { return false }
         if !force, let lastAttemptAt = currentAntigravityRuntimeSnapshot.lastAttemptAt,
             Date().timeIntervalSince(lastAttemptAt) < AdaptiveRefreshPolicy.minimumInterval
         {
-            return
+            return false
         }
-        Task { [weak self] in
+        antigravityRefreshGeneration &+= 1
+        let generation = antigravityRefreshGeneration
+        antigravityRefreshTask = Task { [weak self] in
             guard let self else { return }
-            // The first refresh must wait until startup migration has
-            // completed. Bootstrap itself does not refresh, so launch still
-            // produces exactly one transaction.
-            await antigravityRuntimeBootstrapTask?
-                .value
-            let runtime =
-                await antigravityRuntimeTask
-                    .value
-            _ = await runtime
-                .runtimeController
-                .refresh(
-                    trigger:
-                        force
-                            ? .manual
-                            : .scheduled
-                )
+            defer {
+                if generation == self.antigravityRefreshGeneration {
+                    self.antigravityRefreshTask = nil
+                    self.scheduleResetFollowUps()
+                }
+            }
+            await previous?.value
+            await antigravityRuntimeBootstrapTask?.value
+            let runtime = await antigravityRuntimeTask.value
+            guard !Task.isCancelled, !isTerminating, AppSettings.shared.isProviderEnabled(.antigravity) else { return }
+            let snapshot = await runtime.runtimeController.refresh(trigger: force ? .manual : .scheduled)
+            guard !Task.isCancelled, !isTerminating, AppSettings.shared.isProviderEnabled(.antigravity) else { return }
+            if let attemptedAt = snapshot.lastAttemptAt {
+                consumeResetFollowUp(for: .antigravity, now: attemptedAt)
+            }
+            NotificationManager.shared.checkAntigravityThresholds(snapshot: snapshot)
         }
+        return true
     }
 }

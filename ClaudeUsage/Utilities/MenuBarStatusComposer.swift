@@ -244,8 +244,10 @@ enum MenuBarStatusComposer {
             isStale: isStale,
             secondaryColor: secondaryColor
         )
-        let tooltip = [status.tooltip, usage == nil ? projection?.tooltip : nil]
-            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
+        let tooltip = staleAnnotatedTooltip(
+            [status.tooltip, usage == nil ? projection?.tooltip : nil]
+                .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n"),
+            isStale: isStale)
         let reset = usage == nil ? nil : resolvedProjection.resetText
         let renderKey = providerRenderKey(
             kind: .claude,
@@ -332,8 +334,10 @@ enum MenuBarStatusComposer {
             isStale: isStale,
             secondaryColor: secondaryColor
         )
-        let tooltip = [status.tooltip, usage == nil ? projection?.tooltip : nil]
-            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
+        let tooltip = staleAnnotatedTooltip(
+            [status.tooltip, usage == nil ? projection?.tooltip : nil]
+                .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n"),
+            isStale: isStale)
         let reset = usage == nil ? nil : resolvedProjection.resetText
         let renderKey = providerRenderKey(
             kind: .codex,

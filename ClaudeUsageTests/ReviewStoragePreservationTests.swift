@@ -904,7 +904,8 @@ private struct StorageReviewLoginItemService: LoginItemManaging {
 
 private final class StorageReviewNotificationDeliverer: NotificationDelivering {
     private(set) var deliveredCount = 0
-    func requestPermission() { XCTFail("Storage fixture must not request notification permission") }
+    func requestPermission() async { XCTFail("Storage fixture must not request notification permission") }
+    func isPermissionDenied() async -> Bool { false }
     func deliver(title: String, body: String) { deliveredCount += 1 }
 }
 

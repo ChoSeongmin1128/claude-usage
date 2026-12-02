@@ -26,6 +26,7 @@ struct CompactPopoverHeaderContext: Equatable {
 
     let accountLabel: String?
     let status: Status?
+    var showsPreviousValue = false
     var lastSuccessLabel: String? = nil
     var failureHelpText: String? = nil
 
@@ -34,7 +35,8 @@ struct CompactPopoverHeaderContext: Equatable {
     }
 
     var labels: [String] {
-        [accountLabel, status?.label, lastSuccessLabel].compactMap { value in
+        [accountLabel, showsPreviousValue ? UsageStatusLabel.previousValue : nil, status?.label, lastSuccessLabel]
+            .compactMap { value in
             guard let value, !value.isEmpty else { return nil }
             return value
         }
@@ -47,7 +49,8 @@ enum CompactPopoverHeaderPresentationPolicy {
     /// 상단 한 줄에 노출한다.
     static func resolve(
         showsAccount: Bool, accountLabel: String?, isLoading: Bool, isAuthenticationRequired: Bool,
-        hasRefreshError: Bool, claudeCodeCredentialIssue: ClaudeCodeCredentialIssue? = nil
+        hasRefreshError: Bool, showsPreviousValue: Bool = false,
+        claudeCodeCredentialIssue: ClaudeCodeCredentialIssue? = nil
     ) -> CompactPopoverHeaderContext? {
         let accountLabel = showsAccount ? accountLabel : nil
         let status: CompactPopoverHeaderContext.Status?
@@ -65,9 +68,9 @@ enum CompactPopoverHeaderPresentationPolicy {
             status = nil
         }
 
-        guard accountLabel != nil || status != nil else { return nil }
+        guard accountLabel != nil || status != nil || showsPreviousValue else { return nil }
         return CompactPopoverHeaderContext(
-            accountLabel: accountLabel, status: status,
+            accountLabel: accountLabel, status: status, showsPreviousValue: showsPreviousValue,
             failureHelpText: status == .executableNotFound
                 ? ClaudeCodeCredentialIssue.executableNotFoundExplanation : nil)
     }

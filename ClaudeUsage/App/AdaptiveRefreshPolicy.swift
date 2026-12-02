@@ -53,6 +53,13 @@ nonisolated enum AdaptiveRefreshPolicy {
         return [quiet, retryAllowedAt].compactMap { $0 }.filter { $0 > now }.max()
     }
 
+    static func resetFollowUpFireDate(
+        due: Date, now: Date, minimumAllowedAt: Date? = nil,
+        retryAllowedAt: Date? = nil, inFlightStaleAt: Date? = nil
+    ) -> Date {
+        [due, now, minimumAllowedAt, retryAllowedAt, inFlightStaleAt].compactMap { $0 }.max() ?? now
+    }
+
     static func nextResetFollowUp(resetDates: [Date], now: Date) -> Date? {
         resetDates.map { $0.addingTimeInterval(resetFollowUpDelay) }.filter { $0 > now }.min()
     }

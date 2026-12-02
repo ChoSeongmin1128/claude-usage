@@ -68,7 +68,9 @@ final class PopoverViewModel: ObservableObject {
     @Published var usageHealthSnapshot: ClaudeAPIService.UsageHealthSnapshot?
     @Published var nextUsageRetryAt: Date?
     /// 계정이 2개 이상인 서비스만 들어 있다.
-    @Published var multiAccount: [PopoverService: MultiAccountPresentation] = [:]
+    @Published var multiAccount: [PopoverService: MultiAccountPresentation] = [:] {
+        didSet { scheduleComparisonExpiration() }
+    }
     struct DisplayedAccount: Equatable {
         let name: String
         let hasMultipleAccounts: Bool
@@ -98,6 +100,8 @@ final class PopoverViewModel: ObservableObject {
     /// 수동 새로고침을 눌렀지만 아직 끝나지 않은 요청. 같은 서비스의 연타를 무시한다.
     @Published private var manualRequestedAt: [PopoverService: Date] = [:]
     private var availabilityTasks: [PopoverService: Task<Void, Never>] = [:]
+    private var comparisonExpirationTask: Task<Void, Never>?
+    var onComparisonExpiration: (() -> Void)?
     private let now: () -> Date
     private static let manualRequestTimeout: TimeInterval = 30
 
@@ -160,6 +164,20 @@ final class PopoverViewModel: ObservableObject {
             guard !Task.isCancelled, let self else { return }
             self.objectWillChange.send()
             self.scheduleAvailabilityRefresh(for: service)
+        }
+    }
+
+    private func scheduleComparisonExpiration() {
+        comparisonExpirationTask?.cancel()
+        comparisonExpirationTask = nil
+        guard let expiration = multiAccount.values.flatMap(\.rows).compactMap(\.comparisonExpiresAt).min() else {
+            return
+        }
+        comparisonExpirationTask = Task { @MainActor [weak self] in
+            guard let delay = self.map({ max(0.05, expiration.timeIntervalSince($0.now())) }) else { return }
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled else { return }
+            self?.onComparisonExpiration?()
         }
     }
 
@@ -412,10 +430,13 @@ final class PopoverViewModel: ObservableObject {
         guard snapshot.hasContent else {
             return snapshot.lastUpdated.map { Self.relativeTimestamp(for: $0) }
         }
-        guard let lastUpdated = snapshot.lastUpdated else {
-            return nil
-        }
+        let previous = snapshot.freshness == .stale ? UsageStatusLabel.previousValue : nil
+        guard let lastUpdated = snapshot.lastUpdated else { return previous }
         let relative = Self.relativeTimestamp(for: lastUpdated)
+        if let previous {
+            let attempt = snapshot.isLoading ? "갱신 중" : (snapshot.error != nil ? "갱신 실패" : nil)
+            return [previous, attempt, "\(relative) 성공"].compactMap { $0 }.joined(separator: " · ")
+        }
         if snapshot.isLoading {
             return "갱신 중 · \(relative) 성공"
         }

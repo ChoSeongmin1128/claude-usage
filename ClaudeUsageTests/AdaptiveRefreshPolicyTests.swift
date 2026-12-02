@@ -15,6 +15,22 @@ final class AdaptiveRefreshPolicyTests: XCTestCase {
                 hasLowRemainingLimit: low))
     }
 
+    func testResetFollowUpWaitsUntilTheLatestRestrictionExpires() {
+        let now = Date(timeIntervalSince1970: 100)
+        let due = now.addingTimeInterval(-1)
+        let minimum = now.addingTimeInterval(15)
+        let retry = now.addingTimeInterval(60)
+        let stale = now.addingTimeInterval(30)
+        XCTAssertEqual(
+            AdaptiveRefreshPolicy.resetFollowUpFireDate(
+                due: due, now: now, minimumAllowedAt: minimum, retryAllowedAt: retry, inFlightStaleAt: stale),
+            retry)
+        XCTAssertEqual(
+            AdaptiveRefreshPolicy.resetFollowUpFireDate(due: due, now: now, minimumAllowedAt: minimum),
+            minimum)
+        XCTAssertEqual(AdaptiveRefreshPolicy.resetFollowUpFireDate(due: due, now: now), now)
+    }
+
     func testIntervalFollowsPopoverRecency() {
         XCTAssertEqual(interval(open: true), 120)
         XCTAssertEqual(interval(openedAgo: 4 * 60), 120)

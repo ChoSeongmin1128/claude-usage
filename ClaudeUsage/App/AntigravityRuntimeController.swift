@@ -58,6 +58,8 @@ actor AntigravityRuntimeController {
     private struct RefreshTransaction: Sendable {
         let id: UUID
         let request: AntigravityRefreshRequest
+        let previousPresentation: AntigravityPresentationState
+        let previousAttemptAt: Date?
     }
 
     private var currentSnapshot =
@@ -75,6 +77,7 @@ actor AntigravityRuntimeController {
         AntigravityManagedRuntimeAvailability
     private var activeRefreshTransactionID: UUID?
     private var shutdownTask: Task<Void, Never>?
+    private var legacyDataCleanupTask: Task<Void, Never>?
     private var lastAttemptAt: Date?
     private var lastSuccessfulAt: Date?
     private var consecutiveFailures = 0
@@ -163,7 +166,7 @@ actor AntigravityRuntimeController {
             didBootstrap = true
             // 이전 버전이 남긴 자료 정리는 설정 이전 결과와 무관하므로 먼저 시작한다.
             let legacyDataCleanup = self.legacyDataCleanup
-            Task.detached(priority: .utility) {
+            legacyDataCleanupTask = Task.detached(priority: .utility) {
                 await legacyDataCleanup()
             }
             guard settingsBootstrap.isReady else {
@@ -218,7 +221,7 @@ actor AntigravityRuntimeController {
     ) async -> AntigravityRuntimeSnapshot {
         let transaction = await withOperationGate {
             () async -> RefreshTransaction? in
-            guard !isShuttingDown else {
+            guard !isShuttingDown, !Task.isCancelled else {
                 return nil
             }
             guard settingsBootstrap.isReady else {
@@ -388,11 +391,18 @@ actor AntigravityRuntimeController {
         let refreshCoordinator =
             self.refreshCoordinator
         let runtimeLifecycle = self.runtimeLifecycle
+        let operationGate = self.operationGate
+        let legacyDataCleanupTask = self.legacyDataCleanupTask
         let task = Task {
             // Quiescing cancels the flight first; the runtime then waits for
             // the cancelled report to reap its process group.
             await refreshCoordinator.quiesceForShutdown()
             await runtimeLifecycle.shutdown()
+            // Mutations admitted before shutdown may still be awaiting storage.
+            // Later callers observe isShuttingDown inside the gate and cannot write.
+            await operationGate.acquire()
+            await operationGate.release()
+            await legacyDataCleanupTask?.value
         }
         shutdownTask = task
         await task.value
@@ -457,10 +467,10 @@ actor AntigravityRuntimeController {
         trigger: AntigravityRefreshTrigger,
         settings: AntigravitySettingsSnapshot
     ) -> RefreshTransaction? {
-        guard !isShuttingDown else {
-            return nil
-        }
+        guard !isShuttingDown, !Task.isCancelled else { return nil }
         let transactionID = UUID()
+        let previousPresentation = currentSnapshot.presentationState
+        let previousAttemptAt = lastAttemptAt
         activeRefreshTransactionID = transactionID
         let refreshing =
             AntigravityPresentationState.refreshing(
@@ -480,28 +490,33 @@ actor AntigravityRuntimeController {
             request: AntigravityRefreshRequest(
                 trigger: trigger,
                 connection: settings.connection
-            )
+            ),
+            previousPresentation: previousPresentation,
+            previousAttemptAt: previousAttemptAt
         )
     }
 
     private func executeRefresh(_ transaction: RefreshTransaction) async -> AntigravityRuntimeSnapshot {
+        defer { restoreAfterCancelledRefresh(transaction) }
         let presentation = await refreshCoordinator.refresh(transaction.request)
-        guard isCurrent(transaction) else { return currentSnapshot }
+        guard isCurrent(transaction), !Task.isCancelled else { return currentSnapshot }
         if let runtimeEnvironment {
             let availability = await runtimeEnvironment.managedAvailability()
-            guard isCurrent(transaction) else { return currentSnapshot }
+            guard isCurrent(transaction), !Task.isCancelled else { return currentSnapshot }
             managedAvailability = availability
         }
         return await withOperationGate {
-            guard isCurrent(transaction) else { return currentSnapshot }
+            guard isCurrent(transaction), !Task.isCancelled else { return currentSnapshot }
             let latestSettings: AntigravitySettingsSnapshot
             do {
                 latestSettings = try await settingsStore.load()
             } catch {
-                guard isCurrent(transaction) else { return currentSnapshot }
+                guard isCurrent(transaction), !Task.isCancelled else { return currentSnapshot }
+                activeRefreshTransactionID = nil
                 return publishBlocked(.typedSettings)
             }
-            guard isCurrent(transaction) else { return currentSnapshot }
+            guard isCurrent(transaction), !Task.isCancelled else { return currentSnapshot }
+            activeRefreshTransactionID = nil
             guard latestSettings.connection == transaction.request.connection else {
                 return publishBlocked(.typedSettings)
             }
@@ -516,6 +531,13 @@ actor AntigravityRuntimeController {
                 readiness: .ready, settings: latestSettings,
                 presentationState: acceptedPresentation)
         }
+    }
+
+    private func restoreAfterCancelledRefresh(_ transaction: RefreshTransaction) {
+        guard Task.isCancelled, isCurrent(transaction) else { return }
+        activeRefreshTransactionID = nil
+        lastAttemptAt = transaction.previousAttemptAt
+        publish(presentationState: transaction.previousPresentation)
     }
 
     private func isCurrent(

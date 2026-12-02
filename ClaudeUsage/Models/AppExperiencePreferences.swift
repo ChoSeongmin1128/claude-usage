@@ -4,6 +4,8 @@ enum MenuBarDesign: String, CaseIterable, Sendable {
     case classic
     case modern
 
+    static var defaultForNewInstall: Self { .modern }
+
     var title: String { self == .classic ? "클래식" : "새 디자인" }
 }
 
@@ -52,7 +54,7 @@ struct AppExperiencePreferences {
         let existing = hasAccountStorage || legacyKeys.contains { defaults.object(forKey: $0) != nil }
         let result = Self(
             isExistingInstall: existing,
-            design: storedDesign ?? (existing ? .classic : .modern),
+            design: storedDesign ?? (existing ? .classic : .defaultForNewInstall),
             designIntroductionDismissed: defaults.object(forKey: "menuBarDesignIntroductionDismissed") as? Bool
                 ?? (!existing || storedDesign != nil),
             welcomeState: defaults.string(forKey: "welcomeState").flatMap(WelcomeState.init(rawValue:))

@@ -449,6 +449,17 @@ nonisolated struct UsageAccountState: Equatable, Sendable {
     var consecutiveFailures = 0
     var issue: Issue?
 
+    func isExpired(at now: Date, maxAge: TimeInterval) -> Bool {
+        guard let fetchedAt, fetchedAt <= now else { return true }
+        return expirationDate(maxAge: maxAge).map { $0 <= now } ?? true
+    }
+
+    func expirationDate(maxAge: TimeInterval) -> Date? {
+        guard let fetchedAt else { return nil }
+        return [fetchedAt.addingTimeInterval(maxAge), usage?.fiveHour?.resetsAt, usage?.weekly?.resetsAt]
+            .compactMap { $0 }.min()
+    }
+
     func status(isArchived: Bool) -> Status {
         if isArchived { return .archived }
         switch issue {

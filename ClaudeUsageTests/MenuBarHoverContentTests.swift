@@ -60,6 +60,48 @@ final class MenuBarHoverContentTests: XCTestCase {
         }
     }
 
+    func testStaleSelectedAccountKeepsUsageWithoutShowingCurrentExhaustion() throws {
+        try withSettings { settings, _ in
+            let now = Date()
+            let usage = ClaudeUsageResponse(
+                fiveHour: UsageWindow(utilization: 25, resetsAt: nil),
+                sevenDay: UsageWindow(utilization: 100, resetsAt: now.addingTimeInterval(900).ISO8601Format()))
+            let current = snapshot(usage: usage)
+            XCTAssertEqual(current.quotaAvailability(now: now).row(legacyKey: "fiveHour")?.status.indicator, .exhausted)
+            for isLoading in [false, true] {
+                let cached = RuntimeProviderSnapshot(
+                    service: .claude, payload: .claude(usage), isLoading: isLoading,
+                    lastUpdated: now.addingTimeInterval(-360), credentialState: .usable,
+                    isDetected: true, canAttemptRefresh: true, hasAuthError: false, cachedAccountObservation: .stale)
+                XCTAssertNil(cached.quotaAvailability(now: now).row(legacyKey: "fiveHour"))
+                XCTAssertNil(cached.quotaAvailability(now: now).row(legacyKey: "weekly"))
+
+                let config = try XCTUnwrap(settings.menuBarDisplayConfig(for: .claude))
+                let menu = MenuBarStatusComposer.claudeSnapshot(
+                    config: config, isStale: cached.freshness == .stale, usage: cached.claudeUsage,
+                    error: nil, hasAuthError: false, hasCredential: true, secondaryColor: .secondaryLabelColor,
+                    icon: nil, renderImages: false, availability: cached.quotaAvailability(now: now))
+                XCTAssertTrue(menu.tooltip.contains(UsageStatusLabel.previousValue))
+                XCTAssertFalse(menu.tooltip.contains("소진"))
+
+                let hover = try XCTUnwrap(
+                    MenuBarHoverUsageContent.catalogProvider(snapshot: cached, settings: settings))
+                XCTAssertTrue(hover.stateText?.contains(UsageStatusLabel.previousValue) == true)
+                XCTAssertNil(hover.quotaNotice)
+                XCTAssertTrue(hover.items.contains { $0.id == "weeklyLimit" && !$0.isUnknown })
+
+                let model = PopoverViewModel()
+                model.update(snapshots: [cached])
+                XCTAssertTrue(
+                    model.runtimeServiceState(for: .claude, settings: settings).meta?
+                        .contains(UsageStatusLabel.previousValue) == true)
+                XCTAssertTrue(
+                    model.compactHeaderContext(for: .claude, settings: settings)?.labels
+                        .contains(UsageStatusLabel.previousValue) == true)
+            }
+        }
+    }
+
     func testAccessibilityHelpIncludesEveryHoverItemWithItsUnitAndState() throws {
         try withSettings { settings, _ in
             settings.usageDisplayMode = .remaining

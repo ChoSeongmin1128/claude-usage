@@ -14,6 +14,10 @@ final class CodexRefreshController {
     private let apiService: CodexAPIService
     private let isEnabled: () -> Bool
     private let prepare: (Bool) -> Bool
+    private let restoreServerRetry: (ServerRetryScope?) -> Void
+    private let recordServerRetry: (APIError, ServerRetryScope?) -> Void
+    private let didFinishPreparation: () -> Void
+    var isPreparing: Bool { preparationID != nil }
     private let clearPresentation: () -> Void
     private let applySuccess: (CodexUsageSnapshot) -> Void
     private let applyFailure: (APIError) -> Void
@@ -31,6 +35,7 @@ final class CodexRefreshController {
     private var requestID: UUID?
     private var credentialGeneration: UUID?
     private var credentialOwner: String?
+    private var credentialRetryScope: ServerRetryScope?
 
     init(
         authManager: CodexAuthManager, apiService: CodexAPIService,
@@ -46,7 +51,10 @@ final class CodexRefreshController {
         },
         applySelected: @escaping (CodexUsageResponse, UsageAccountCandidate, String) -> Void = { _, _, _ in },
         applySelectedFailure: ((APIError, UsageAccountCandidate) -> Void)? = nil,
-        onSelectedAccountChanged: @escaping () -> Void = {}
+        onSelectedAccountChanged: @escaping () -> Void = {},
+        restoreServerRetry: @escaping (ServerRetryScope?) -> Void = { _ in },
+        recordServerRetry: @escaping (APIError, ServerRetryScope?) -> Void = { _, _ in },
+        didFinishPreparation: @escaping () -> Void = {}
     ) {
         self.authManager = authManager
         self.apiService = apiService
@@ -60,6 +68,9 @@ final class CodexRefreshController {
         self.applySelected = applySelected
         self.applySelectedFailure = applySelectedFailure ?? { error, _ in applyFailure(error) }
         self.onSelectedAccountChanged = onSelectedAccountChanged
+        self.restoreServerRetry = restoreServerRetry
+        self.recordServerRetry = recordServerRetry
+        self.didFinishPreparation = didFinishPreparation
     }
 
     /// Invalidate both channels before exposing any status or quota for a different owner.
@@ -98,21 +109,32 @@ final class CodexRefreshController {
         preparationID = id
         preparation = Task { [weak self] in
             guard let self else { return }
+            defer {
+                if preparationID == id {
+                    preparationID = nil
+                    preparation = nil
+                    didFinishPreparation()
+                }
+            }
             do {
                 let credential = try await authManager.loadSnapshot()
                 try budget.check()
                 guard preparationID == id, isEnabled() else { return }
-                let changed = credentialGeneration != credential.generation
+                let scope = ServerRetryScope.codex(credential: credential)
+                let changed = credentialGeneration != credential.generation || credentialRetryScope != scope
                 if changed {
                     request?.cancel()
                     requestID = nil
                     let owner = Self.loginOwner(credential)
                     let sameLogin = owner != nil && owner == credentialOwner
+                        && (credentialRetryScope == nil || credentialRetryScope == scope)
                     credentialGeneration = credential.generation
                     credentialOwner = owner
+                    credentialRetryScope = scope
                     // 같은 로그인의 토큰 회전은 표시를 유지한다. 로그인을 확인하지 못하면 바뀐 것으로 본다.
                     if !sameLogin { clearPresentation() }
                 }
+                restoreServerRetry(scope)
                 guard prepare(force || changed) else { return }
                 start(credential, budget: budget, mayRetryCredentialChange: mayRetryCredentialChange, force: force)
             } catch is CancellationError {
@@ -123,6 +145,7 @@ final class CodexRefreshController {
                 requestID = nil
                 credentialGeneration = nil
                 credentialOwner = nil
+                credentialRetryScope = nil
                 clearPresentation()
                 applyFailure((error as? APIError) ?? .codexReauthRequired(reason: "credential_unavailable"))
             }
@@ -130,7 +153,9 @@ final class CodexRefreshController {
     }
 
     private func refreshSelected(_ candidate: UsageAccountCandidate, force: Bool) {
-        guard requestID == nil, prepare(force) else { return }
+        guard requestID == nil else { return }
+        restoreServerRetry(.codex(account: candidate))
+        guard prepare(force) else { return }
         let id = UUID()
         requestID = id
         request = Task { [weak self] in
@@ -156,6 +181,12 @@ final class CodexRefreshController {
                     onSelectedAccountChanged()
                 } else if error as? UsageAccountFetchError == .loginExpired {
                     applySelectedFailure(.codexReauthRequired(reason: "selected_account_expired"), candidate)
+                } else if case .rateLimited(let retryAfter)? = error as? UsageAccountFetchError {
+                    applySelectedFailure(.rateLimited(retryAfter: retryAfter), candidate)
+                } else if let apiError = error as? APIError,
+                    RefreshExecutionPolicy.serverRetryAfterSeconds(for: apiError) != nil
+                {
+                    applySelectedFailure(apiError, candidate)
                 } else {
                     applySelectedFailure(.codexTokenRefreshTemporary(reason: "owner_refresh_failed"), candidate)
                 }
@@ -184,6 +215,7 @@ final class CodexRefreshController {
                 guard requestID == id, isEnabled() else { return }
                 credentialGeneration = result.credential.generation
                 credentialOwner = Self.loginOwner(result.credential)
+                credentialRetryScope = ServerRetryScope.codex(credential: result.credential)
                 applySuccess(result)
                 let detailed = try await apiService.fetchResetCreditDetails(for: result, force: force)
                 try await authManager.validate(detailed.credential)
@@ -196,9 +228,16 @@ final class CodexRefreshController {
                 guard requestID == id, isEnabled() else { return }
                 let current = try? await authManager.loadSnapshot()
                 guard requestID == id, !Task.isCancelled, isEnabled() else { return }
-                if let current, current.generation == failure.generation {
-                    credentialGeneration = failure.generation
+                if let scope = failure.serverRetryScope {
+                    recordServerRetry(failure.error, scope)
+                }
+                let currentScope = current.flatMap { ServerRetryScope.codex(credential: $0) }
+                let keepsServerRetry = failure.serverRetryScope.map { $0 == currentScope } ?? false
+                if let current, current.generation == failure.generation || keepsServerRetry {
+                    credentialGeneration = current.generation
                     credentialOwner = Self.loginOwner(current)
+                    credentialRetryScope = currentScope
+                    if failure.serverRetryScope == nil { recordServerRetry(failure.error, currentScope) }
                     applyFailure(failure.error)
                 } else {
                     retryChangedCredential(budget: budget, allowed: mayRetryCredentialChange)
@@ -229,6 +268,7 @@ final class CodexRefreshController {
         request = nil
         credentialGeneration = nil
         credentialOwner = nil
+        credentialRetryScope = nil
     }
 
     func shutdown() async {

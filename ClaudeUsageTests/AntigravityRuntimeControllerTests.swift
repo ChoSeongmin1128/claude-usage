@@ -136,6 +136,29 @@ final class AntigravityRuntimeControllerTests:
         XCTAssertTrue(requests.isEmpty)
     }
 
+    func testCancelledRefreshCannotPublishLateQuotaAndCanBeStartedAgain() async {
+        let gate = ControllerRefreshGate()
+        let fixture = makeFixture(refreshGate: gate)
+        let baseline = await fixture.controller.bootstrap(performInitialRefresh: false)
+
+        let cancelled = Task { await fixture.controller.refresh(trigger: .scheduled) }
+        await gate.waitUntilRequestCount(1)
+        cancelled.cancel()
+        await gate.resolveRequest(at: 0, with: .ready(Self.oldQuotaSnapshot))
+        _ = await cancelled.value
+
+        let restored = await fixture.controller.snapshot()
+        XCTAssertEqual(restored.presentationState, baseline.presentationState)
+        XCTAssertEqual(restored.lastAttemptAt, baseline.lastAttemptAt)
+        XCTAssertEqual(restored.lastSuccessfulAt, baseline.lastSuccessfulAt)
+
+        let resumed = Task { await fixture.controller.refresh(trigger: .manual) }
+        await gate.waitUntilRequestCount(2)
+        await gate.resolveRequest(at: 1, with: .ready(Self.newQuotaSnapshot))
+        let refreshed = await resumed.value
+        XCTAssertEqual(refreshed.presentationState, .ready(Self.newQuotaSnapshot))
+    }
+
     func testNewerRefreshRejectsTheLateResultOfAnOlderRefresh()
         async
     {
@@ -400,6 +423,52 @@ final class AntigravityRuntimeControllerTests:
         )
     }
 
+    func testShutdownWaitsForAnAdmittedSettingsSave() async throws {
+        let saveGate = ControllerSuspensionGate()
+        let fixture = makeFixture(displaySaveGate: saveGate)
+        _ = await fixture.controller.bootstrap(performInitialRefresh: false)
+
+        let edit = Task {
+            try await fixture.controller.updateMenuBarStyle(.circular)
+        }
+        await saveGate.waitUntilEntered()
+        let completedEarly = expectation(description: "shutdown waits for the settings write")
+        completedEarly.isInverted = true
+        let shutdown = Task {
+            await fixture.controller.shutdown()
+            completedEarly.fulfill()
+        }
+        await fulfillment(of: [completedEarly], timeout: 0.1)
+        await saveGate.resume()
+        await shutdown.value
+
+        do {
+            _ = try await edit.value
+            XCTFail("Expected publication to stop during shutdown")
+        } catch {
+            XCTAssertEqual(error as? AntigravityRuntimeControllerError, .appShuttingDown)
+        }
+        let count = await fixture.settings.displaySaveCount()
+        XCTAssertEqual(count, 1)
+    }
+
+    func testShutdownWaitsForDetachedLegacyCleanup() async {
+        let cleanupGate = ControllerSuspensionGate()
+        let fixture = makeFixture(legacyDataCleanupGate: cleanupGate)
+        _ = await fixture.controller.bootstrap(performInitialRefresh: false)
+        await cleanupGate.waitUntilEntered()
+
+        let completedEarly = expectation(description: "shutdown waits for bootstrap cleanup")
+        completedEarly.isInverted = true
+        let shutdown = Task {
+            await fixture.controller.shutdown()
+            completedEarly.fulfill()
+        }
+        await fulfillment(of: [completedEarly], timeout: 0.1)
+        await cleanupGate.resume()
+        await shutdown.value
+    }
+
     func testShutdownIsNotQueuedBehindInFlightRefresh()
         async
     {
@@ -469,6 +538,7 @@ final class AntigravityRuntimeControllerTests:
         connection:
             AntigravityConnectionSettings = .default,
         legacyDataCleanupGate: ControllerSuspensionGate? = nil,
+        displaySaveGate: ControllerSuspensionGate? = nil,
         settingsBootstrap: AntigravitySettingsBootstrapResult = .ready(.alreadyCurrent),
         refreshResult:
             AntigravityPresentationState? = nil,
@@ -483,7 +553,8 @@ final class AntigravityRuntimeControllerTests:
                         connection: connection,
                         display: .default
                     ),
-                events: events
+                events: events,
+                displaySaveGate: displaySaveGate
             )
         let refresh =
             ControllerRefreshCoordinatorDouble(
@@ -594,15 +665,18 @@ private actor ControllerSettingsStoreDouble:
     private var connectionSaves = 0
     private var displaySaves = 0
     private var loadsFail = false
+    private let displaySaveGate: ControllerSuspensionGate?
 
     func failLoads() { loadsFail = true }
 
     init(
         snapshot: AntigravitySettingsSnapshot,
-        events: ControllerEventRecorder
+        events: ControllerEventRecorder,
+        displaySaveGate: ControllerSuspensionGate?
     ) {
         current = snapshot
         self.events = events
+        self.displaySaveGate = displaySaveGate
     }
 
     func load() async throws
@@ -628,6 +702,7 @@ private actor ControllerSettingsStoreDouble:
     func saveDisplay(
         _ display: AntigravityDisplaySettings
     ) async throws -> AntigravityDisplaySettings {
+        await displaySaveGate?.suspend()
         displaySaves += 1
         current.display = display
         return display

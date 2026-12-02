@@ -6,6 +6,31 @@ import XCTest
 final class AntigravitySettingsViewModelTests:
     XCTestCase
 {
+    func testAppOwnedSettingsRefreshUsesTheInjectedLifecycle() async {
+        let controller = AntigravitySettingsRuntimeControllerDouble(snapshot: Self.snapshot())
+        let finished = Self.snapshot(revision: 8)
+        var requests = 0
+        let viewModel = AntigravitySettingsViewModel(
+            runtimeController: controller,
+            requestRefresh: {
+                requests += 1
+                return requests == 1 ? nil : finished
+            })
+
+        await viewModel.load()
+        let bootstrap = await controller.bootstrapArguments()
+        XCTAssertEqual(bootstrap, [false])
+        XCTAssertEqual(requests, 0)
+        let rejected = await viewModel.refresh()
+        XCTAssertFalse(rejected)
+        let refreshed = await viewModel.refresh()
+        XCTAssertTrue(refreshed)
+        XCTAssertEqual(requests, 2)
+        XCTAssertEqual(viewModel.state.publicationRevision, 8)
+        XCTAssertEqual(viewModel.state.activity, .idle)
+        viewModel.stopObserving()
+    }
+
     func testLateSnapshotCannotOverwriteANewerPublication() async {
         var connection = AntigravityConnectionSettings.default
         connection.usageTarget = .cli

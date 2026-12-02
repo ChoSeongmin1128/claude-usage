@@ -214,15 +214,18 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
         }
     }
 
+    func usageOrganization(for source: UsageAccountSource) -> String? {
+        let stored = store.accounts().first { $0.id == source.reference }
+        return source.organizationID ?? stored?.userSelectedPreferredOrganizationID ?? stored?.identity.organizationID
+    }
+
     func fetchUsage(for account: UsageAccount, interactive: Bool) async throws -> UsageAccountFetchResult {
         if let web = account.source(.web) {
             guard let sessionKey = loadSessionKey(web.reference) else {
                 throw UsageAccountFetchError.loginExpired
             }
+            let organization = usageOrganization(for: web)
             let stored = store.accounts().first { $0.id == web.reference }
-            // 메뉴바 계정일 때 고른 조직(직접 고르지 않았으면 마지막으로 쓴 조직)을 그대로 쓴다.
-            let organization =
-                web.organizationID ?? stored?.userSelectedPreferredOrganizationID ?? stored?.identity.organizationID
             let requiredOwner =
                 web.organizationID == nil
                 ? store.trackedOrganization(stored?.userSelectedPreferredOrganizationID, for: web.reference)
@@ -230,7 +233,7 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
             let result = try await ClaudeWebUsageFetcher.fetch(
                 sessionKey: sessionKey, organizationID: organization, requiredOwner: requiredOwner,
                 verifiedSessionOwner: store.verifiedWebIdentity(for: web.reference, sessionKey: sessionKey),
-                session: session)
+                session: session, reportsRateLimitOrganization: true)
             let binding = UsageAccountFetchBinding(
                 account: .init(source: web, identity: result.identity),
                 credentialRevision: try UsageAccountCredentialRevision.web(

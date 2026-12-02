@@ -128,24 +128,45 @@ nonisolated enum UsageLimitCatalog {
     }
 
     static func isBasicID(_ id: String, provider: AppProviderKind) -> Bool {
-        let encoded = id.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
-        guard encoded.count == 4 else { return false }
-        let decoded = encoded.compactMap { $0.removingPercentEncoding }
-        guard decoded.count == encoded.count, encodedIdentifier(decoded) == id,
-            decoded[0] == "quota-v1", decoded[1] == provider.rawValue
-        else { return false }
+        guard let (scope, window) = storedComponents(id, provider: provider) else { return false }
         switch provider {
         case .claude:
-            return (decoded[2] == "five_hour" && decoded[3] == "18000")
-                || (decoded[2] == "seven_day" && decoded[3] == "604800")
+            return (scope == "five_hour" && window == "18000")
+                || (scope == "seven_day" && window == "604800")
         case .codex:
-            guard decoded[2] == "general" else { return false }
-            if ["primary", "secondary"].contains(decoded[3]) { return true }
-            guard let period = Int(decoded[3]), period > 0 else { return false }
-            return String(period) == decoded[3]
+            guard scope == "general" else { return false }
+            if ["primary", "secondary"].contains(window) { return true }
+            guard let period = Int(window), period > 0 else { return false }
+            return String(period) == window
         case .antigravity:
             return false
         }
+    }
+
+    private static func storedComponents(_ id: String, provider: AppProviderKind) -> (String, String)? {
+        let encoded = id.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard encoded.count == 4 else { return nil }
+        let decoded = encoded.compactMap { $0.removingPercentEncoding }
+        guard decoded.count == encoded.count, encodedIdentifier(decoded) == id,
+            decoded[0] == "quota-v1", decoded[1] == provider.rawValue
+        else { return nil }
+        return (decoded[2], decoded[3])
+    }
+
+    static func unavailableNotificationTarget(_ id: String, service: PopoverService) -> UsageLimit? {
+        guard let (scope, window) = storedComponents(id, provider: service.providerKind) else { return nil }
+        let period = Int(window).flatMap { $0 > 0 ? $0 : nil }
+        let interval = period.map(periodTitle)
+        let title: String
+        switch scope {
+        case "five_hour", "seven_day", "general": title = interval ?? "한도"
+        default:
+            let label = scope.split(separator: ":", maxSplits: 1).last.map(String.init) ?? scope
+            title = [label, interval].compactMap { $0 }.joined(separator: " · ")
+        }
+        return UsageLimit(
+            id: id, provider: service, title: title, shortTitle: title, scope: scope,
+            periodSeconds: period, usedPercentage: nil, resetAt: nil, isIdentifiable: true, legacyKey: nil)
     }
 
     private static func encodedIdentifier(_ components: [String]) -> String {

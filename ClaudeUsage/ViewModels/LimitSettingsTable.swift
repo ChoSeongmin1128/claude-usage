@@ -76,6 +76,28 @@ nonisolated enum LimitSettingsTable {
         }
     }
 
+    static func includingMissingNotificationTargets(
+        _ rows: [LimitSettingsRow], service: PopoverService, selectedIDs: Set<String>, inventory: [UsageLimit]
+    ) -> [LimitSettingsRow] {
+        var result = rows
+        let displayed = Set(rows.compactMap { $0.notificationLimit?.id })
+        for id in selectedIDs.subtracting(displayed).sorted() {
+            guard
+                let limit = inventory.first(where: { $0.id == id && $0.provider == service })?.unavailable()
+                    ?? UsageLimitCatalog.unavailableNotificationTarget(id, service: service)
+            else { continue }
+            if let index = result.firstIndex(where: {
+                $0.quotaID == id || (service == .antigravity && $0.id == limit.scope)
+            }) {
+                result[index].notificationLimit = limit
+            } else {
+                result.append(
+                    LimitSettingsRow(id: id, title: limit.title + " (데이터 없음)", quotaID: id, notificationLimit: limit))
+            }
+        }
+        return result
+    }
+
     static func antigravityRows(
         lanes: [(id: String, title: String)], limits: [UsageLimit], selectedIDs: [AntigravityQuotaLaneID] = [],
         titles: [String: String] = [:]

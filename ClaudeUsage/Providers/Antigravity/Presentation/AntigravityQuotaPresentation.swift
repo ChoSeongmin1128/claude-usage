@@ -159,8 +159,9 @@ nonisolated struct AntigravityCompactQuotaMetricPresentation:
 {
     let laneID: AntigravityQuotaLaneID
     let label: String
-    let usedPercentage: Double
-    let percentageText: String
+    let usedPercentage: Double?
+    let percentageText: String?
+    let unavailableReason: AntigravityQuotaUnavailableReason?
     let tone: AntigravityQuotaRiskTone
     let tooltip: String
     let accessibilityLabel: String

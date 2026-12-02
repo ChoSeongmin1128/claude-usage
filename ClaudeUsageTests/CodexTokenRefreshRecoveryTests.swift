@@ -468,6 +468,54 @@ final class CodexTokenRefreshRecoveryTests: XCTestCase {
         await controller.shutdown()
     }
 
+    func testRetryAfterSurvivesTokenRotationForTheSameCodexOwner() async throws {
+        try await exerciseRotatedRetryAfter(newAccountID: "account-a", expectsRetry: false)
+    }
+
+    func testRetryAfterDoesNotFollowRotationToAnotherCodexOwner() async throws {
+        try await exerciseRotatedRetryAfter(newAccountID: "account-b", expectsRetry: true)
+    }
+
+    private func exerciseRotatedRetryAfter(newAccountID: String, expectsRetry: Bool) async throws {
+        let (path, manager) = try fixture()
+        let email = "owner@example.com"
+        try writeAuthJSON(accessToken: "access-a", refreshToken: "refresh-a", to: path, email: email)
+        let finished = expectation(description: "scoped response delivered")
+        let count = OSAllocatedUnfairLock(initialState: 0)
+        let service = service(manager) { request in
+            count.withLock { $0 += 1 }
+            if request.value(forHTTPHeaderField: "Authorization") == "Bearer access-a" {
+                try? writeAuthJSON(
+                    accessToken: "access-b", refreshToken: "refresh-b", to: path, accountID: newAccountID, email: email)
+                return httpResponse(for: request, statusCode: 429, body: "{}", retryAfter: "120")
+            }
+            return httpResponse(for: request, statusCode: 200, body: usageJSON(primary: 80, resetCount: 0))
+        }
+        var saved: [ServerRetryScope] = []
+        let controller = CodexRefreshController(
+            authManager: manager, apiService: service, isEnabled: { true }, prepare: { _ in true },
+            clearPresentation: {},
+            applySuccess: { result in
+                XCTAssertTrue(expectsRetry)
+                XCTAssertEqual(result.credential.token.accountID, newAccountID)
+                finished.fulfill()
+            },
+            applyFailure: { error in
+                XCTAssertFalse(expectsRetry)
+                guard case .rateLimited(retryAfter: 120) = error else { return XCTFail("Expected Retry-After") }
+                finished.fulfill()
+            }, applyDetails: { _ in },
+            recordServerRetry: { _, scope in
+                if let scope { saved.append(scope) }
+            })
+        controller.refresh(force: true)
+        await fulfillment(of: [finished], timeout: 3)
+        XCTAssertEqual(count.withLock { $0 }, expectsRetry ? 2 : 1)
+        XCTAssertEqual(saved.count, 1)
+        XCTAssertEqual(saved.first?.owner, "account-a|" + email)
+        await controller.shutdown()
+    }
+
     func testLateSelectedAccountResultCannotReplaceNewMenuBarSelection() async throws {
         let (_, manager) = try fixture()
         let entered = expectation(description: "old owner lookup started")
@@ -675,13 +723,16 @@ private func makeStubbedSession(
 private func httpResponse(
     for request: URLRequest,
     statusCode: Int,
-    body: String
+    body: String,
+    retryAfter: String? = nil
 ) -> (HTTPURLResponse, Data) {
+    var headers = ["Content-Type": "application/json"]
+    headers["Retry-After"] = retryAfter
     let response = HTTPURLResponse(
         url: request.url!,
         statusCode: statusCode,
         httpVersion: nil,
-        headerFields: ["Content-Type": "application/json"]
+        headerFields: headers
     )!
     return (response, Data(body.utf8))
 }

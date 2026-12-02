@@ -5,6 +5,11 @@ import Foundation
 
 // MARK: - Claude
 
+nonisolated struct ClaudeWebUsageRateLimit: Error {
+    let retryAfter: Int?
+    let organizationID: String?
+}
+
 nonisolated enum ClaudeWebUsageFetcher {
     struct Result: Sendable {
         let identity: UsageAccountIdentity
@@ -13,7 +18,8 @@ nonisolated enum ClaudeWebUsageFetcher {
 
     static func fetch(
         sessionKey: String, organizationID: String?, requiredOwner: UsageAccountIdentity? = nil,
-        verifiedSessionOwner: UsageAccountIdentity? = nil, session: URLSession = .shared
+        verifiedSessionOwner: UsageAccountIdentity? = nil, session: URLSession = .shared,
+        reportsRateLimitOrganization: Bool = false
     ) async throws
         -> Result
     {
@@ -25,6 +31,9 @@ nonisolated enum ClaudeWebUsageFetcher {
         } catch APIError.invalidSessionKey { throw UsageAccountFetchError.loginExpired } catch APIError.rateLimited(
             let retryAfter), APIError.cloudflareBlocked(let retryAfter)
         {
+            if reportsRateLimitOrganization {
+                throw ClaudeWebUsageRateLimit(retryAfter: retryAfter, organizationID: nil)
+            }
             throw UsageAccountFetchError.rateLimited(retryAfter: retryAfter)
         }
         if let requiredOwner {
@@ -39,8 +48,14 @@ nonisolated enum ClaudeWebUsageFetcher {
                 from: organizations.map { .init(organization: $0, overage: nil) })?.organization
             ?? organizations.first
         guard let organization = chosen else { throw UsageAccountFetchError.unavailable }
-        let usageData = try await send(
-            webRequest(ClaudeEndpoints.webUsageURL(organizationID: organization.id), sessionKey: sessionKey), session)
+        let usageData: Data
+        do {
+            usageData = try await send(
+                webRequest(ClaudeEndpoints.webUsageURL(organizationID: organization.id), sessionKey: sessionKey),
+                session)
+        } catch UsageAccountFetchError.rateLimited(let retryAfter) where reportsRateLimitOrganization {
+            throw ClaudeWebUsageRateLimit(retryAfter: retryAfter, organizationID: organization.id)
+        }
         guard let usage = try? JSONDecoder().decode(ClaudeUsageResponse.self, from: usageData) else {
             throw UsageAccountFetchError.unavailable
         }

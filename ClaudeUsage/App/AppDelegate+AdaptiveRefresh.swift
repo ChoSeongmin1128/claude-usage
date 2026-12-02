@@ -61,37 +61,84 @@ extension AppDelegate {
         }
     }
 
-    /// 한도가 초기화된 직후 한 번 조회해 새 값을 바로 보여준다.
-    private func scheduleResetFollowUps(now: Date = Date()) {
-        guard refreshConfiguration.autoRefresh, shouldPollRuntimeProviders else {
-            resetFollowUpTimers.values.forEach { $0.invalidate() }
-            resetFollowUpTimers.removeAll()
-            return
-        }
+    /// 초기화 뒤 허용되는 첫 시각까지 예약을 유지한다.
+    func scheduleResetFollowUps(now: Date = Date()) {
+        guard !isTerminating else { return }
         for service in PopoverService.allCases {
-            let followUp =
-                refreshableServices.contains(service)
-                ? AdaptiveRefreshPolicy.nextResetFollowUp(
-                    resetDates: usageLimits(for: service).compactMap(\.resetAt), now: now)
-                : nil
-            if let existing = resetFollowUpTimers[service], existing.fireDate == followUp { continue }
+            let wanted = refreshableServices.contains(service)
+            if wanted {
+                let pending = resetFollowUpDueDates[service]
+                if pending.map({ $0 > now }) ?? true {
+                    resetFollowUpDueDates[service] = AdaptiveRefreshPolicy.nextResetFollowUp(
+                        resetDates: usageLimits(for: service).compactMap(\.resetAt), now: now)
+                }
+            } else {
+                resetFollowUpDueDates[service] = nil
+            }
+            let fireDate: Date?
+            if refreshConfiguration.autoRefresh, shouldPollRuntimeProviders, let due = resetFollowUpDueDates[service] {
+                fireDate = resetFollowUpFireDate(for: service, due: due, now: now)
+            } else {
+                fireDate = nil
+            }
+            if let fireDate, resetFollowUpTimers[service]?.fireDate == fireDate { continue }
             resetFollowUpTimers[service]?.invalidate()
             resetFollowUpTimers[service] = nil
-            guard let followUp else { continue }
-            let timer = Timer(fire: followUp, interval: 0, repeats: false) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.resetFollowUpTimers[service] = nil
-                    guard self.refreshConfiguration.autoRefresh, self.refreshableServices.contains(service) else {
-                        return
-                    }
-                    self.performRuntimeAction(.refresh(service: service, force: false))
-                }
+            guard let fireDate else { continue }
+            let timer = Timer(fire: fireDate, interval: 0, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated { self?.performResetFollowUp(for: service) }
             }
             RunLoop.main.add(timer, forMode: .common)
             resetFollowUpTimers[service] = timer
         }
     }
+
+    private func resetFollowUpFireDate(for service: PopoverService, due: Date, now: Date) -> Date? {
+        if service == .antigravity {
+            if let task = antigravityRefreshTask, !task.isCancelled { return nil }
+            if case .blocked = currentAntigravityRuntimeSnapshot.readiness { return nil }
+            return AdaptiveRefreshPolicy.resetFollowUpFireDate(
+                due: due, now: now,
+                minimumAllowedAt: currentAntigravityRuntimeSnapshot.lastAttemptAt?
+                    .addingTimeInterval(AdaptiveRefreshPolicy.minimumInterval))
+        }
+
+        let state = runtimeProviderState(for: service)
+        if service == .codex {
+            if codexRefreshController.isPreparing { return nil }
+            if state.hasAuthError { return nil }
+        }
+        if state.isLoading {
+            if state.loadingStartedAt == nil { return nil }
+            if service == .codex, case .account = usageAccountsController.codexMenuBarTarget { return nil }
+        }
+        let retryAllowedAt = [state.serverRetryNotBefore, state.nextRefreshAllowedAt].compactMap { $0 }.max()
+        return AdaptiveRefreshPolicy.resetFollowUpFireDate(
+            due: due, now: now,
+            retryAllowedAt: retryAllowedAt,
+            inFlightStaleAt: state.isLoading
+                ? state.loadingStartedAt?.addingTimeInterval(RefreshExecutionPolicy.inFlightStaleAfter) : nil)
+    }
+
+    private func performResetFollowUp(for service: PopoverService) {
+        resetFollowUpTimers[service] = nil
+        guard !isTerminating, refreshConfiguration.autoRefresh, shouldPollRuntimeProviders,
+            refreshableServices.contains(service), let due = resetFollowUpDueDates[service]
+        else { return }
+        let now = Date()
+        guard let allowedAt = resetFollowUpFireDate(for: service, due: due, now: now), allowedAt <= now else {
+            scheduleResetFollowUps(now: now)
+            return
+        }
+        performRuntimeAction(.refresh(service: service, force: false))
+        scheduleResetFollowUps(now: now)
+    }
+
+    func consumeResetFollowUp(for service: PopoverService, now: Date = Date()) {
+        guard let due = resetFollowUpDueDates[service], due <= now else { return }
+        resetFollowUpDueDates[service] = nil
+    }
+
 }
 
 

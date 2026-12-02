@@ -8,6 +8,7 @@ extension AppDelegate {
         return UsageAccountsController(
             providers: [ClaudeUsageAccountProvider(), CodexUsageAccountProvider()],
             adoptsCurrentMenuBarAccount: isFirstRunWithAccounts && AppSettings.shared.welcomeState != .pending,
+            isAutomaticRefreshEnabled: { AppSettings.shared.autoRefresh },
             isServiceEnabled: { AppSettings.shared.isProviderEnabled($0.providerKind) })
     }
 
@@ -147,7 +148,7 @@ extension AppDelegate {
 
 extension UsageAccountsController {
     func comparisonPresentation(
-        provider: any UsageAccountProvider, runtime: RuntimeProviderSnapshot, basis: UsageValueBasis
+        provider: any UsageAccountProvider, runtime: RuntimeProviderSnapshot, basis: UsageValueBasis, now: Date = Date()
     )
         -> MultiAccountPresentation
     {
@@ -163,16 +164,27 @@ extension UsageAccountsController {
                     account.matches($0)
                 } == true
             let state = self.states[account.id] ?? UsageAccountState()
+            let archived = self.isArchived(account)
+            let status: UsageAccountState.Status
+            if isRuntime {
+                status = runtime.accountRowStatus(hasUsage: runtimeUsage != nil)
+            } else {
+                let cachedStatus = state.status(isArchived: archived)
+                status =
+                    cachedStatus == .current && state.isExpired(at: now, maxAge: Self.refreshInterval)
+                    ? .stale : cachedStatus
+            }
             var row = PopoverAccountRowData(
                 id: account.id, service: service, name: self.displayName(for: account),
-                status: isRuntime
-                    ? runtime.accountRowStatus(hasUsage: runtimeUsage != nil)
-                    : state.status(isArchived: self.isArchived(account)),
+                status: status,
                 usage: isRuntime ? runtimeUsage : state.usage,
                 fetchedAt: isRuntime ? runtime.lastUpdated : state.fetchedAt, isRuntime: isRuntime, basis: basis)
             row.email = labels[account.id]?.email
             row.scopeName = labels[account.id]?.scopeName
-            if !self.isArchived(account), account.identity.mergeKey != nil {
+            if !isRuntime, status == .current {
+                row.comparisonExpiresAt = state.expirationDate(maxAge: Self.refreshInterval)
+            }
+            if !archived, account.identity.mergeKey != nil {
                 let payload = isRuntime ? runtime.displayPayload : cachedComparisonPayload(for: account)
                 let credits = resetCreditPresentation(
                     payload: payload, service: service, accountKey: account.id, fetchedAt: row.fetchedAt,
@@ -181,13 +193,13 @@ extension UsageAccountsController {
                 row.resetCreditIsNew = credits.isNew
                 row.resetCreditReceipt = credits.receipt
                 if row.status == .current {
-                    switch payload {
-                    case .claude(let usage):
-                        row.resetCreditAvailability = QuotaAvailability(limits: UsageLimitCatalog.claude(usage))
-                    case .codex(let usage):
-                        row.resetCreditAvailability = QuotaAvailability(limits: UsageLimitCatalog.codex(usage))
-                    case nil:
-                        break
+                    row.quotaAvailability =
+                        isRuntime
+                        ? runtime.quotaAvailability(now: now)
+                        : payload?.quotaAvailability(isCurrent: true, now: now) ?? .empty
+                    if case .codex(let usage) = payload {
+                        row.codexSessionSlot = usage.sessionWindowWithSourceSlot?.slot
+                        row.codexWeeklySlot = usage.weeklyWindowWithSourceSlot?.slot
                     }
                 }
             }

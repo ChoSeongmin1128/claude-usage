@@ -169,10 +169,11 @@ final class MenuBarQuotaArrangementStorageTests: XCTestCase {
             let reset = AppDataReset(
                 bundleIdentifier: suite, directoryName: suite,
                 libraryDirectory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
-                keychainAccounts: { _ in [] }, deleteKeychainItem: { _, _ in }, unregisterLoginItem: {},
+                keychainAccounts: { _ in [] }, deleteKeychainItem: { _, _ in },
+                loginItemStatus: { .notRegistered }, unregisterLoginItem: {},
                 removeNotifications: {},
                 removeDefaults: { UserDefaults(suiteName: $0)?.removePersistentDomain(forName: $0) })
-            reset.perform(AppDataResetPlan(keepsClaudeCodeTokenCopy: true))
+            XCTAssertEqual(reset.perform(AppDataResetPlan(keepsClaudeCodeTokenCopy: true)), .completed)
             XCTAssertNil(defaults.data(forKey: MenuBarQuotaPreferences.key))
         }
     }

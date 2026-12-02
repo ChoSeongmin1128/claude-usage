@@ -12,6 +12,7 @@ final class AppRuntimeObservationCoordinator {
         onMenuBarDisplayChanged: @escaping () -> Void,
         onProviderSelectionChanged: @escaping (ProviderSelectionState) -> Void,
         onClaudeCredentialContextChanged: @escaping () -> Void,
+        onAntigravityDisabled: @escaping () -> Void = {},
         onUsageDisplayModeChanged: @escaping () -> Void = {},
         onTimeFormatChanged: @escaping () -> Void = {},
         onPopoverBehaviorChanged: @escaping () -> Void = {}
@@ -60,9 +61,18 @@ final class AppRuntimeObservationCoordinator {
             .store(in: &cancellables)
 
         settings.$providerSelectionRevision
+            .map { _ in settings.isProviderEnabled(.antigravity) }
+            .removeDuplicates()
             .dropFirst()
+            .filter { !$0 }
+            .sink { _ in onAntigravityDisabled() }
+            .store(in: &cancellables)
+
+        settings.$providerSelectionRevision
+            .dropFirst()
+            .map { _ in settings.providerSelectionState }
             .receive(on: RunLoop.main)
-            .sink { _ in onProviderSelectionChanged(settings.providerSelectionState) }
+            .sink(receiveValue: onProviderSelectionChanged)
             .store(in: &cancellables)
 
         Publishers.Merge3(
