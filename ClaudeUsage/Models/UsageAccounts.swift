@@ -141,7 +141,8 @@ nonisolated struct UsageAccountTableLabel: Equatable {
                 uniqueKeysWithValues: group.map { row in
                     let defaultScope = row.service == .codex ? "워크스페이스" : "조직"
                     let fallback = row.identity.organizationID == nil ? defaultScope + " 미확인" : defaultScope
-                    return (row.id, nonempty(aliases[row.id]) ?? nonempty(row.identity.organizationName) ?? fallback)
+                    let organization = organizationDisplayName(for: row.identity, service: row.service)
+                    return (row.id, nonempty(aliases[row.id]) ?? organization ?? fallback)
                 })
             for row in group {
                 let name = names[row.id]!
@@ -160,6 +161,22 @@ nonisolated struct UsageAccountTableLabel: Equatable {
             }
         }
         return result
+    }
+
+    static func organizationDisplayName(for identity: UsageAccountIdentity, service: PopoverService) -> String? {
+        organizationDisplayName(identity.organizationName, email: identity.email, service: service)
+    }
+
+    static func organizationDisplayName(_ name: String?, email: String?, service: PopoverService) -> String? {
+        let organization = nonempty(name)
+        if service == .claude, let email = nonempty(email),
+            ["'s Organization", "’s Organization"].contains(where: {
+                organization?.caseInsensitiveCompare(email + $0) == .orderedSame
+            })
+        {
+            return "개인 조직"
+        }
+        return organization
     }
 
     private static func nonempty(_ value: String?) -> String? {

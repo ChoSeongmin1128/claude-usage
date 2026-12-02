@@ -256,6 +256,27 @@ nonisolated struct ResetCreditSummary: Equatable, Sendable {
             detailMetadata: usage.resetCreditMetadata)
     }
 
+    static func observed(_ payload: RuntimeProviderPayload?, now: Date = Date()) -> Self? {
+        switch payload {
+        case .claude(let usage):
+            return claude(usage, now: now)
+        case .codex(let usage):
+            guard let credits = usage.resetCredits, usage.resetCreditMetadata?.countIsCurrent != false else {
+                return nil
+            }
+            let count = credits.availableCount(at: now)
+            guard count >= 0 else { return nil }
+            if count > 0, usage.resetCreditMetadata?.isCurrent != false {
+                return codex(usage, now: now)
+            }
+            return Self(
+                items: [], availableCount: count, identityDetailsComplete: count == 0,
+                detailMetadata: usage.resetCreditMetadata)
+        case nil:
+            return nil
+        }
+    }
+
     private static func sorted(_ items: [Item]) -> [Item] {
         items.sorted { ($0.expiresAt ?? .distantFuture) < ($1.expiresAt ?? .distantFuture) }
     }

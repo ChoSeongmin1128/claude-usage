@@ -149,7 +149,7 @@ struct MenuBarHoverUsageContent: Equatable {
                 id: section.id, title: data.title, compactTitle: data.title,
                 value: data.statusText ?? (data.error?.isDefinitiveAuthFailure == true ? "확인 못 함" : "확인 전"),
                 isUnknown: true)
-        case .account, .accountQuotaGroup: return nil
+        case .account, .accountQuotaGroup, .accountResetCredits: return nil
         }
     }
 

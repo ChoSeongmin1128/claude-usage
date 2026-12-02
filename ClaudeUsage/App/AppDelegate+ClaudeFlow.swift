@@ -179,7 +179,7 @@ extension AppDelegate {
             onOpenEmbeddedLogin: { [weak self] in self?.showLoginWindow(startEmbeddedWebOnOpen: true) },
             usageAccounts: usageAccountsController,
             resetCreditsAreNew: { [weak self] service in
-                ResetCreditSeenStore.isNew(accountKey: self?.resetCreditAccountKey(for: service))
+                self?.currentResetCreditReceipt(for: service) != nil
             }
         )
     }

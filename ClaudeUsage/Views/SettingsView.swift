@@ -148,17 +148,9 @@ struct SettingsView: View {
     @State var lastVerifiedSessionKey: String?
     @State var testResult: TestResult?
     @State var isTesting: Bool = false
-    @State var organizationPersistTask: Task<Void, Never>?
     /// 시작하기가 이 창에서 한 번 본 서비스. 그 뒤 사용자가 끈 서비스를 다시 켜지 않는다.
     @State var onboardingSeenServices: Set<PopoverService> = []
-    @State var organizationLoadTask: Task<Void, Never>?
-    @State var organizationLoadToken: UUID?
-    @State var selectedOrganizationID: String = ""
-    @State var organizations: [ClaudeAPIService.OrganizationSummary] = []
-    @State var organizationPreviews: [String: ClaudeAPIService.OrganizationPreview] = [:]
-    @State var isLoadingOrganizations = false
     @State var claudeAccountMessage: SettingsNotice?
-    @State var organizationMessage: SettingsNotice?
     @State var usageHealthSnapshot: ClaudeAPIService.UsageHealthSnapshot?
     @State var usageHealthLoadTask: Task<Void, Never>?
     @State var usageHealthLoadGeneration = 0
@@ -175,7 +167,6 @@ struct SettingsView: View {
     @State var navigationRevision = 0
     @State var isPopoverSettingsExpanded = false
     @State var isAdvancedAuthExpanded = false
-    @State var isOrganizationAdvancedExpanded = false
     @State var codexAuthStatus: CodexAuthStatus = .checking
     @State var sessionSaveTask: Task<Void, Never>?
     @State var codexAuthCheckTask: Task<Void, Never>?

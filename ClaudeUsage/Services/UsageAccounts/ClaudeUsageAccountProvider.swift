@@ -51,6 +51,10 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
 
     var storedWebLogins: [ClaudeAccount] { store.accounts().filter(\.isWebSession) }
 
+    func restoreAutomaticOrganization(for reference: String, expectedOrganizationID: String) -> Bool {
+        store.restoreAutomaticOrganization(for: reference, expectedOrganizationID: expectedOrganizationID)
+    }
+
     func discoveryInput(directories: [String], knownIdentities: [String: UsageAccountIdentity])
         -> UsageAccountDiscoveryInput
     {

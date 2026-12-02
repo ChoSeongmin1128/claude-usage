@@ -49,7 +49,7 @@ extension AppDelegate {
             claudeCredentialRefreshTask?.cancel()
             claudeCredentialRefreshRequest = nil
             claudeRefreshController.cancel()
-            let cached = controller.cachedClaudeDisplayState(for: account)
+            let cached = account.flatMap { controller.cachedClaudeDisplayState(for: $0) }
             let immutableWebPreview = cached?.lastSuccessfulMetadata?.account?.source.role == .web ? cached : nil
             resetClaudeRuntimeAfterAccountBoundaryChange(refreshHealthSnapshot: false, preview: immutableWebPreview)
         }
@@ -172,6 +172,25 @@ extension UsageAccountsController {
                 fetchedAt: isRuntime ? runtime.lastUpdated : state.fetchedAt, isRuntime: isRuntime, basis: basis)
             row.email = labels[account.id]?.email
             row.scopeName = labels[account.id]?.scopeName
+            if !self.isArchived(account), account.identity.mergeKey != nil {
+                let payload = isRuntime ? runtime.displayPayload : cachedComparisonPayload(for: account)
+                let credits = resetCreditPresentation(
+                    payload: payload, service: service, accountKey: account.id, fetchedAt: row.fetchedAt,
+                    status: row.status)
+                row.resetCreditSummary = credits.summary
+                row.resetCreditIsNew = credits.isNew
+                row.resetCreditReceipt = credits.receipt
+                if row.status == .current {
+                    switch payload {
+                    case .claude(let usage):
+                        row.resetCreditAvailability = QuotaAvailability(limits: UsageLimitCatalog.claude(usage))
+                    case .codex(let usage):
+                        row.resetCreditAvailability = QuotaAvailability(limits: UsageLimitCatalog.codex(usage))
+                    case nil:
+                        break
+                    }
+                }
+            }
             return row
         }
         return MultiAccountPresentation(service: service, rows: rows)

@@ -673,6 +673,20 @@ final class ClaudeAccountStore: @unchecked Sendable {
         }
     }
 
+    nonisolated func restoreAutomaticOrganization(for reference: String, expectedOrganizationID: String) -> Bool {
+        lock.lock()
+        var state = rawState()
+        guard let index = state.accounts.firstIndex(where: { $0.id == reference && $0.isWebSession }),
+            state.accounts[index].userSelectedPreferredOrganizationID == expectedOrganizationID
+        else { lock.unlock(); return false }
+        state.accounts[index].preferredOrganizationID = ""
+        state.accounts[index].preferredOrganizationWasUserSelected = false
+        let saved = saveRaw(accounts: state.accounts, activeAccountID: state.activeAccountID)
+        lock.unlock()
+        if saved { postAccountNotifications(activeAccountChanged: state.activeAccountID == reference) }
+        return saved
+    }
+
     nonisolated func setBrowserSource(_ source: ClaudeBrowserSource?, for accountID: String) {
         updateAccount(id: accountID) { $0.browserSource = source }
     }

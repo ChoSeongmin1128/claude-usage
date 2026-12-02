@@ -1,4 +1,5 @@
 import XCTest
+
 @testable import ClaudeUsage
 
 final class ResetCreditStateTests: XCTestCase {
@@ -86,6 +87,65 @@ final class ResetCreditStateTests: XCTestCase {
             ResetCreditSeenStore.observe(summary: nil, count: nil, accountKey: "a", defaults: defaults)
             XCTAssertNil(defaults.object(forKey: ResetCreditSeenStore.key))
         }
+    }
+
+    @MainActor
+    func testComparisonReceiptsFollowOwnerAndLatestVerifiedObservation() throws {
+        let suite = "ResetCreditComparisonTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let controller = UsageAccountsController(providers: [], defaults: defaults, isServiceEnabled: { _ in true })
+        let a = "codex:person@example.com|workspace-a"
+        let b = "codex:person@example.com|workspace-b"
+        let first = Date(timeIntervalSince1970: 1)
+        let second = Date(timeIntervalSince1970: 2)
+        let third = Date(timeIntervalSince1970: 3)
+
+        func payload(_ count: Int) throws -> RuntimeProviderPayload {
+            var usage = try JSONDecoder().decode(CodexUsageResponse.self, from: Data("{}".utf8))
+            usage.resetCredits = .init(credits: [], availableCountField: count)
+            return .codex(usage)
+        }
+        let one = try payload(1)
+        let two = try payload(2)
+        for key in [a, b] {
+            controller.observeResetCredits(payload: one, accountKey: key, fetchedAt: first)
+            controller.observeResetCredits(payload: two, accountKey: key, fetchedAt: second)
+        }
+        let displayed = controller.resetCreditPresentation(
+            payload: two, service: .codex, accountKey: a, fetchedAt: second, status: .current)
+        XCTAssertEqual(displayed.summary?.availableCount, 2)
+        XCTAssertEqual(displayed.summary?.items, [])
+        XCTAssertTrue(displayed.isNew)
+        let stale = controller.resetCreditPresentation(
+            payload: two, service: .codex, accountKey: a, fetchedAt: second, status: .stale)
+        XCTAssertEqual(stale.summary, displayed.summary)
+        XCTAssertFalse(stale.isNew)
+        XCTAssertNil(stale.receipt)
+
+        guard case .codex(var fallbackUsage) = two else { return XCTFail("Expected Codex fixture") }
+        fallbackUsage.resetCreditMetadata = .init(status: .loading, countIsCurrent: false)
+        let fallback = controller.resetCreditPresentation(
+            payload: .codex(fallbackUsage), service: .codex, accountKey: a, fetchedAt: second, status: .current)
+        XCTAssertNil(fallback.summary)
+        XCTAssertFalse(fallback.isNew)
+        XCTAssertNil(fallback.receipt)
+        let receipt = try XCTUnwrap(displayed.receipt)
+        XCTAssertEqual(receipt.accountKey, a)
+        ResetCreditSeenStore.markSeen(receipt, defaults: defaults)
+        XCTAssertTrue(ResetCreditSeenStore.isNew(accountKey: b, defaults: defaults))
+
+        controller.observeResetCredits(payload: nil, accountKey: b, fetchedAt: third)
+        controller.observeResetCredits(payload: two, accountKey: b, fetchedAt: second)
+        XCTAssertNil(
+            controller.resetCreditPresentation(
+                payload: two, service: .codex, accountKey: b, fetchedAt: second, status: .current
+            ).receipt)
+        XCTAssertNil(
+            controller.resetCreditPresentation(
+                payload: nil, service: .codex, accountKey: b, fetchedAt: third, status: .current
+            ).summary)
+        XCTAssertTrue(ResetCreditSeenStore.isNew(accountKey: b, defaults: defaults))
     }
 
     func testOnlyFullyVisibleRowInItsOwnViewportIsAcknowledged() {

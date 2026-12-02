@@ -211,6 +211,76 @@ final class MultiAccountPresentationTests: XCTestCase {
             sections(.init(service: .claude, rows: [row("a"), row("b")])).map(\.id), ["currentSession", "weeklyLimit"])
     }
 
+    func testResetCreditsUseTheQuotaLabelsAndPreserveEachAccountsInventory() throws {
+        var live = row("live", runtime: true)
+        live.scopeName = "공용"
+        live.email = "live@example.com"
+        live.resetCreditSummary = .init(items: [], availableCount: 2)
+        live.resetCreditIsNew = true
+        live.resetCreditReceipt = .init(service: .claude, accountKey: live.id, revision: 2)
+
+        var detailed = row("details", status: .stale)
+        detailed.scopeName = "공용"
+        detailed.email = "details@example.com"
+        detailed.resetCreditSummary = .init(
+            items: [.init(id: "grant", serverTitle: nil, scope: .fiveHourAndWeekly, expiresAt: nil)],
+            availableCount: 1)
+        var zero = row("zero")
+        zero.resetCreditSummary = .init(items: [], availableCount: 0)
+        let missing = row("missing", status: .failed)
+        let multi = MultiAccountPresentation(service: .claude, rows: [live, detailed, zero, missing])
+        let quota = try XCTUnwrap(multi.sections(for: "currentSession", runtimeSections: [], timeStyle: .h24).first)
+        let credits = try XCTUnwrap(
+            multi.sections(for: "claudeResetCredits", runtimeSections: [], timeStyle: .h24).first)
+        guard case .accountQuotaGroup(let quotas) = quota.payload,
+            case .accountResetCredits(let group) = credits.payload
+        else { return XCTFail("Expected quota and reset credit groups") }
+
+        XCTAssertEqual(group.entries.map(\.label), quotas.entries.map(\.label))
+        XCTAssertEqual(group.entries.map { $0.credits?.summary.availableCount }, [2, 1, 0, nil])
+        XCTAssertEqual(group.entries.map { $0.credits?.receipt }, [live.resetCreditReceipt, nil, nil, nil])
+        XCTAssertEqual(group.entries[0].credits?.rows.first?.title, "초기화권 상세 미확인")
+        XCTAssertEqual(group.entries[1].credits?.rows.first?.expiryText, "만료 정보 없음")
+        XCTAssertEqual(group.entries[1].row.fetchedAt, detailed.fetchedAt)
+        XCTAssertEqual(group.entries[1].row.status, .stale)
+        XCTAssertEqual(credits.displayRowCount, 8)
+    }
+
+    func testResetCreditGroupFollowsVisibleItemOrderAndNeverFallsBackToRuntimeCredits() {
+        let suite = "MultiAccountPresentationTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = AppSettings(defaults: defaults, hasExistingAccountStorage: false)
+        settings.separateCompactConfig = true
+        settings.setPopoverItems(
+            [.init(id: "claudeResetCredits", visible: true), .init(id: "currentSession", visible: true)],
+            for: .claude)
+        settings.setCompactPopoverItems(
+            [.init(id: "claudeResetCredits", visible: false), .init(id: "currentSession", visible: true)],
+            for: .claude)
+
+        var other = row("other")
+        other.resetCreditSummary = .init(items: [], availableCount: 3)
+        let runtime = row("runtime", runtime: true)
+        let viewModel = PopoverViewModel()
+        viewModel.multiAccount[.claude] = .init(service: .claude, rows: [runtime, other])
+        let standard = viewModel.displaySections(for: .claude, density: .standard, settings: settings).map(\.id)
+        XCTAssertLessThan(
+            standard.firstIndex(of: "claudeResetCredits") ?? Int.max,
+            standard.firstIndex(of: "currentSession") ?? 0)
+        let compact = viewModel.displaySections(for: .claude, density: .compact, settings: settings)
+        XCTAssertFalse(compact.contains(where: { $0.kind == .accountResetCredits }))
+
+        let activeCredits = PopoverDisplaySection(
+            id: "claudeResetCredits", kind: .resetCredits, importance: .primary,
+            payload: .resetCredits(.init(summary: .init(items: [], availableCount: 8), isNew: true)))
+        let unconfirmed = MultiAccountPresentation(service: .claude, rows: [runtime, row("unconfirmed")])
+        XCTAssertTrue(
+            unconfirmed.sections(
+                for: "claudeResetCredits", runtimeSections: [activeCredits], timeStyle: .h24
+            ).isEmpty)
+    }
+
 }
 
 /// 서비스 종류와 관계없는 컨트롤러 규칙을 가짜 서비스로 확인한다.
@@ -293,7 +363,7 @@ final class UsageAccountsControllerTests: XCTestCase {
         try await waitUntil { sut.states[row.id]?.fetchedAt != nil }
         let capturedTime = try XCTUnwrap(sut.states[row.id]?.fetchedAt)
         var preview: RuntimeProviderState?
-        sut.onClaudeDisplaySelection = { preview = sut.cachedClaudeDisplayState(for: $0) }
+        sut.onClaudeDisplaySelection = { preview = $0.flatMap { sut.cachedClaudeDisplayState(for: $0) } }
         sut.selectMenuBarAccount(row.id, for: .claude)
         var state = try XCTUnwrap(preview)
         XCTAssertEqual(state.cachedAccountObservation, .recent)

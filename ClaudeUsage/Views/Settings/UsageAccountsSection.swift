@@ -15,7 +15,6 @@ struct UsageAccountsSection: View {
     var refreshMenuBarUsage: (() -> Void)?
     @State private var reconnectFailed = false
     @State private var isAdding = false
-    @State private var organizationLogin: ClaudeAccount?
     @State private var deletingWebLogin: ClaudeWebLoginOption?
     @State private var deletingManagedLogin: UsageAccount?
     @State private var managedLoginDeleteFailed = false
@@ -46,14 +45,6 @@ struct UsageAccountsSection: View {
                 .toggleStyle(.switch)
                 .help("켜 두면 다른 계정의 사용량도 5분마다 확인합니다. 끄면 메뉴바에 선택한 계정만 표시합니다.")
                 Spacer(minLength: AppDesign.Space.row)
-                let options = ClaudeWebLoginOption.options(for: webLogins)
-                if let only = options.first, options.count == 1 {
-                    Button("표시할 조직") { organizationLogin = only.login }
-                } else if !options.isEmpty {
-                    Menu("표시할 조직") {
-                        ForEach(options) { option in Button(option.label) { organizationLogin = option.login } }
-                    }.fixedSize()
-                }
                 Button("계정 추가") { isAdding = true }
             }.controlSize(.small)
             if reconnectFailed {
@@ -97,13 +88,6 @@ struct UsageAccountsSection: View {
         .sheet(isPresented: $isAdding) {
             if let provider = controller.provider(for: service) {
                 AddUsageAccountSheet(controller: controller, provider: provider, onAdd: onAdd) { isAdding = false }
-            }
-        }
-        .sheet(item: $organizationLogin) { login in
-            if let provider = controller.provider(for: .claude) as? ClaudeUsageAccountProvider {
-                ClaudeTrackedOrganizationsSheet(
-                    controller: controller, provider: provider, reference: login.id,
-                    loginLabel: login.identity.email ?? login.displayName)
             }
         }
         .confirmationDialog(
@@ -358,7 +342,9 @@ nonisolated struct SettingsAccountRowLabel: Equatable {
 
     init(account: UsageAccount, alias: String, scope: String?, plan: String?) {
         let email = account.identity.email
-        let organization = account.identity.organizationID != nil ? scope : account.identity.organizationName
+        let organization =
+            account.identity.organizationID != nil
+            ? scope : UsageAccountTableLabel.organizationDisplayName(for: account.identity, service: account.service)
         title =
             [alias, organization, email, scope].compactMap { $0 }.first { !$0.isEmpty }
             ?? "이름 없는 계정"
@@ -375,8 +361,8 @@ private struct ClaudeTrackedOrganizationsSheet: View {
     let provider: ClaudeUsageAccountProvider
     let reference: String
     let loginLabel: String
-    var onReconnectStarted: (() -> Void)? = nil
-    @Environment(\.dismiss) private var dismiss
+    var onCancel: () -> Void
+    var onDone: () -> Void
     @State private var available: [UsageAccountIdentity] = []
     @State private var loading = true
     @State private var loadError: ClaudeOrganizationListIssue?
@@ -386,6 +372,10 @@ private struct ClaudeTrackedOrganizationsSheet: View {
 
     private var tracked: [String: UsageAccountIdentity] {
         controller.preferences.trackedClaudeOrganizations[reference] ?? [:]
+    }
+
+    private var explicitlySelectedOrganizationID: String? {
+        provider.storedWebLogins.first { $0.id == reference }?.userSelectedPreferredOrganizationID
     }
 
     private var representativeOrganizationID: String? {
@@ -401,7 +391,7 @@ private struct ClaudeTrackedOrganizationsSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: AppDesign.Space.row) {
-            Text("표시할 조직").font(AppDesign.Typography.headline)
+            Text("조직 선택").font(AppDesign.Typography.headline)
             Text(loginLabel).font(AppDesign.Typography.subheadline).textSelection(.enabled)
             if loading { ProgressView().controlSize(.small) }
             if let loadError {
@@ -410,8 +400,7 @@ private struct ClaudeTrackedOrganizationsSheet: View {
                     if loadError.canReconnect {
                         Button("이 웹 로그인 다시 연결") {
                             if controller.reconnectClaudeWebLogin(reference: reference) {
-                                dismiss()
-                                onReconnectStarted?()
+                                onDone()
                             } else {
                                 self.loadError = .changed
                             }
@@ -430,8 +419,12 @@ private struct ClaudeTrackedOrganizationsSheet: View {
                 VStack(alignment: .leading, spacing: AppDesign.Space.row) {
                     ForEach(choices, id: \.organizationID) { identity in
                         if let id = identity.organizationID {
-                            let name = identity.organizationName ?? ""
-                            let duplicate = choices.contains { $0.organizationID != id && $0.organizationName == name }
+                            let name =
+                                UsageAccountTableLabel.organizationDisplayName(for: identity, service: .claude) ?? ""
+                            let duplicate = choices.contains {
+                                $0.organizationID != id
+                                    && UsageAccountTableLabel.organizationDisplayName(for: $0, service: .claude) == name
+                            }
                             let label = name.isEmpty || duplicate ? "\(name.isEmpty ? "조직" : name) (\(id))" : name
                             if representativeOrganizationID == id {
                                 let row = controller.accounts[.claude]?.first {
@@ -453,8 +446,21 @@ private struct ClaudeTrackedOrganizationsSheet: View {
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
             HStack {
+                if let organizationID = explicitlySelectedOrganizationID {
+                    Button("자동 선택으로 되돌리기") {
+                        guard
+                            controller.restoreAutomaticClaudeOrganization(
+                                reference: reference, expectedOrganizationID: organizationID)
+                        else {
+                            saveError = "자동 선택으로 되돌리지 못했습니다. 로그인 상태를 확인하세요."
+                            return
+                        }
+                        onDone()
+                    }
+                    .disabled(!changes.isEmpty)
+                }
                 Spacer()
-                Button("취소") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("취소", action: onCancel).keyboardShortcut(.cancelAction)
                 Button("적용") {
                     let changed = choices.filter { $0.organizationID != representativeOrganizationID }
                     let adding = changed.filter { $0.organizationID.flatMap { changes[$0] } == true }
@@ -467,7 +473,7 @@ private struct ClaudeTrackedOrganizationsSheet: View {
                         saveError = controller.preferenceSaveError ?? "조직 선택을 저장하지 못했습니다. 로그인 상태를 확인하세요."
                         return
                     }
-                    dismiss()
+                    onDone()
                 }.disabled(changes.isEmpty || loading || loadError != nil).keyboardShortcut(.defaultAction)
             }
         }
@@ -506,8 +512,22 @@ struct ClaudeWebLoginOption: Identifiable {
     }
 
     private static func sourceLabel(for login: ClaudeAccount) -> String? {
-        login.sourceDetail ?? login.browserSource.map { "\($0.family.displayName) / \($0.profileName)" }
-            ?? (login.displayName == login.identity.email ? nil : login.displayName)
+        if let browser = login.browserSource {
+            return "\(browser.family.displayName) / \(browser.profileName)"
+        }
+        if let detail = login.sourceDetail { return detail }
+        switch login.source {
+        case .chromeProfile: return login.browserFamily.displayName
+        case .embeddedWebLogin: return "앱에서 로그인"
+        case .manualInput: return "직접 입력"
+        case .legacyMigration: return "이전 버전에서 가져온 로그인"
+        case .claudeCodeCLI, .none: return nil
+        }
+    }
+
+    private static func organizationLabel(for login: ClaudeAccount) -> String? {
+        UsageAccountTableLabel.organizationDisplayName(
+            login.identity.organizationName, email: login.identity.email, service: .claude)
     }
 
     static func options(for accounts: [ClaudeAccount]) -> [Self] {
@@ -516,23 +536,26 @@ struct ClaudeWebLoginOption: Identifiable {
         return web.map { login in
             let title = login.identity.email ?? login.displayName
             let source = sourceLabel(for: login)
+            let organization = organizationLabel(for: login)
             let duplicates = web.filter { other in
                 other.id != login.id
                     && (other.identity.email ?? other.displayName).caseInsensitiveCompare(title) == .orderedSame
-                    && other.identity.organizationName == login.identity.organizationName
+                    && organizationLabel(for: other) == organization
             }
-            var details = [login.identity.organizationName].compactMap { $0 }
-            if !duplicates.isEmpty {
-                if let source { details.append(source) }
-                if duplicates.contains(where: { sourceLabel(for: $0) == source }) {
-                    let date = login.createdAt.formatted(date: .abbreviated, time: .standard)
-                    details.append("\(date) 연결")
-                    if duplicates.contains(where: {
-                        sourceLabel(for: $0) == source
-                            && $0.createdAt.formatted(date: .abbreviated, time: .standard) == date
-                    }) {
-                        details.append("연결 ID " + String(login.id.suffix(6)))
-                    }
+            var details = [organization, source].compactMap { $0 }.filter {
+                $0.caseInsensitiveCompare(title) != .orderedSame
+            }
+            let sameSource = duplicates.filter { sourceLabel(for: $0) == source }
+            if !sameSource.isEmpty {
+                let date = login.createdAt.formatted(date: .abbreviated, time: .standard)
+                details.append("\(date) 연결")
+                let sameDate = sameSource.filter {
+                    $0.createdAt.formatted(date: .abbreviated, time: .standard) == date
+                }
+                if !sameDate.isEmpty {
+                    let suffix = login.id.suffix(6)
+                    let collision = sameDate.contains { $0.id.suffix(6) == suffix }
+                    details.append("연결 ID " + (collision ? login.id : String(suffix)))
                 }
             }
             return Self(login: login, title: title, detail: details.isEmpty ? nil : details.joined(separator: " / "))
@@ -546,11 +569,22 @@ struct AddUsageAccountSheet: View {
     var onAdd: (UsageAccountAddMethod) -> Void
     var onDone: () -> Void
     @StateObject private var deviceLogin = CodexDeviceLogin()
+    @State private var organizationLogin: ClaudeWebLoginOption?
     @State private var browser: ClaudeBrowserFamily?
     @State private var noSupportedBrowser = false
     @State private var advanced = false
 
     var body: some View {
+        if let organizationLogin, let claude = provider as? ClaudeUsageAccountProvider {
+            ClaudeTrackedOrganizationsSheet(
+                controller: controller, provider: claude, reference: organizationLogin.id,
+                loginLabel: organizationLogin.label, onCancel: { self.organizationLogin = nil }, onDone: onDone)
+        } else {
+            addMethods
+        }
+    }
+
+    private var addMethods: some View {
         VStack(alignment: .leading, spacing: AppDesign.Space.content) {
             Text("\(provider.service.displayName) 계정 추가").font(AppDesign.Typography.headline)
             if provider.service == .claude {
@@ -560,6 +594,18 @@ struct AddUsageAccountSheet: View {
                         .buttonStyle(.borderedProminent)
                     Button("다른 방법 선택") { self.browser = nil }
                 } else {
+                    if let claude = provider as? ClaudeUsageAccountProvider {
+                        let existing = ClaudeWebLoginOption.options(for: claude.storedWebLogins)
+                        if existing.count == 1, let login = existing.first {
+                            Button("기존 로그인") { organizationLogin = login }
+                        } else if !existing.isEmpty {
+                            Menu("기존 로그인") {
+                                ForEach(existing) { login in
+                                    Button(login.label) { organizationLogin = login }
+                                }
+                            }
+                        }
+                    }
                     Button("브라우저에서 Claude 로그인") {
                         guard
                             let family = ClaudeBrowserLoginDetector.orderedFamilies(

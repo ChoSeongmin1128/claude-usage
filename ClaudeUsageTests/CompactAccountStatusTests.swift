@@ -115,6 +115,41 @@ final class CompactAccountStatusTests: XCTestCase {
         }
     }
 
+    func testResetCreditInventoryRendersAtBothPopoverWidths() throws {
+        var available = gaugeRow(id: "team", name: "Atlas", five: 32, weekly: 58, state: .current)
+        available.resetCreditSummary = .init(items: [], availableCount: 27)
+        var empty = gaugeRow(id: "home", name: "Beacon", five: 7, weekly: 24, state: .stale)
+        empty.resetCreditSummary = .init(items: [], availableCount: 0)
+        let unconfirmed = gaugeRow(id: "other", name: "Cedar", five: 72, weekly: 86, state: .failed)
+        let multi = MultiAccountPresentation(service: .claude, rows: [available, empty, unconfirmed])
+        let sections = multi.sections(for: "claudeResetCredits", runtimeSections: [], timeStyle: .h24)
+
+        for density in [PopoverDensity.compact, .standard] {
+            let spec = PopoverLayoutMetrics.layoutSpec(
+                density: density, phase: .content, sections: sections,
+                rowCount: sections.reduce(0) { $0 + $1.displayRowCount })
+            let content = PopoverCatalogSectionList(sections: sections, density: density)
+                .padding(spec.bodyInsets)
+                .frame(width: spec.size.width)
+                .background(Color(nsColor: .windowBackgroundColor))
+                .environment(\.colorScheme, .light)
+            let renderer = ImageRenderer(content: content)
+            renderer.scale = 3
+            let pixels = try XCTUnwrap(renderer.cgImage)
+            let height = CGFloat(pixels.height) / renderer.scale
+            XCTAssertEqual(CGFloat(pixels.width) / renderer.scale, spec.size.width, accuracy: 1)
+            XCTAssertEqual(height, spec.bodyContentHeight + spec.bodyInsets.top + spec.bodyInsets.bottom, accuracy: 1)
+            let name = "Grouped-reset-credits-\(Int(spec.size.width))pt"
+            attach(NSImage(cgImage: pixels, size: CGSize(width: spec.size.width, height: height)), name: name)
+
+            let ocr = try recognize(pixels)
+            let text = Self.normalized(ocr)
+            for marker in ["atlas", "beacon", "cedar", "27개", "0개", "미확인", "확인실패", "이전값"] {
+                XCTAssertTrue(text.contains(marker), "Missing \(marker) in \(name): \(ocr)")
+            }
+        }
+    }
+
     private func gaugeSections(_ rows: [PopoverAccountRowData]) -> [PopoverDisplaySection] {
         let data = MultiAccountPresentation(service: .claude, rows: rows)
         return ["currentSession", "weeklyLimit"].flatMap {
@@ -388,7 +423,7 @@ final class CompactAccountStatusTests: XCTestCase {
         XCTAssertTrue(ClaudeWebLoginOption.originals(for: account, logins: logins).isEmpty)
     }
 
-    func testClaudeAddSheetOffersNewLoginWithoutRepeatingOrganizationSelectors() async throws {
+    func testClaudeAddSheetOffersExistingAndNewLoginBeforeSelectingOrganizations() async throws {
         let suite = "ClaudeAddSheet." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -397,19 +432,31 @@ final class CompactAccountStatusTests: XCTestCase {
             sessionKey: "first",
             identity: .init(
                 email: "same@example.com",
-                organizationName: "Personal", organizationID: "home"), displayName: "Chrome", setActive: true)
+                organizationName: "same@example.com's Organization", organizationID: "home"),
+            displayName: "Chrome", source: .chromeProfile, sourceDetail: "Chrome / Personal", setActive: true)
         let second = store.upsertWebSessionAccount(
             sessionKey: "second",
             identity: .init(
                 email: "same@example.com",
-                organizationName: "Work", organizationID: "work"), displayName: "Safari", setActive: false)
+                organizationName: "Work", organizationID: "work"),
+            displayName: "Safari", source: .chromeProfile, sourceDetail: "Safari / Work", setActive: false)
         let third = store.upsertWebSessionAccount(
             sessionKey: "third", identity: .init(email: "other@example.com"),
             displayName: "Firefox", setActive: false)
         let cli = store.upsertClaudeCodeExternalAccount(setActiveIfMissing: false)
         let options = ClaudeWebLoginOption.options(for: [first, first, second, third, cli])
         XCTAssertEqual(options.map(\.id), [first.id, second.id, third.id])
-        XCTAssertNotEqual(options[0].detail, options[1].detail)
+        XCTAssertEqual(options[0].label, "same@example.com / 개인 조직 / Chrome / Personal")
+        XCTAssertEqual(options[1].label, "same@example.com / Work / Safari / Work")
+        let row = UsageAccount(
+            id: "personal", service: .claude,
+            identity: .init(
+                organizationID: "home", email: first.identity.email, organizationName: first.identity.organizationName),
+            sources: [.init(role: .web, reference: first.id)])
+        let scope = UsageAccountTableLabel.labels(for: [row], aliases: [:], verifiedEmailRows: [])[row.id]?.scopeName
+        let label = SettingsAccountRowLabel(account: row, alias: "", scope: scope, plan: "Pro")
+        XCTAssertEqual(label.title, "개인 조직")
+        XCTAssertEqual(label.detail, "Pro · same@example.com")
         XCTAssertEqual(store.activeAccount()?.id, first.id)
         let provider = ClaudeUsageAccountProvider(store: store, keychain: .none)
         let controller = UsageAccountsController(
@@ -428,7 +475,7 @@ final class CompactAccountStatusTests: XCTestCase {
         attach(NSImage(cgImage: image, size: host.bounds.size), name: "Claude-account-add")
         let text = Self.normalized(try recognize(image))
         XCTAssertFalse(text.contains("조직선택"))
-        for expected in ["브라우저에서claude로그인", "다른연결방법"] {
+        for expected in ["기존로그인", "브라우저에서claude로그인", "다른연결방법"] {
             XCTAssertTrue(text.contains(expected), "Expected \(expected) in \(text)")
         }
         XCTAssertFalse(text.contains("폴더선택"))

@@ -120,7 +120,8 @@ final class UsageAccountsController: ObservableObject {
         let credentialRevision: String?
     }
     private var displayObservations: [String: DisplayObservation] = [:]
-    var onClaudeDisplaySelection: ((UsageAccount) -> Void)?
+    private var resetCreditObservations: [String: (fetchedAt: Date, summary: ResetCreditSummary?)] = [:]
+    var onClaudeDisplaySelection: ((UsageAccount?) -> Void)?
     private var successfulBindings: [String: UsageAccountFetchBinding] = [:]
     private var askingMenuBarChoice: Set<PopoverService> = []
     /// 마지막으로 본 메뉴바 계정과 앱이 바꾼 메뉴바 계정. 다른 경로로 바뀌면 사용자가 고른 것으로 본다.
@@ -227,6 +228,41 @@ final class UsageAccountsController: ObservableObject {
                 payload: payload, metadata: metadata ?? .init(account: account), fetchedAt: now,
                 credentialRevision: credentialRevision)
         }
+    }
+
+    func observeResetCredits(
+        payload: RuntimeProviderPayload?, accountKey: String?, fetchedAt: Date?
+    ) {
+        guard let accountKey, let fetchedAt,
+            resetCreditObservations[accountKey].map({ $0.fetchedAt <= fetchedAt }) ?? true
+        else { return }
+        let summary = ResetCreditSummary.observed(payload)
+        ResetCreditSeenStore.observe(
+            summary: summary, count: summary?.availableCount, accountKey: accountKey, defaults: defaults)
+        resetCreditObservations[accountKey] = (fetchedAt, summary)
+    }
+
+    func resetCreditPresentation(
+        payload: RuntimeProviderPayload?, service: PopoverService, accountKey: String?, fetchedAt: Date?,
+        status: UsageAccountState.Status
+    ) -> (summary: ResetCreditSummary?, isNew: Bool, receipt: ResetCreditSeenReceipt?) {
+        let summary = ResetCreditSummary.observed(payload)
+        guard status == .current, let summary, summary.availableCount > 0, let accountKey, let fetchedAt,
+            let observation = resetCreditObservations[accountKey], observation.fetchedAt == fetchedAt,
+            observation.summary == summary,
+            ResetCreditSeenStore.isNew(accountKey: accountKey, defaults: defaults)
+        else { return (summary, false, nil) }
+        let receipt = ResetCreditSeenStore.receipt(service: service, accountKey: accountKey, defaults: defaults)
+        return (summary, true, receipt)
+    }
+
+    func cachedComparisonPayload(for account: UsageAccount) -> RuntimeProviderPayload? {
+        guard !isRuntime(account), !isArchived(account),
+            let observation = displayObservations[account.id], let owner = observation.metadata.account,
+            owner.identity.mergeKey != nil, account.matches(owner),
+            let state = states[account.id], state.issue == nil, state.fetchedAt == observation.fetchedAt
+        else { return nil }
+        return observation.payload
     }
 
     /// Restore a previously validated payload only for the same user, organization and login source.
@@ -835,6 +871,11 @@ final class UsageAccountsController: ObservableObject {
                 displayObservations[destination.id] = .init(
                     payload: payload, metadata: .init(accountID: accountID, account: candidate), fetchedAt: fetchedAt,
                     credentialRevision: result.binding.credentialRevision)
+            } else {
+                displayObservations[destination.id] = nil
+            }
+            if result.binding.account.identity.mergeKey != nil {
+                observeResetCredits(payload: result.displayPayload, accountKey: destination.id, fetchedAt: fetchedAt)
             }
             state.consecutiveFailures = 0
             state.issue = nil
@@ -991,6 +1032,17 @@ final class UsageAccountsController: ObservableObject {
             ResetCreditSeenStore.remove(accountKey: account.id, defaults: defaults)
         }
         rediscover()
+        return true
+    }
+
+    func restoreAutomaticClaudeOrganization(reference: String, expectedOrganizationID: String) -> Bool {
+        guard let claude = provider(for: .claude) as? ClaudeUsageAccountProvider,
+            claude.restoreAutomaticOrganization(for: reference, expectedOrganizationID: expectedOrganizationID)
+        else { return false }
+        if claude.currentTarget == reference {
+            runtimeAccounts[.claude] = nil
+            onClaudeDisplaySelection?(nil)
+        }
         return true
     }
 

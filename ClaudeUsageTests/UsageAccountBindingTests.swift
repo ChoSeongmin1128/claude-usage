@@ -421,9 +421,20 @@ final class UsageAccountBindingTests: XCTestCase {
             sessionKeyLoader: { _ in key },
             cacheStorage: .init(defaults: defaults, profileMetadataDirectory: fixture.root),
             httpRunner: { request in
-                XCTAssertEqual(request.url?.path, "/api/account")
-                let (response, data) = Self.response(
-                    request, body: #"{"uuid":"me","memberships":[{"organization":{"uuid":"personal"}}]}"#)
+                let body: String
+                switch request.url?.path {
+                case "/api/account":
+                    body =
+                        #"{"uuid":"me","email_address":"me@example.com","memberships":[{"organization":{"uuid":"personal"}}]}"#
+                case "/api/organizations":
+                    body = #"[{"uuid":"personal","name":"Personal"}]"#
+                case "/api/organizations/personal/usage":
+                    body = Self.claudeUsage
+                default:
+                    XCTFail("Unexpected request \(request.url?.path ?? "")")
+                    body = "{}"
+                }
+                let (response, data) = Self.response(request, body: body)
                 return (data, response)
             })
         await strict.reloadActiveAccount()
@@ -431,6 +442,30 @@ final class UsageAccountBindingTests: XCTestCase {
             _ = try await strict.fetchUsageOutcome()
             XCTFail("Selected work must never substitute the personal quota")
         } catch APIError.permissionDenied {}
+        let other = store.upsertWebSessionAccount(
+            sessionKey: "another-login", preferredOrganizationID: "work", setActive: false)
+        let selection = UsageAccountsController(
+            providers: [provider], defaults: defaults, isServiceEnabled: { _ in true })
+        var resets = 0
+        selection.onClaudeDisplaySelection = { account in
+            XCTAssertNil(account, "Automatic mode cannot preview a previously selected organization")
+            resets += 1
+        }
+        XCTAssertTrue(selection.restoreAutomaticClaudeOrganization(reference: other.id, expectedOrganizationID: "work"))
+        XCTAssertEqual(resets, 0)
+        XCTAssertEqual(store.activeWebAccount()?.userSelectedPreferredOrganizationID, "work")
+        XCTAssertFalse(
+            selection.restoreAutomaticClaudeOrganization(reference: primary.id, expectedOrganizationID: "personal"))
+        XCTAssertTrue(
+            selection.restoreAutomaticClaudeOrganization(reference: primary.id, expectedOrganizationID: "work"))
+        XCTAssertEqual(resets, 1)
+        XCTAssertEqual(store.activeWebAccount()?.id, primary.id)
+        XCTAssertNil(store.activeWebAccount()?.userSelectedPreferredOrganizationID)
+        XCTAssertEqual(store.trackedOrganization("work", for: primary.id), work)
+        await strict.reloadActiveAccount()
+        let restored = try await strict.fetchUsageOutcome()
+        XCTAssertEqual(restored.identity?.organizationID, "personal")
+        XCTAssertEqual(restored.provenance.accountID, primary.id)
         XCTAssertTrue(store.deleteAccount(id: primary.id))
         XCTAssertNil(UsageAccountPreferences.load(from: defaults).trackedClaudeOrganizations[primary.id])
 

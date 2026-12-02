@@ -13,21 +13,8 @@ extension AppDelegate {
         guard let service = kind.runtimeService else { return nil }
         return MenuBarResetCreditBadge.resolve(
             summary: resetCreditSummary(for: service),
-            isNew: ResetCreditSeenStore.isNew(accountKey: resetCreditAccountKey(for: service)),
+            isNew: currentResetCreditReceipt(for: service) != nil,
             mode: AppSettings.shared.resetCreditMenuBarMode(for: kind))
-    }
-
-    func resetCreditAccountKey(for service: PopoverService) -> String? {
-        let snapshot = runtimeProviderSnapshot(for: service)
-        guard snapshot.displayPayload != nil else { return nil }
-        return snapshot.lastSuccessfulMetadata?.resetCreditAccountKey(for: service)
-    }
-
-    func observeResetCredits() {
-        for service in [PopoverService.claude, .codex] {
-            guard runtimeProviderState(for: service).cachedAccountObservation == nil else { continue }
-            observeResetCredits(for: service)
-        }
     }
 
     func observeAcceptedAccountPreview(_ preview: RuntimeProviderState, for service: PopoverService) {
@@ -40,16 +27,39 @@ extension AppDelegate {
 
     /// Called only for a new verified result or a fresh, verified cached selection that replaces a read.
     func observeResetCredits(for service: PopoverService) {
-        let summary = resetCreditSummary(for: service)
-        let count =
-            service == .codex
-            ? runtimeProviderSnapshot(for: .codex).codexUsage?.resetCredits?.availableCount() : summary?.availableCount
-        ResetCreditSeenStore.observe(summary: summary, count: count, accountKey: resetCreditAccountKey(for: service))
+        let snapshot = runtimeProviderSnapshot(for: service)
+        guard snapshot.displayPayload != nil else { return }
+        usageAccountsController.observeResetCredits(
+            payload: snapshot.displayPayload,
+            accountKey: snapshot.lastSuccessfulMetadata?.resetCreditAccountKey(for: service),
+            fetchedAt: snapshot.lastUpdated)
+    }
+
+    func currentResetCreditReceipt(for service: PopoverService) -> ResetCreditSeenReceipt? {
+        let snapshot = runtimeProviderSnapshot(for: service)
+        return usageAccountsController.resetCreditPresentation(
+            payload: snapshot.displayPayload, service: service,
+            accountKey: snapshot.lastSuccessfulMetadata?.resetCreditAccountKey(for: service),
+            fetchedAt: snapshot.lastUpdated, status: snapshot.accountRowStatus(hasUsage: snapshot.hasContent)
+        ).receipt
+    }
+
+    private func isCurrentResetCreditReceipt(_ receipt: ResetCreditSeenReceipt) -> Bool {
+        guard AppSettings.shared.isProviderEnabled(receipt.service.providerKind) else { return false }
+        let controller = usageAccountsController
+        if controller.isMultiAccount(receipt.service), let provider = controller.provider(for: receipt.service) {
+            let rows = controller.comparisonPresentation(
+                provider: provider, runtime: runtimeProviderSnapshot(for: receipt.service),
+                basis: AppSettings.shared.usageValueBasis(for: receipt.service)
+            ).rows
+            return rows.contains { $0.resetCreditReceipt == receipt }
+        }
+        return currentResetCreditReceipt(for: receipt.service) == receipt
     }
 
     func recordVisibleResetCredits(_ receipt: ResetCreditSeenReceipt) {
         guard popover?.isShown == true, popoverViewModel.selectedService == receipt.service,
-            resetCreditAccountKey(for: receipt.service) == receipt.accountKey
+            isCurrentResetCreditReceipt(receipt)
         else { return }
         resetCreditViewedReceipts[receipt.accountKey] = receipt
     }
@@ -57,7 +67,9 @@ extension AppDelegate {
     func markViewedResetCreditsSeen() {
         let receipts = Array(resetCreditViewedReceipts.values)
         resetCreditViewedReceipts.removeAll()
-        for receipt in receipts { ResetCreditSeenStore.markSeen(receipt) }
+        for receipt in receipts where isCurrentResetCreditReceipt(receipt) {
+            ResetCreditSeenStore.markSeen(receipt)
+        }
         updateMenuBar()
         updatePopoverViewModel()
     }

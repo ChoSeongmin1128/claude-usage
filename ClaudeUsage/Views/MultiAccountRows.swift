@@ -151,3 +151,59 @@ struct AccountQuotaGroupView: View {
         }
     }
 }
+
+struct AccountResetCreditGroupView: View {
+    let group: AccountResetCreditGroup
+    let density: PopoverDensity
+
+    private var spacing: CGFloat {
+        density.isCompact ? PopoverLayoutMetrics.compactSectionSpacing : PopoverLayoutMetrics.standardLaneSpacing
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: spacing) {
+            Text("초기화권")
+                .font(AppDesign.Typography.subheadline.weight(.semibold))
+                .frame(height: PopoverLayoutMetrics.standardGroupHeaderHeight)
+                .accessibilityAddTraits(.isHeader)
+            ForEach(group.entries) { entry in
+                VStack(alignment: .leading, spacing: spacing) {
+                    accountHeading(entry)
+                    if let credits = entry.credits {
+                        ResetCreditsView(data: credits, density: density)
+                    }
+                }
+                .accessibilityElement(children: .contain)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func accountHeading(_ entry: AccountResetCreditGroup.Entry) -> some View {
+        let status = OtherAccountStatusPresentation(status: entry.row.status, fetchedAt: entry.row.fetchedAt)
+        let state = entry.row.status == .current ? nil : status.stateLabel
+        let detail = [
+            entry.credits == nil ? "미확인" : nil,
+            state,
+            entry.credits == nil ? nil : status.lastSuccessAge,
+        ].compactMap { $0 }.joined(separator: " / ")
+        return HStack {
+            Text(entry.label)
+                .lineLimit(1)
+            Spacer()
+            if !detail.isEmpty {
+                Text(detail)
+                    .font(AppDesign.Typography.metadata)
+                    .foregroundStyle(AppDesign.Text.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .font(AppDesign.Typography.caption.weight(.semibold))
+        .frame(height: PopoverLayoutMetrics.standardGroupHeaderHeight)
+        .help(entry.credits == nil ? "초기화권 미확인" : status.accessibilityState)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(entry.label)
+        .accessibilityValue(entry.credits == nil ? detail : status.accessibilityState)
+        .accessibilityAddTraits(.isHeader)
+    }
+}

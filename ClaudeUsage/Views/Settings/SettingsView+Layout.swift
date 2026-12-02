@@ -229,8 +229,6 @@ extension SettingsView {
                 codexAuthCheckTask?.cancel()
                 stopBrowserLoginWatch()
                 antigravitySettings.stopObserving()
-                cancelOrganizationLoad()
-                flushPendingOrganizationPersistence()
             }
     }
 
@@ -241,18 +239,15 @@ extension SettingsView {
         .onReceive(NotificationCenter.default.publisher(for: .claudeSessionKeyDidChange).receive(on: RunLoop.main)) { _ in
             syncStoredSessionKeyState()
             syncClaudeAccountsState()
-            selectedOrganizationID = appliedPreferredOrganizationID
         }
         .onReceive(NotificationCenter.default.publisher(for: .claudeAccountsDidChange).receive(on: RunLoop.main)) { _ in
             syncClaudeAccountsState()
         }
         .onReceive(NotificationCenter.default.publisher(for: .claudeAccountDidChange).receive(on: RunLoop.main)) { _ in
-            cancelOrganizationLoad(clearState: true)
             cancelUsageHealthLoad(clearSnapshot: true)
             profileMetadata = nil
             syncStoredSessionKeyState()
             syncClaudeAccountsState()
-            selectedOrganizationID = appliedPreferredOrganizationID
         }
         .onReceive(NotificationCenter.default.publisher(for: .claudeUsageHealthSnapshotDidChange).receive(on: RunLoop.main)) { notification in
             guard let snapshot = notification.object as? ClaudeAPIService.UsageHealthSnapshot else { return }
@@ -300,9 +295,6 @@ extension SettingsView {
             .onChange(of: sessionKey) { _, _ in
                 testResult = nil
                 lastVerifiedSessionKey = nil
-            }
-            .onChange(of: selectedOrganizationID) { _, _ in
-                schedulePreferredOrganizationPersistence()
             }
             .onChange(of: selectedPanel, initial: true) { _, panel in
                 // 이전 이름으로 저장된 같은 패널은 열기만으로 다시 쓰지 않는다.
@@ -496,7 +488,6 @@ extension SettingsView {
         case .claude:
             let storedKeyLoad = syncStoredSessionKeyState()
             syncClaudeAccountsState()
-            selectedOrganizationID = appliedPreferredOrganizationID
             loadUsageHealthSnapshot()
             inspectClaudeOAuthMigration()
             await usageHealthLoadTask?.value

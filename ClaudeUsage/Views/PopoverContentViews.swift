@@ -148,6 +148,8 @@ struct PopoverDisplaySectionView: View {
             ProviderStatusSectionView(status: status, density: density)
         case .accountQuotaGroup(let group):
             AccountQuotaGroupView(group: group, density: density)
+        case .accountResetCredits(let group):
+            AccountResetCreditGroupView(group: group, density: density)
         }
     }
 }

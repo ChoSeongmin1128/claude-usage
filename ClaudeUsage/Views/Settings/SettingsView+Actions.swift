@@ -3,9 +3,6 @@ import Foundation
 extension SettingsView {
     @discardableResult
     func syncStoredSessionKeyState() -> Task<Void, Never> {
-        organizationPersistTask?.cancel()
-        organizationPersistTask = nil
-        cancelOrganizationLoad()
         // 저장된 세션 키를 입력칸에 채우지 않는다. 화면 공유나 캡처로 계정 로그인이 드러날 수 있다.
         sessionKey = ""
         lastVerifiedSessionKey = nil
@@ -16,28 +13,6 @@ extension SettingsView {
         let state = claudeAccountStore.state()
         claudeAccounts = state.accounts
         activeClaudeAccountID = state.activeAccountID
-    }
-
-    func cancelOrganizationLoad(clearState: Bool = false) {
-        organizationLoadTask?.cancel()
-        organizationLoadTask = nil
-        organizationLoadToken = nil
-        isLoadingOrganizations = false
-        if clearState {
-            organizations = []
-            organizationPreviews = [:]
-        }
-    }
-
-    func isCurrentOrganizationLoad(token: UUID, accountID: String) -> Bool {
-        organizationLoadToken == token && activeClaudeAccountID == accountID
-    }
-
-    func finishOrganizationLoad(token: UUID, accountID: String) {
-        guard isCurrentOrganizationLoad(token: token, accountID: accountID) else { return }
-        organizationLoadTask = nil
-        organizationLoadToken = nil
-        isLoadingOrganizations = false
     }
 
     func testConnection() {
@@ -54,7 +29,7 @@ extension SettingsView {
                 // ad-hoc 인스턴스로 keychain 저장 없이 일회성 검증만 수행.
                 // 영구 저장은 검증 통과 후 saveVerifiedSessionKey() 가 담당한다.
                 let service = ClaudeAPIService(sessionKey: normalizedKey)
-                await service.updatePreferredOrganizationID(normalizeOrganizationID(selectedOrganizationID))
+                await service.updatePreferredOrganizationID(appliedPreferredOrganizationID)
                 let _ = try await service.validateCurrentSessionUsage()
                 await MainActor.run {
                     lastVerifiedSessionKey = normalizedKey
@@ -71,29 +46,6 @@ extension SettingsView {
                 }
             }
         }
-    }
-
-    func schedulePreferredOrganizationPersistence() {
-        organizationPersistTask?.cancel()
-        organizationPersistTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(300))
-            guard !Task.isCancelled else { return }
-            if persistPreferredOrganizationSelection() {
-                organizationMessage = SettingsNotice("조직을 바꿨습니다.")
-                refreshClaudeUsageFromSettings()
-            } else {
-                loadUsageHealthSnapshot()
-            }
-        }
-    }
-
-    /// 고른 조직을 저장하기 전에 창을 닫은 경우만 저장한다. Claude 패널을 열지 않았으면 선택 값이 비어 있어,
-    /// 그대로 저장하면 직접 고른 조직이 자동 선택으로 바뀐다.
-    func flushPendingOrganizationPersistence() {
-        guard let pending = organizationPersistTask else { return }
-        pending.cancel()
-        organizationPersistTask = nil
-        _ = persistPreferredOrganizationSelection()
     }
 
     func saveVerifiedSessionKey() {
@@ -119,11 +71,11 @@ extension SettingsView {
             defer { isTesting = false; sessionSaveTask = nil }
             do {
                 if let onSaveClaudeSession {
-                    try await onSaveClaudeSession(normalizedKey, normalizeOrganizationID(selectedOrganizationID))
+                    try await onSaveClaudeSession(normalizedKey, appliedPreferredOrganizationID)
                 } else {
                     try KeychainManager.shared.save(
                         normalizedKey,
-                        preferredOrganizationID: normalizeOrganizationID(selectedOrganizationID),
+                        preferredOrganizationID: appliedPreferredOrganizationID,
                         displayName: nil, source: .manualInput, sourceDetail: nil)
                 }
                 syncClaudeAccountsState()
@@ -141,32 +93,8 @@ extension SettingsView {
         }
     }
 
-    @discardableResult
-    func persistPreferredOrganizationSelection() -> Bool {
-        let normalizedOrganizationID = normalizeOrganizationID(selectedOrganizationID)
-        if normalizedOrganizationID != selectedOrganizationID {
-            selectedOrganizationID = normalizedOrganizationID
-        }
-        guard let activeClaudeAccountID else { return false }
-        let previousOrganizationID = activeClaudeAccount()?
-            .userSelectedPreferredOrganizationID ?? ""
-        claudeAccountStore.updatePreferredOrganizationID(normalizedOrganizationID, for: activeClaudeAccountID)
-        if let organization = organizations.first(where: { $0.id == normalizedOrganizationID }) {
-            claudeAccountStore.mergeIdentity(
-                ClaudeAccountIdentity(
-                    organizationName: organization.name,
-                    organizationID: organization.id
-                ),
-                for: activeClaudeAccountID
-            )
-        }
-        syncClaudeAccountsState()
-        return previousOrganizationID != normalizedOrganizationID
-    }
-
     func deleteClaudeWebAccount(_ account: ClaudeAccount) {
         guard account.kind == .webSession else { return }
-        cancelOrganizationLoad(clearState: true)
         cancelUsageHealthLoad(clearSnapshot: true)
         profileMetadata = nil
         guard claudeAccountStore.deleteAccount(id: account.id) else {
@@ -176,7 +104,6 @@ extension SettingsView {
         usageAccounts?.removeResetCreditStateForDeletedWebLogin(account.id)
         syncClaudeAccountsState()
         syncStoredSessionKeyState()
-        selectedOrganizationID = appliedPreferredOrganizationID
         claudeAccountMessage = SettingsNotice("웹 로그인을 지웠습니다.")
     }
 
@@ -202,125 +129,6 @@ extension SettingsView {
         raw.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    func loadOrganizations(forceRefresh: Bool = false) {
-        guard let loadAccountID = activeClaudeWebAccount()?.id else {
-            cancelOrganizationLoad(clearState: true)
-            organizationMessage = SettingsNotice("조직 선택은 웹 로그인에서만 됩니다.", isWarning: true)
-            loadUsageHealthSnapshot()
-            return
-        }
-
-        let manualKey = sessionKey.isEmpty ? nil : normalizeSessionKey(sessionKey)
-
-        cancelOrganizationLoad()
-        let loadToken = UUID()
-        organizationLoadToken = loadToken
-        isLoadingOrganizations = true
-        organizationMessage = nil
-
-        organizationLoadTask = Task {
-            func shouldApply() async -> Bool {
-                if Task.isCancelled { return false }
-                return await MainActor.run {
-                    isCurrentOrganizationLoad(token: loadToken, accountID: loadAccountID)
-                }
-            }
-
-            // 입력한 키가 없으면 저장된 키가 있는지만 본다. 키를 읽는 일은 저장 키 모델이 메인 스레드 밖에서 한다.
-            let hasSessionKey: Bool
-            if let manualKey {
-                hasSessionKey = !manualKey.isEmpty
-            } else {
-                hasSessionKey = await storedSessionKey.loadedFingerprint() != nil
-            }
-            guard hasSessionKey else {
-                guard await shouldApply() else { return }
-                cancelOrganizationLoad(clearState: true)
-                organizationMessage = SettingsNotice("조직 선택은 웹 로그인에서만 됩니다.", isWarning: true)
-                loadUsageHealthSnapshot()
-                return
-            }
-
-            // 활성 계정의 조직 조회는 AppDelegate가 주입한 공용 actor를
-            // 사용한다. fetchOrganizations()가 store에서 active account를
-            // 다시 로드하므로 계정 전환과 같은 credential 경계를 공유한다.
-            let service = claudeAPIService
-            var resolvedOrganizations: [ClaudeAPIService.OrganizationSummary] = []
-
-            if !forceRefresh {
-                let cachedOrganizations = await service.cachedOrganizationsForDisplay()
-                if !cachedOrganizations.isEmpty {
-                    guard await shouldApply() else { return }
-                    await MainActor.run {
-                        guard isCurrentOrganizationLoad(token: loadToken, accountID: loadAccountID) else { return }
-                        organizations = cachedOrganizations
-                        organizationPreviews = [:]
-                        isLoadingOrganizations = false
-                        loadUsageHealthSnapshot()
-                    }
-                    let previews = await service.fetchOrganizationPreviews(for: cachedOrganizations)
-                    guard await shouldApply() else { return }
-                    await MainActor.run {
-                        guard isCurrentOrganizationLoad(token: loadToken, accountID: loadAccountID) else { return }
-                        organizationPreviews = Dictionary(uniqueKeysWithValues: previews.map { ($0.id, $0) })
-                        finishOrganizationLoad(token: loadToken, accountID: loadAccountID)
-                    }
-                    return
-                }
-            }
-
-            do {
-                resolvedOrganizations = try await service.fetchOrganizations()
-            } catch {
-                resolvedOrganizations = await service.cachedOrganizationsForDisplay()
-                guard await shouldApply() else { return }
-                await MainActor.run {
-                    guard isCurrentOrganizationLoad(token: loadToken, accountID: loadAccountID) else { return }
-                    if !resolvedOrganizations.isEmpty {
-                        organizationMessage = SettingsNotice("조직 목록을 불러오지 못해 저장된 목록을 보여줍니다.", isWarning: true)
-                    }
-                }
-            }
-
-            guard await shouldApply() else { return }
-            await MainActor.run {
-                guard isCurrentOrganizationLoad(token: loadToken, accountID: loadAccountID) else { return }
-                organizations = resolvedOrganizations
-                organizationPreviews = [:]
-                isLoadingOrganizations = false
-            }
-
-            guard !resolvedOrganizations.isEmpty else {
-                guard await shouldApply() else { return }
-                await MainActor.run {
-                    guard isCurrentOrganizationLoad(token: loadToken, accountID: loadAccountID) else { return }
-                    organizationMessage = SettingsNotice(
-                        "조직 목록을 불러오지 못했습니다. claude.ai에 다시 로그인한 뒤 가져오세요.", isWarning: true)
-                    finishOrganizationLoad(token: loadToken, accountID: loadAccountID)
-                    loadUsageHealthSnapshot()
-                }
-                return
-            }
-
-            let previews = await service.fetchOrganizationPreviews(for: resolvedOrganizations)
-
-            guard await shouldApply() else { return }
-            await MainActor.run {
-                guard isCurrentOrganizationLoad(token: loadToken, accountID: loadAccountID) else { return }
-                organizationPreviews = Dictionary(uniqueKeysWithValues: previews.map { ($0.id, $0) })
-                let exists = selectedOrganizationID.isEmpty || resolvedOrganizations.contains { $0.id == selectedOrganizationID }
-                if !exists {
-                    organizationMessage = SettingsNotice("선택한 조직이 목록에 없어 자동 선택을 씁니다.", isWarning: true)
-                    finishOrganizationLoad(token: loadToken, accountID: loadAccountID)
-                    return
-                }
-
-                finishOrganizationLoad(token: loadToken, accountID: loadAccountID)
-                loadUsageHealthSnapshot()
-            }
-        }
-    }
-
     func cancelUsageHealthLoad(clearSnapshot: Bool = false) {
         usageHealthLoadGeneration &+= 1
         usageHealthLoadTask?.cancel()
@@ -341,10 +149,8 @@ extension SettingsView {
                 refreshOAuthCredentialInventory: refreshOAuthCredentialInventory
             )
             async let metadata = service.fetchCachedProfileMetadata()
-            async let cachedOrganizations = service.cachedOrganizationsForDisplay()
             let resolvedSnapshot = await snapshot
             let resolvedMetadata = await metadata
-            let resolvedCachedOrganizations = await cachedOrganizations
             let responseAccountID = await service.currentActiveAccountID()
             guard !Task.isCancelled,
                   requestedAccountID == responseAccountID else { return }
@@ -360,9 +166,6 @@ extension SettingsView {
                 profileMetadata = resolvedMetadata
                 claudeAccounts = resolvedAccountState.accounts
                 activeClaudeAccountID = resolvedAccountState.activeAccountID
-                if organizations.isEmpty && !resolvedCachedOrganizations.isEmpty {
-                    organizations = resolvedCachedOrganizations
-                }
                 usageHealthLoadTask = nil
             }
         }
@@ -421,15 +224,11 @@ extension SettingsView {
     func resetClaudeAuthDisclosureState() {
         guard !settings.shouldRevealClaudeAdvancedAuth else { return }
         isAdvancedAuthExpanded = false
-        isOrganizationAdvancedExpanded = false
     }
 
     func resetToDefaults() {
         settings.resetToDefaults()
-        selectedOrganizationID = activeClaudePreferredOrganizationID()
         claudeAccountMessage = nil
-        organizationMessage = nil
-        isOrganizationAdvancedExpanded = false
         checkCodexAuth()
     }
 }

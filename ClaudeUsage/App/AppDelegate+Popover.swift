@@ -92,12 +92,10 @@ extension AppDelegate {
     }
 
     func updatePopoverViewModel() {
-        observeResetCredits()
         for service in [PopoverService.claude, .codex] {
-            let key = resetCreditAccountKey(for: service)
-            popoverViewModel.resetCreditReceipts[service] = ResetCreditSeenStore.receipt(
-                service: service, accountKey: key)
-            popoverViewModel.resetCreditNewness[service] = ResetCreditSeenStore.isNew(accountKey: key)
+            let receipt = currentResetCreditReceipt(for: service)
+            popoverViewModel.resetCreditReceipts[service] = receipt
+            popoverViewModel.resetCreditNewness[service] = receipt != nil
         }
         let snapshots = runtimeProviderSnapshots()
         var owners: [PopoverService: PopoverViewModel.DisplayedAccount] = [:]

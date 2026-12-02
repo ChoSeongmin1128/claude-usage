@@ -124,11 +124,16 @@ enum PopoverLayoutMetrics {
             let identityHeight: CGFloat = showsCompactIdentity ? compactStatusRowHeight : 0
             let bodyContentHeight: CGFloat
             let bodyViewportHeight: CGFloat
-            if phase == .content, sections.contains(where: { $0.kind == .accountQuotaGroup }) {
+            if phase == .content,
+                sections.contains(where: { $0.kind == .accountQuotaGroup || $0.kind == .accountResetCredits })
+            {
                 bodyContentHeight =
                     sections.reduce(0) { height, section in
                         if case .accountQuotaGroup(let group) = section.payload {
                             return height + groupHeight(group, density: .compact)
+                        }
+                        if case .accountResetCredits(let group) = section.payload {
+                            return height + resetCreditGroupHeight(group, density: .compact)
                         }
                         return height + compactContentHeight(rowCount: section.displayRowCount)
                     } + CGFloat(max(0, sections.count - 1)) * compactSectionSpacing
@@ -260,6 +265,9 @@ enum PopoverLayoutMetrics {
                 if case .accountQuotaGroup(let data) = $0.payload {
                     return groupHeight(data, density: .standard)
                 }
+                if case .accountResetCredits(let group) = $0.payload {
+                    return resetCreditGroupHeight(group, density: .standard)
+                }
                 let count = $0.displayRowCount
                 return CGFloat(count) * standardSectionHeight(for: $0.kind)
                     + CGFloat(count - 1) * standardLaneSpacing
@@ -267,6 +275,16 @@ enum PopoverLayoutMetrics {
         }
         let dividerCount = max(heights.count - 1, 0)
         return heights.reduce(0, +) + CGFloat(dividerCount) * standardContentDividerHeight
+    }
+
+    private static func resetCreditGroupHeight(_ group: AccountResetCreditGroup, density: PopoverDensity) -> CGFloat {
+        let headers = 1 + group.entries.count
+        let creditRows = group.displayRowCount - headers
+        let spacing = density.isCompact ? compactSectionSpacing : standardLaneSpacing
+        let rowHeight = density.isCompact ? compactCreditsRowHeight : standardSecondaryUsageRowHeight
+        return CGFloat(headers) * standardGroupHeaderHeight
+            + CGFloat(creditRows) * rowHeight
+            + CGFloat(group.displayRowCount - 1) * spacing
     }
 
     static func standardAntigravityContentHeight(
@@ -338,7 +356,7 @@ enum PopoverLayoutMetrics {
             return standardAccountRowHeight
         case .status:
             return standardStatusRowHeight
-        case .accountQuotaGroup:
+        case .accountQuotaGroup, .accountResetCredits:
             return standardGroupHeaderHeight
         }
     }

@@ -4,7 +4,6 @@ extension AppDelegate {
     // MARK: - Runtime Presentation
 
     func syncRuntimePresentation() {
-        observeResetCredits()
         updateMenuBar()
         updatePopoverViewModel()
         refreshAdaptiveSchedule()
@@ -496,6 +495,7 @@ extension AppDelegate {
         RuntimeProviderRefreshCoordinator.applySuccess(
             state: &state, payload: .claude(result.usage), metadata: scopedMetadata, updatedAt: result.fetchedAt)
         setRuntimeProviderState(state, for: .claude)
+        observeResetCredits(for: .claude)
         popoverViewModel.nextUsageRetryAt = state.nextRefreshAllowedAt
         syncRuntimePresentation()
         if syncHealth { syncUsageHealthSnapshotToUI() }
@@ -567,18 +567,20 @@ extension AppDelegate {
 
     private func applyCodexUsage(_ usage: CodexUsageResponse, account: UsageAccountCandidate, revision: String?) {
         let accountID = account.identity.organizationID
+        let fetchedAt = Date()
         usageAccountsController.bindRuntimeAccount(account, for: .codex)
         usageAccountsController.rememberRuntimeUsage(
-            .init(codex: usage), account: account, for: .codex,
+            .init(codex: usage), account: account, for: .codex, now: fetchedAt,
             payload: .codex(usage), metadata: .init(sourceLabel: "Codex 로그인", accountID: accountID, account: account),
             credentialRevision: revision)
         var state = runtimeProviderState(for: .codex)
         RuntimeProviderRefreshCoordinator.applySuccess(
             state: &state, payload: .codex(usage),
             metadata: RuntimeProviderFetchMetadata(
-                sourceLabel: "Codex 로그인", accountID: accountID, account: account)
+                sourceLabel: "Codex 로그인", accountID: accountID, account: account), updatedAt: fetchedAt
         )
         setRuntimeProviderState(state, for: .codex)
+        observeResetCredits(for: .codex)
         syncRuntimePresentation()
         NotificationManager.shared.checkCodex(
             usage, accountID: RuntimeProviderFetchMetadata(account: account).notificationAccountKey(for: .codex))
@@ -599,6 +601,7 @@ extension AppDelegate {
                 credentialRevision: try? UsageAccountCredentialRevision.codex(result.credential))
         }
         setRuntimeProviderState(state, for: .codex)
+        observeResetCredits(for: .codex)
         syncRuntimePresentation()
     }
 
