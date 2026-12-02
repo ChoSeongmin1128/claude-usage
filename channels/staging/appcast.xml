@@ -4,24 +4,25 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>ClaudeUsage-stg</title>
         <item>
-            <title>Version 2.11.0-stg.1</title>
-            <pubDate>Wed, 02 Dec 2026 22:59:05 +0900</pubDate>
-            <sparkle:version>20671</sparkle:version>
-            <sparkle:shortVersionString>2.11.0-stg.1</sparkle:shortVersionString>
+            <title>Version 2.11.0-stg.2</title>
+            <pubDate>Thu, 03 Dec 2026 00:43:27 +0900</pubDate>
+            <sparkle:version>20672</sparkle:version>
+            <sparkle:shortVersionString>2.11.0-stg.2</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/ChoSeongmin1128/claude-usage/releases/download/v2.11.0-stg.1/ClaudeUsage.dmg" length="8241605" type="application/octet-stream" sparkle:edSignature="2MYdzbVdb261hx/MuxlYZBmAS5mUm9IMWSl0xbxVzz9CPD0x2OOrnuBV3vAXOEqGlslQHoMaWeCQhoC4wD+UDg=="></enclosure>
+            <enclosure url="https://github.com/ChoSeongmin1128/claude-usage/releases/download/v2.11.0-stg.2/ClaudeUsage.dmg" length="8210358" type="application/octet-stream" sparkle:edSignature="pYRP5dEC1QKsSh+FDM2gYN3DJvZzBfI8FkFK8nLDGv7sRAr5OlpOf+8gtPmZBQvvaazVphnn2NpdtnsEW9xoDw=="></enclosure>
             <description sparkle:format="plain-text"># 2.11.0
 
 - 설정의 ‘계정’ 화면에서 Claude, Codex, AGY 연결을 관리합니다. Claude와 Codex의 메뉴바 표시 대상을 바꾸면 이미 확인한 해당 계정의 한도를 먼저 보여줍니다. 터미널의 기본 로그인은 유지됩니다.
 - 팝오버에서 조직과 워크스페이스별 사용량을 기존 한도 게이지로 비교할 수 있습니다. 기본/간소화 보기 모두 새로고침 오른쪽의 계정 아이콘에서 계정 설정을 엽니다.
 - Claude 계정 추가에서 기존 로그인의 표시할 조직을 고르거나 브라우저에서 다른 계정으로 로그인할 수 있습니다. 조직 목록을 읽지 못하면 원인에 맞는 안내를 표시하고, 만료된 웹 로그인은 해당 로그인만 다시 연결할 수 있습니다.
+- Claude와 Codex의 계정별 사용량에서는 각 조직과 워크스페이스가 보고한 초기화권을 구분해 표시합니다. 메뉴바에는 선택한 계정의 수량이 표시됩니다.
 - AGY는 현재 CLI 로그인의 사용량을 표시하며, 갱신 중이거나 실패해 이전 값을 보여줄 때는 조회 당시 계정의 값임을 표시합니다.
 - 앱에서 로그인할 때 Google 인증 창이 Claude 로그인 창 앞에서 열립니다. 인증 창을 닫은 뒤 다시 열 수 있습니다.
 </description>
-            <claudeusage:zipSHA256>69dd3376a6af765226b2cfadc997776e6071de15a1e84c9be17019afb0d41ea5</claudeusage:zipSHA256>
+            <claudeusage:zipSHA256>51430393397f019da28c56ca04903ec1a0f0e57e68ef2f990ac4a431a49c2519</claudeusage:zipSHA256>
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: pbMJVD6o6VWuoS1osURS3dtTvOe7ad0zvYfprR7poCkMWj6Z76naja1LpQ8lj4TQTo2toE8Id256UxTQc+XuCg==
-length: 2497
+edSignature: /Pq+wOojGMwGYJ5O1zPcMLXtEK+s5fj27zI+dR4eOT6KiYrUTemprv/iDSeesotl2v3xC8XqA+q/BkTYfhqzDA==
+length: 2699
 -->
