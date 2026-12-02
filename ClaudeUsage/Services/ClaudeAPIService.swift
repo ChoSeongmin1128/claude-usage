@@ -55,6 +55,7 @@ actor ClaudeAPIService {
     private var pendingOAuthIdentityGeneration: Int?
     private var runtimeOAuthIdentity: (identity: UsageAccountIdentity, generation: Int)?
     private let usesStoredActiveAccount: Bool
+    private var validationOwnerStore: ClaudeAccountStore?
     private var activeAccount: ClaudeAccount?
     private let baseURL = ClaudeEndpoints.webAPIBase
     private var cachedOrganizationID: String?
@@ -127,7 +128,7 @@ actor ClaudeAPIService {
 
     /// 특정 세션 키로 초기화 (연결 테스트용)
     init(
-        sessionKey: String, cacheStorage: CacheStorage = .init(),
+        sessionKey: String, cacheStorage: CacheStorage = .init(), validationOwnerStore: ClaudeAccountStore? = nil,
         httpRunner: @escaping HTTPRunner = { try await URLSession.shared.data(for: $0) }
     ) {
         self.cacheStorage = cacheStorage
@@ -135,6 +136,7 @@ actor ClaudeAPIService {
         self.organizationCache = ClaudeOrganizationListCache(cacheStorage: cacheStorage)
         self.accountStore = ClaudeAccountStore.shared
         self.usesStoredActiveAccount = false
+        self.validationOwnerStore = validationOwnerStore
         let profileMetadataStore = cacheStorage.profileMetadataStore(for: nil)
         let oauthProfileMetadataStore = cacheStorage.profileMetadataStore(
             for: ClaudeAccountStore.claudeCodeExternalAccountID)
@@ -997,7 +999,10 @@ actor ClaudeAPIService {
         }
         if webAccountSnapshot == nil {
             do {
-                let snapshot = try await ClaudeWebAccountClient.fetch(sessionKey: sessionKey, runner: transport.runner)
+                let snapshot = try await ClaudeWebAccountClient.membershipSnapshot(
+                    sessionKey: sessionKey,
+                    verifiedOwner: verifiedWebOwner(for: sessionKey),
+                    runner: transport.runner)
                 guard isCurrentRequest(accountID: accountID, sessionKey: sessionKey, revision: revision) else {
                     throw CancellationError()
                 }
@@ -1018,6 +1023,13 @@ actor ClaudeAPIService {
 
     func resolvedSessionIdentityForLastValidation() async -> UsageAccountIdentity? {
         lastValidatedWebSession?.identity
+    }
+
+    private func verifiedWebOwner(for key: String) -> UsageAccountIdentity? {
+        if usesStoredActiveAccount { return accountStore.verifiedWebIdentity(for: activeAccount?.id, sessionKey: key) }
+        guard let validationOwnerStore else { return nil }
+        let reference = ClaudeAccountStore.webSessionAccountID(fingerprint: ClaudeAccountStore.fingerprint(for: key))
+        return validationOwnerStore.verifiedWebIdentity(for: reference, sessionKey: key)
     }
 
     func validateWebSession() async throws -> ClaudeValidatedWebSession {
@@ -1186,6 +1198,29 @@ actor ClaudeAPIService {
     /// 조회하는 동안 계정이나 세션 키가 바뀌면 고른 조직을 캐시와 계정 identity에 남기지 않는다.
     private func getOrganizationID(for sessionKey: String) async throws -> String {
         guard !sessionKey.isEmpty else { throw APIError.invalidSessionKey }
+        if usesStoredActiveAccount, let requested = preferredOrganizationID,
+            let expected = accountStore.trackedOrganization(requested, for: activeAccount?.id)
+        {
+            let reference = activeAccount?.id
+            let revision = sessionContextRevision
+            let snapshot = try await ClaudeWebAccountClient.membershipSnapshot(
+                sessionKey: sessionKey,
+                verifiedOwner: verifiedWebOwner(for: sessionKey),
+                runner: transport.runner)
+            guard isCurrentRequest(accountID: reference, sessionKey: sessionKey, revision: revision) else {
+                throw CancellationError()
+            }
+            guard let observed = snapshot.identity(organizationID: requested), observed.mergeKey == expected.mergeKey,
+                let organization = snapshot.organizations.first(where: { $0.id == requested })
+            else { throw APIError.permissionDenied("선택한 Claude 조직의 멤버십을 확인할 수 없습니다.") }
+            webAccountSnapshot = snapshot
+            lastResolvedSessionOrganization = organization
+            if cachedOrganizationID != requested {
+                cachedOrganizationID = requested
+                await rememberActiveOrganization(organization)
+            }
+            return requested
+        }
         if let cached = cachedOrganizationID, self.sessionKey == sessionKey {
             Logger.debug("캐시된 Organization ID 사용: \(cached)")
             return cached
@@ -1308,48 +1343,27 @@ actor ClaudeAPIService {
             throw cooldownError
         }
 
-        let url = URL(string: "\(baseURL)/organizations")!
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        ClaudeEndpoints.applyWebHeaders(to: &request, sessionKey: sessionKey)
-
         let requestAccountID = activeAccount?.id
         let requestRevision = sessionContextRevision
-        let (data, response) = try await transport.send(request)
-        guard isCurrentRequest(accountID: requestAccountID, sessionKey: sessionKey, revision: requestRevision) else {
-            throw CancellationError()
-        }
-
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw APIError.unknownError("Invalid HTTP response")
-        }
-
-        guard (200...299).contains(httpResponse.statusCode) else {
-            let apiError = ClaudeHTTPTransport.classify(
-                statusCode: httpResponse.statusCode, data: data, response: httpResponse)
-            sessionCooldown.apply(after: apiError)
-            throw apiError
-        }
-
         do {
-            guard let json = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-                throw APIError.parseError
+            let organizations = try await ClaudeWebAccountClient.fetchOrganizations(
+                sessionKey: sessionKey, runner: transport.runner)
+            guard isCurrentRequest(accountID: requestAccountID, sessionKey: sessionKey, revision: requestRevision)
+            else {
+                throw CancellationError()
             }
-
-            let organizations = json.compactMap(OrganizationSummary.init(json:))
-
-            if organizations.isEmpty {
-                Logger.error("Organization ID를 찾을 수 없음")
-            } else {
+            if !organizations.isEmpty {
                 organizationCache.save(
-                    organizations, accountID: activeAccount?.id, sessionFingerprint: currentSessionFingerprint())
+                    organizations, accountID: requestAccountID, sessionFingerprint: currentSessionFingerprint())
             }
             return organizations
-        } catch let apiError as APIError {
-            throw apiError
-        } catch {
-            Logger.error("Organization JSON 파싱 실패: \(error)")
-            throw APIError.parseError
+        } catch let error as APIError {
+            guard isCurrentRequest(accountID: requestAccountID, sessionKey: sessionKey, revision: requestRevision)
+            else {
+                throw CancellationError()
+            }
+            sessionCooldown.apply(after: error)
+            throw error
         }
     }
 
@@ -1661,7 +1675,8 @@ actor ClaudeAPIService {
         return ClaudeUsageFetchOutcome(
             usage: usage, provenance: provenance,
             identity: source == .webSession ? webIdentity : currentRuntimeUsageAccountIdentity(),
-            credentialGeneration: source == .webSession ? nil : claudeCodeCredentialGeneration
+            credentialGeneration: source == .webSession ? nil : claudeCodeCredentialGeneration,
+            credentialRevision: source == .webSession ? nil : oauthCredentialFingerprint.map { "oauth-access:" + $0 }
         )
     }
 

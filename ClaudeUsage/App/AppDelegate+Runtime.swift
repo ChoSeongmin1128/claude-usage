@@ -18,9 +18,7 @@ extension AppDelegate {
         return withRuntimeState {
             $0.snapshot(
                 for: service,
-                codexAuthenticated:
-                    CodexAuthManager.shared
-                        .isAuthenticated
+                codexAuthenticated: isCodexDisplayAccountAvailable
             )
         }
     }
@@ -158,6 +156,7 @@ extension AppDelegate {
             )
         let request = ClaudeCredentialRefreshRequest(
             accountID: requestedAccountID,
+            organizationID: accountState.activeAccount?.userSelectedPreferredOrganizationID,
             refreshOAuthCredentialInventory: shouldRefreshOAuthCredentialInventory,
             requireUsageValidation: requireUsageValidation
         )
@@ -172,7 +171,12 @@ extension AppDelegate {
         claudeCredentialRefreshTask?.cancel()
         claudeRefreshController.cancel()
         claudeCredentialRefreshRequest = request
-        resetClaudeRuntimeAfterAccountBoundaryChange(refreshHealthSnapshot: false)
+        let candidatePreview = pendingClaudeDisplayAccount.flatMap {
+            usageAccountsController.cachedClaudeDisplayState(for: $0)
+        }
+        pendingClaudeDisplayAccount = nil
+        let webPreview = candidatePreview?.lastSuccessfulMetadata?.account?.source.role == .web ? candidatePreview : nil
+        resetClaudeRuntimeAfterAccountBoundaryChange(refreshHealthSnapshot: false, preview: webPreview)
 
         let task = Task { [weak self] in
             guard let self else { return }
@@ -181,6 +185,12 @@ extension AppDelegate {
                     self.claudeCredentialRefreshTask = nil
                     self.claudeCredentialRefreshRequest = nil
                 }
+            }
+            let preview = await usageAccountsController.verifiedDisplay(candidatePreview, for: .claude)
+            guard !Task.isCancelled, generation == claudeCredentialRefreshGeneration else { return }
+            if let preview, webPreview == nil {
+                setRuntimeProviderState(preview, for: .claude)
+                syncRuntimePresentation()
             }
             await apiService.reloadActiveAccount()
 
@@ -195,6 +205,15 @@ extension AppDelegate {
                   requestedAccountID == responseAccountID else {
                 return
             }
+            let keepPreview: Bool
+            if let preview, !requireUsageValidation, !refreshOAuthCredentialInventory,
+                snapshot.runtime.credentialAvailability.hasAnyCredential
+            {
+                keepPreview = usageAccountsController.hasCompleteCachedDisplay(preview)
+            } else {
+                keepPreview = false
+            }
+            guard !Task.isCancelled else { return }
             let usageTask: Task<Void, Never>? = await MainActor.run {
                 guard generation == self.claudeCredentialRefreshGeneration else { return nil }
                 self.currentClaudeProfileMetadata = cachedProfileMetadata
@@ -205,7 +224,9 @@ extension AppDelegate {
                 if providerEnabled {
                     self.syncRefreshTimerState()
                 }
-                if ClaudeCredentialRefreshRequest.shouldAttemptUsage(
+                if keepPreview, let preview { self.observeAcceptedAccountPreview(preview, for: .claude) }
+                if !keepPreview,
+                    ClaudeCredentialRefreshRequest.shouldAttemptUsage(
                     activeAccount: accountState.activeAccount,
                     providerEnabled: providerEnabled,
                     requireUsageValidation: requireUsageValidation
@@ -277,7 +298,7 @@ extension AppDelegate {
         case .claude:
             return
         case .codex:
-            if CodexAuthManager.shared.isAuthenticated {
+            if isCodexDisplayAccountAvailable {
                 codexError = nil
                 hasCodexAuthError = false
                 nextCodexRefreshAllowedAt = nil
@@ -334,7 +355,7 @@ extension AppDelegate {
         setRuntimeProviderState(
             RuntimeProviderRefreshCoordinator.clearedState(
                 service: service,
-                isCodexAuthenticated: CodexAuthManager.shared.isAuthenticated,
+                isCodexAuthenticated: isCodexDisplayAccountAvailable,
                 requiresInteractiveSetup: false
             ),
             for: service
@@ -357,12 +378,16 @@ extension AppDelegate {
         setRuntimeProviderState(RuntimeProviderState(), for: service)
     }
 
-    func resetClaudeRuntimeAfterAccountBoundaryChange(refreshHealthSnapshot: Bool = true) {
+    func resetClaudeRuntimeAfterAccountBoundaryChange(
+        refreshHealthSnapshot: Bool = true, preview: RuntimeProviderState? = nil
+    ) {
         claudeWebRecovery.cancel()
         withRuntimeState { $0.invalidateClaudeRequestContext() }
         popoverViewModel.nextUsageRetryAt = nil
         usageAccountsController.bindRuntimeAccount(nil, for: .claude)
-        setRuntimeProviderState(RuntimeProviderState(), for: .claude)
+        currentClaudeProfileMetadata = preview?.lastSuccessfulMetadata?.claudeProfileMetadata
+        currentClaudeNotificationPolicy = nil
+        setRuntimeProviderState(preview ?? RuntimeProviderState(), for: .claude)
         syncRuntimePresentation()
         if refreshHealthSnapshot {
             syncUsageHealthSnapshotToUI()
@@ -445,6 +470,11 @@ extension AppDelegate {
     ) {
         let scopedMetadata = result.metadata.withClaudeProfileMetadata(profile)
         usageAccountsController.bindRuntimeAccount(scopedMetadata.account, for: .claude)
+        if let candidate = scopedMetadata.account {
+            usageAccountsController.rememberRuntimeUsage(
+                .init(claude: result.usage), account: candidate, for: .claude, now: result.fetchedAt,
+                payload: .claude(result.usage), metadata: scopedMetadata, credentialRevision: result.credentialRevision)
+        }
         if let candidate = scopedMetadata.account, candidate.source.role == .web {
             ClaudeAccountStore.shared.mergeIdentity(
                 ClaudeAccountIdentity(
@@ -475,6 +505,7 @@ extension AppDelegate {
     }
 
     private func applyClaudeFailure(_ error: APIError, metadata: RuntimeProviderFetchMetadata?, syncHealth: Bool) {
+        if error.isDefinitiveAuthFailure { usageAccountsController.forgetDisplayObservation(for: .claude) }
         var state = runtimeProviderState(for: .claude)
         let resolution = RuntimeProviderRefreshCoordinator.applyFailure(
             state: &state, error: error, metadata: metadata, minimumInterval: AdaptiveRefreshPolicy.minimumInterval)
@@ -487,8 +518,18 @@ extension AppDelegate {
         if syncHealth { syncUsageHealthSnapshotToUI() }
     }
 
+    var isCodexDisplayAccountAvailable: Bool {
+        switch usageAccountsController.codexMenuBarTarget {
+        case .defaultLogin: CodexAuthManager.shared.isAuthenticated
+        case .account: true
+        case .missing: false
+        }
+    }
+
     func refreshCodexUsage(force: Bool = false) {
-        codexRefreshController.refresh(force: force)
+        let target = usageAccountsController.codexMenuBarTarget
+        let changed = codexRefreshController.select(target)
+        codexRefreshController.refresh(force: force || changed)
     }
 
     func makeCodexRefreshController() -> CodexRefreshController {
@@ -504,15 +545,33 @@ extension AppDelegate {
             },
             applySuccess: { [weak self] result in self?.applyCodexUsage(result) },
             applyFailure: { [weak self] error in self?.applyCodexFailure(error) },
-            applyDetails: { [weak self] result in self?.applyCodexResetCreditDetails(result) }
+            applyDetails: { [weak self] result in self?.applyCodexResetCreditDetails(result) },
+            applySelected: { [weak self] usage, account, revision in
+                self?.applyCodexUsage(usage, account: account, revision: revision)
+            },
+            applySelectedFailure: { [weak self] error, account in
+                guard let self, usageAccountsController.recordSelectedCodexFailure(error, account: account) else {
+                    return
+                }
+                applyCodexFailure(error, attemptedAccount: account)
+            },
+            onSelectedAccountChanged: { [weak self] in self?.usageAccountsController.rediscover() }
         )
     }
 
     private func applyCodexUsage(_ result: CodexUsageSnapshot) {
-        let usage = result.usage
-        let accountID = usage.accountID ?? result.credential.token.accountID
-        let account = CodexUsageAccountProvider.runtimeAccount(for: result)
+        applyCodexUsage(
+            result.usage, account: CodexUsageAccountProvider.runtimeAccount(for: result),
+            revision: try? UsageAccountCredentialRevision.codex(result.credential))
+    }
+
+    private func applyCodexUsage(_ usage: CodexUsageResponse, account: UsageAccountCandidate, revision: String?) {
+        let accountID = account.identity.organizationID
         usageAccountsController.bindRuntimeAccount(account, for: .codex)
+        usageAccountsController.rememberRuntimeUsage(
+            .init(codex: usage), account: account, for: .codex,
+            payload: .codex(usage), metadata: .init(sourceLabel: "Codex 로그인", accountID: accountID, account: account),
+            credentialRevision: revision)
         var state = runtimeProviderState(for: .codex)
         RuntimeProviderRefreshCoordinator.applySuccess(
             state: &state, payload: .codex(usage),
@@ -533,14 +592,22 @@ extension AppDelegate {
         usage.resetCredits = result.usage.resetCredits
         usage.resetCreditMetadata = result.usage.resetCreditMetadata
         state.lastSuccessfulPayload = .codex(usage)
+        if let account = state.lastSuccessfulMetadata?.account, let fetchedAt = state.lastSuccessfulAt {
+            usageAccountsController.rememberRuntimeUsage(
+                .init(codex: usage), account: account, for: .codex,
+                now: fetchedAt, payload: .codex(usage), metadata: state.lastSuccessfulMetadata,
+                credentialRevision: try? UsageAccountCredentialRevision.codex(result.credential))
+        }
         setRuntimeProviderState(state, for: .codex)
         syncRuntimePresentation()
     }
 
-    private func applyCodexFailure(_ error: APIError) {
+    private func applyCodexFailure(_ error: APIError, attemptedAccount: UsageAccountCandidate? = nil) {
+        if error.isDefinitiveAuthFailure { usageAccountsController.forgetDisplayObservation(for: .codex) }
         var state = runtimeProviderState(for: .codex)
         _ = RuntimeProviderRefreshCoordinator.applyFailure(
-            state: &state, error: error, minimumInterval: AdaptiveRefreshPolicy.minimumInterval
+            state: &state, error: error, metadata: attemptedAccount.map { RuntimeProviderFetchMetadata(account: $0) },
+            minimumInterval: AdaptiveRefreshPolicy.minimumInterval
         )
         setRuntimeProviderState(state, for: .codex)
         syncRuntimePresentation()

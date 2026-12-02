@@ -16,6 +16,7 @@ nonisolated enum ClaudeEndpoints {
     /// 이 쿼리가 없으면 사용량 응답의 초기화권 블록이 null로 온다.
     private static let resetCreditsQuery = "cedar_ember=1"
 
+    static var organizationsURL: URL { URL(string: "\(webAPIBase)/organizations")! }
     static var accountURL: URL { URL(string: "\(webAPIBase)/account")! }
 
     static func webUsageURL(organizationID: String) -> URL {

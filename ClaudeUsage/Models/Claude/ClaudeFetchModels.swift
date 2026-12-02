@@ -104,6 +104,7 @@ nonisolated struct ClaudeUsageFetchOutcome: Sendable {
     let provenance: ClaudeFetchProvenance
     var identity: UsageAccountIdentity? = nil
     var credentialGeneration: Int? = nil
+    var credentialRevision: String? = nil
     /// 캐시에서 돌려준 결과면 실제로 받아 온 시각이다.
     var fetchedAt = Date()
 }

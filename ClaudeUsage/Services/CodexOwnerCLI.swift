@@ -158,7 +158,7 @@ nonisolated struct CodexOwnerCLI: CodexOwnerRefreshing, CodexOwnedRateLimitsRead
     /// Codex가 들어 있는 ChatGPT 앱
     static let chatGPTBundleIdentifier = "com.openai.codex"
 
-    private static func number(_ value: Any?) -> Double? {
+    static func number(_ value: Any?) -> Double? {
         guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(), number.doubleValue.isFinite
         else { return nil }
         return number.doubleValue

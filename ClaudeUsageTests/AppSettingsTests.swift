@@ -393,7 +393,7 @@ final class AppSettingsTests: XCTestCase {
     }
 
     func testSettingsSidebarSeparatesAppSettingsFromServices() {
-        XCTAssertEqual(SettingsProviderRegistry.appPanels.map(\.panel), [.common, .display, .updates])
+        XCTAssertEqual(SettingsProviderRegistry.appPanels.map(\.panel), [.common, .accounts, .display, .updates])
         XCTAssertEqual(SettingsProviderRegistry.servicePanels.map(\.panel), [.claude, .codex, .antigravity])
         XCTAssertEqual(SettingsProviderRegistry.servicePanels.compactMap(\.providerKind), AppProviderKind.allCases)
         XCTAssertTrue(SettingsProviderRegistry.appPanels.allSatisfy { $0.providerKind == nil })

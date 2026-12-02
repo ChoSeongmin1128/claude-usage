@@ -125,6 +125,33 @@ final class UsageAccountBindingTests: XCTestCase {
         } catch { XCTAssertEqual(error as? UsageAccountFetchError, .accountChanged) }
     }
 
+    func testDiscoveryAndOwnedQuotaRecognizeLegacyAndRootScopedCodexWorkspaces() async throws {
+        let fixture = try BindingAccountFixture()
+        defer { fixture.remove() }
+        let email = "member@example.com"
+        let claims = Data(#"{"email":"member@example.com"}"#.utf8).base64EncodedString()
+        let oauth = ["access_token": "fixture", "id_token": "header." + claims + ".signature"]
+        let profiles: [(String, [String: Any])] = [
+            ("personal", oauth.merging(["account_id": "personal"]) { _, new in new }),
+            ("company", ["tokens": oauth, "account_id": "company"]),
+        ]
+        for (workspace, profile) in profiles {
+            try JSONSerialization.data(withJSONObject: profile).write(
+                to: CodexHomeAccount.authFile(in: fixture.codexHome))
+            let identity = try XCTUnwrap(CodexHomeAccount.identity(home: fixture.codexHome))
+            XCTAssertEqual(identity, .init(accountID: email, organizationID: workspace, email: email))
+            let owner = BindingCodexOwner { _, requested, _ in
+                XCTAssertEqual(requested, workspace)
+                return Self.codexQuota(email: email, workspace: workspace)
+            }
+            let result = try await CodexHomeAccount.fetchOwnedUsage(
+                home: fixture.codexHome, expectedIdentity: identity, owner: owner)
+            XCTAssertEqual(result.identity, identity)
+        }
+        try Data(#"{"OPENAI_API_KEY":"fixture"}"#.utf8).write(to: CodexHomeAccount.authFile(in: fixture.codexHome))
+        XCTAssertNil(CodexHomeAccount.identity(home: fixture.codexHome))
+    }
+
     func testCodexRPCUserMustMatchTheFileEvenWhenTheWorkspaceMatches() async throws {
         let fixture = try BindingAccountFixture()
         defer { fixture.remove() }
@@ -151,6 +178,78 @@ final class UsageAccountBindingTests: XCTestCase {
                 home: fixture.codexHome, expectedIdentity: Self.codexIdentity("a"), owner: owner)
             XCTFail("The RPC result does not belong to the current source")
         } catch { XCTAssertEqual(error as? UsageAccountFetchError, .accountChanged) }
+    }
+
+    func testAppServerDisplayPreservesWorkspaceAndModelLimits() throws {
+        let usage = try CodexHomeAccount.usageResponse(fromAppServer: [
+            "rateLimitsByLimitId": [
+                "codex": [
+                    "planType": "business", "primary": ["usedPercent": 16],
+                    "individualLimit": [
+                        "limit": "500", "used": "400", "remainingPercent": 20, "resetsAt": 1_900_000_000,
+                    ],
+                    "spendControlReached": true, "rateLimitReachedType": "workspace_member_credits_depleted",
+                ],
+                "codex_spark": ["limitName": "Spark", "secondary": ["usedPercent": 67]],
+            ]
+        ])
+        XCTAssertEqual(usage.spendControl?.individualLimit?.usedPercent, 80)
+        XCTAssertEqual(usage.spendControl?.reached, true)
+        XCTAssertEqual(usage.rateLimitReachedType, "workspace_member_credits_depleted")
+        XCTAssertEqual(usage.additionalRateLimits.map(\.meteredFeature), ["codex_spark"])
+        XCTAssertEqual(usage.additionalRateLimits.first?.rateLimit?.secondaryWindow?.usedPercent, 67)
+    }
+
+    func testSelectedCodexMenuBarReadsItsFolderWithoutTouchingDefaultLogin() async throws {
+        let fixture = try BindingAccountFixture()
+        defer { fixture.remove() }
+        try fixture.writeCodex(email: "a@example.com", token: "fixture-a")
+        let authFile = CodexHomeAccount.authFile(in: fixture.codexHome)
+        let capturedFile = try Data(contentsOf: authFile)
+        let defaultManager = CodexAuthManager(authJsonPath: fixture.root.appendingPathComponent("absent").path)
+        let account = UsageAccountCandidate(
+            source: .init(role: .directory, reference: fixture.codexHome.path), identity: Self.codexIdentity("a"))
+        let shown = expectation(description: "selected workspace published")
+        let owner = BindingCodexOwner { url, workspace, _ in
+            XCTAssertEqual(url.path, authFile.path)
+            return Self.codexQuota(email: "a@example.com", workspace: workspace)
+        }
+        let controller = CodexRefreshController(
+            authManager: defaultManager, apiService: CodexAPIService(authManager: defaultManager),
+            isEnabled: { true }, prepare: { _ in true }, clearPresentation: {},
+            applySuccess: { _ in XCTFail("Default login must not run") },
+            applyFailure: { _ in XCTFail("Selected login is readable") },
+            applyDetails: { _ in XCTFail("Default reset-credit request must not run") },
+            readSelected: { candidate in
+                try await CodexHomeAccount.fetchOwnedUsage(
+                    home: URL(fileURLWithPath: candidate.source.reference), expectedIdentity: candidate.identity,
+                    owner: owner)
+            },
+            applySelected: { usage, verifiedAccount, _ in
+                XCTAssertEqual(usage.sessionWindow?.utilization, 42)
+                XCTAssertEqual(verifiedAccount, account)
+                let metadata = RuntimeProviderFetchMetadata(account: verifiedAccount)
+                XCTAssertEqual(metadata.notificationAccountKey(for: .codex), "codex:a@example.com|team")
+                XCTAssertEqual(metadata.resetCreditAccountKey(for: .codex), "codex:a@example.com|team")
+                shown.fulfill()
+            })
+        controller.select(.account(account))
+        controller.refresh(force: true)
+        await fulfillment(of: [shown], timeout: 3)
+        XCTAssertEqual(try Data(contentsOf: authFile), capturedFile)
+        await controller.shutdown()
+    }
+
+    func testCodexDefaultSwitchRequiresKnownUserAndWorkspaceInAnotherLoginFolder() {
+        let provider = CodexUsageAccountProvider()
+        var account = UsageAccount(
+            id: "fixture", service: .codex, identity: .init(organizationID: "team"),
+            sources: [.init(role: .directory, reference: "/fixture/other")])
+        XCTAssertFalse(provider.canSwitch(to: account))
+        account.identity.email = "user@example.com"
+        XCTAssertTrue(provider.canSwitch(to: account))
+        account.sources.append(.init(role: .defaultLogin, reference: "/fixture/default"))
+        XCTAssertFalse(provider.canSwitch(to: account))
     }
 
     func testCodexOwnerMayRotateTokensWithoutChangingItsVerifiedUser() async throws {
@@ -210,6 +309,269 @@ final class UsageAccountBindingTests: XCTestCase {
                 home: fixture.codexHome, expectedIdentity: Self.codexIdentity("a"), owner: owner)
             XCTFail("The source user is unknown")
         } catch { XCTAssertEqual(error as? UsageAccountFetchError, .unavailable) }
+    }
+
+    func testFirstSelectedCodexFailureCarriesAttemptedAccountWithoutPublishingAnyPayload() async throws {
+        let fixture = try BindingAccountFixture()
+        defer { fixture.remove() }
+        let manager = CodexAuthManager(authJsonPath: fixture.root.appendingPathComponent("absent").path)
+        let account = UsageAccountCandidate(
+            source: .init(role: .directory, reference: fixture.codexHome.path),
+            identity: Self.codexIdentity("work"))
+        let caught = expectation(description: "Failure is scoped to the selected folder")
+        let controller = CodexRefreshController(
+            authManager: manager, apiService: CodexAPIService(authManager: manager),
+            isEnabled: { true }, prepare: { _ in true }, clearPresentation: {}, applySuccess: { _ in XCTFail() },
+            applyFailure: { _ in XCTFail("Unscoped failure") }, applyDetails: { _ in XCTFail() },
+            readSelected: { _ in throw UsageAccountFetchError.loginExpired },
+            applySelected: { _, _, _ in XCTFail("An unsuccessful attempt is not quota") },
+            applySelectedFailure: { error, owner in
+                XCTAssertEqual(owner, account)
+                guard case .codexReauthRequired("selected_account_expired") = error else { XCTFail(); return }
+                caught.fulfill()
+            })
+        controller.select(.account(account))
+        controller.refresh(force: true)
+        await fulfillment(of: [caught], timeout: 3)
+        await controller.shutdown()
+    }
+
+    func testRefreshingMissingCodexSelectionRediscoversRestoredLogins() throws {
+        let fixture = try BindingAccountFixture()
+        defer { fixture.remove() }
+        let manager = CodexAuthManager(authJsonPath: CodexHomeAccount.authFile(in: fixture.codexHome).path)
+        var discoveries = 0
+        let controller = CodexRefreshController(
+            authManager: manager, apiService: CodexAPIService(authManager: manager), isEnabled: { true },
+            prepare: { _ in
+                XCTFail("Missing account must not read the default login"); return false
+            },
+            clearPresentation: {}, applySuccess: { _ in XCTFail() }, applyFailure: { _ in }, applyDetails: { _ in },
+            onSelectedAccountChanged: { discoveries += 1 })
+        XCTAssertTrue(controller.select(.missing("me|work")))
+        controller.refresh(force: true)
+        XCTAssertEqual(discoveries, 1)
+        XCTAssertFalse(controller.select(.missing("me|work")))
+    }
+
+    func testSingleWebCredentialTracksTwoVerifiedOrganizationsWithoutChangingItsRepresentative() async throws {
+        let suite = "ClaudeTrackedOrganizations-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ClaudeAccountStore(
+            defaults: defaults, keychainVault: BindingEmptyVault(), postsNotifications: false)
+        let key = "fixture-session"
+        let primary = store.upsertWebSessionAccount(sessionKey: key, preferredOrganizationID: "personal")
+        let provider = ClaudeUsageAccountProvider(
+            store: store, keychain: .none,
+            session: session { request in
+                if request.url?.path == "/api/account" {
+                    return Self.response(
+                        request,
+                        body: """
+                            {"uuid":"me","email_address":"me@example.com","memberships":[
+                            {"organization":{"uuid":"personal","name":"Personal"}},
+                            {"organization":{"uuid":"work","name":"Work"}}]}
+                            """)
+                }
+                XCTAssertEqual(request.url?.path, "/api/organizations/work/usage")
+                return Self.response(request, body: Self.claudeUsage)
+            }, loadSessionKey: { $0 == primary.id ? key : nil })
+        let choices = try await provider.availableOrganizations(for: primary.id)
+        XCTAssertEqual(choices.compactMap(\.organizationID), ["personal", "work"])
+        let personal = try XCTUnwrap(choices.first), work = try XCTUnwrap(choices.last)
+        let controller = UsageAccountsController(providers: [], defaults: defaults, isServiceEnabled: { _ in true })
+        controller.bindRuntimeAccount(
+            .init(source: .init(role: .web, reference: primary.id), identity: personal), for: .claude)
+        XCTAssertTrue(controller.setTrackedClaudeOrganization(work, reference: primary.id, enabled: true))
+        let saved = UsageAccountPreferences.load(from: defaults)
+        XCTAssertTrue(saved[.claude].isMultiAccountEnabled)
+        XCTAssertEqual(saved.trackedClaudeOrganizations[primary.id]?["work"], work)
+        var input = provider.discoveryInput(directories: [], knownIdentities: saved.knownIdentities)
+        input.trackedClaudeOrganizations = saved.trackedClaudeOrganizations
+        let rows = UsageAccount.merge(ClaudeUsageAccountProvider.webCandidates(input), service: .claude)
+        XCTAssertEqual(rows.count, 2)
+        let secondary = try XCTUnwrap(rows.first { $0.identity == work })
+        XCTAssertFalse(provider.isRuntime(secondary))
+        let menuTarget = try XCTUnwrap(provider.target(for: secondary))
+        let data = try await provider.fetchUsage(for: secondary, interactive: false)
+        XCTAssertEqual(data.binding.account.source.organizationID, "work")
+        XCTAssertTrue(data.binding.matchesOwner(of: work))
+        XCTAssertNil(data.learnedIdentity)
+        XCTAssertEqual(data.usage.fiveHour?.usedPercent, 42)
+        XCTAssertEqual(store.activeWebAccount()?.userSelectedPreferredOrganizationID, "personal")
+
+        provider.show(menuTarget)
+        XCTAssertEqual(store.activeWebAccount()?.userSelectedPreferredOrganizationID, "work")
+        XCTAssertEqual(store.trackedOrganization("personal", for: primary.id), personal)
+        let originalPrimary = try XCTUnwrap(rows.first { $0.identity == personal })
+        XCTAssertTrue(provider.isRuntime(secondary))
+        XCTAssertFalse(provider.isRuntime(originalPrimary))
+        XCTAssertNotEqual(provider.target(for: originalPrimary), provider.currentTarget)
+        let updated = UsageAccountPreferences.load(from: defaults)
+        var refreshed = provider.discoveryInput(directories: [], knownIdentities: updated.knownIdentities)
+        refreshed.trackedClaudeOrganizations = updated.trackedClaudeOrganizations
+        let switched = UsageAccount.merge(ClaudeUsageAccountProvider.webCandidates(refreshed), service: .claude)
+        XCTAssertEqual(Set(switched.map(\.id)), Set(rows.map(\.id)))
+        XCTAssertEqual(switched.filter(provider.isRuntime).map(\.id), [secondary.id])
+        let fixture = try BindingAccountFixture()
+        defer { fixture.remove() }
+        let strict = ClaudeAPIService(
+            accountStore: store, oauthCredentialReader: BindingOAuthReader(),
+            sessionKeyLoader: { _ in key },
+            cacheStorage: .init(defaults: defaults, profileMetadataDirectory: fixture.root),
+            httpRunner: { request in
+                XCTAssertEqual(request.url?.path, "/api/account")
+                let (response, data) = Self.response(
+                    request, body: #"{"uuid":"me","memberships":[{"organization":{"uuid":"personal"}}]}"#)
+                return (data, response)
+            })
+        await strict.reloadActiveAccount()
+        do {
+            _ = try await strict.fetchUsageOutcome()
+            XCTFail("Selected work must never substitute the personal quota")
+        } catch APIError.permissionDenied {}
+        XCTAssertTrue(store.deleteAccount(id: primary.id))
+        XCTAssertNil(UsageAccountPreferences.load(from: defaults).trackedClaudeOrganizations[primary.id])
+
+        let moved = saved.replacingWebConnection(
+            oldReference: primary.id, newReference: "new-login",
+            previousAccountID: rows[0].id, identity: personal)
+        XCTAssertNil(moved.trackedClaudeOrganizations[primary.id])
+        XCTAssertEqual(moved.trackedClaudeOrganizations["new-login"]?["work"], work)
+    }
+
+    func testOrganizationPickerUsesOrganizationsEndpointForIncompleteProfileOnlyWhenCredentialAndOwnerMatch()
+        async throws
+    {
+        let suite = "OrganizationPicker." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ClaudeAccountStore(
+            defaults: defaults, keychainVault: BindingEmptyVault(), postsNotifications: false)
+        let key = "fixture-organization-credential"
+        let login = store.upsertWebSessionAccount(sessionKey: key, preferredOrganizationID: "personal")
+        let original = UsageAccountIdentity(accountID: "me", organizationID: "personal", email: "member@example.com")
+        var prefs = UsageAccountPreferences.load(from: defaults)
+        prefs.knownIdentities[login.id] = original
+        XCTAssertTrue(prefs.save(to: defaults).accepted)
+        XCTAssertNil(store.verifiedWebIdentity(for: login.id, sessionKey: "another-key"))
+        let wrongSlot = ClaudeUsageAccountProvider(
+            store: store, keychain: .none,
+            session: session { _ in
+                XCTFail("Incorrect credential must not start any request"); throw URLError(.badURL)
+            },
+            loadSessionKey: { _ in "another-key" })
+        do {
+            _ = try await wrongSlot.availableOrganizations(for: login.id)
+            XCTFail("Another stored login must not supply organizations")
+        } catch {
+            XCTAssertEqual(error as? ClaudeOrganizationListIssue, .credentialUnavailable)
+        }
+        let listRequests = BindingRequestCounter()
+        let client = session { request in
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Cookie"), "sessionKey=" + key)
+            XCTAssertFalse(request.httpShouldHandleCookies)
+            if request.url?.path.hasSuffix("/usage") != true {
+                XCTAssertEqual(request.cachePolicy, .reloadIgnoringLocalCacheData)
+            }
+            switch request.url?.path {
+            case "/api/account":
+                return Self.response(request, body: #"{"email_address":"MEMBER@example.com"}"#)
+            case "/api/organizations":
+                listRequests.increment()
+                return Self.response(
+                    request, body: #"[{"uuid":"personal","name":"Home"},{"uuid":"work","name":"Work"}]"#)
+            default: return Self.response(request, body: Self.claudeUsage)
+            }
+        }
+        let provider = ClaudeUsageAccountProvider(
+            store: store, keychain: .none, session: client, loadSessionKey: { _ in key })
+        let choices = try await provider.availableOrganizations(for: login.id)
+        XCTAssertEqual(choices.map(\.organizationID), ["personal", "work"])
+        XCTAssertEqual(choices.map(\.accountID), ["me", "me"])
+        let work = try XCTUnwrap(choices.last)
+        let source = UsageAccountSource(role: .web, reference: login.id, organizationID: "work")
+        let row = UsageAccount(
+            id: UsageAccount.id(service: .claude, identity: work, source: source),
+            service: .claude, identity: work, sources: [source])
+        let usage = try await provider.fetchUsage(for: row, interactive: false)
+        XCTAssertTrue(usage.binding.matchesOwner(of: work))
+        XCTAssertEqual(listRequests.count, 2)
+        let validator = ClaudeAPIService(
+            sessionKey: key,
+            cacheStorage: .init(defaults: defaults, profileMetadataDirectory: FileManager.default.temporaryDirectory),
+            validationOwnerStore: store, httpRunner: { req in try await client.data(for: req) })
+        await validator.updatePreferredOrganizationID("personal")
+        let duplicate = try await validator.validateWebSession()
+        XCTAssertEqual(duplicate.identity.mergeKey, original.mergeKey)
+        XCTAssertEqual(store.activeWebAccount()?.userSelectedPreferredOrganizationID, "personal")
+        let snapshot = try await ClaudeWebAccountClient.membershipSnapshot(
+            sessionKey: key, verifiedOwner: original,
+            runner: { request in
+                XCTAssertEqual(request.url?.path, "/api/account")
+                let (response, data) = Self.response(request, body: #"{"email_address":"someone-else@example.com"}"#)
+                return (data, response)
+            })
+        XCTAssertNil(snapshot.accountID)
+    }
+
+    func testOrganizationErrorKeepsHTTPFailureAndReconnectTargetsOnlyTheSelectedWebSource() async throws {
+        let calls = BindingRequestCounter()
+        do {
+            _ = try await ClaudeWebAccountClient.membershipSnapshot(
+                sessionKey: "fixture",
+                runner: { request in
+                    calls.increment()
+                    XCTAssertEqual(request.url?.path, "/api/account")
+                    let response = try XCTUnwrap(
+                        HTTPURLResponse(
+                            url: request.url!, statusCode: 429,
+                            httpVersion: nil, headerFields: ["Retry-After": "12"]))
+                    return (Data(), response)
+                })
+            XCTFail("Rate limits must not launch a fallback lookup")
+        } catch {
+            XCTAssertEqual(ClaudeOrganizationListIssue(error), .rateLimited(12))
+            XCTAssertFalse(ClaudeOrganizationListIssue(error).canReconnect)
+        }
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertTrue(ClaudeOrganizationListIssue(APIError.invalidSessionKey).canReconnect)
+        XCTAssertNotEqual(ClaudeOrganizationListIssue(APIError.permissionDenied("")), .expired)
+        XCTAssertNotEqual(ClaudeOrganizationListIssue(APIError.cloudflareBlocked()), .expired)
+        let suite = "OrganizationReconnect." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let controller = UsageAccountsController(providers: [], defaults: defaults, isServiceEnabled: { _ in true })
+        let identity = Self.claudeIdentity("me")
+        for reference in ["first", "second"] {
+            controller.bindRuntimeAccount(
+                .init(source: .init(role: .web, reference: reference), identity: identity), for: .claude)
+        }
+        var target: UsageAccount?
+        controller.onWebReconnect = { target = $0 }
+        XCTAssertTrue(controller.reconnectClaudeWebLogin(reference: "first"))
+        XCTAssertEqual(target?.sources, [.init(role: .web, reference: "first")])
+        XCTAssertFalse(controller.reconnectClaudeWebLogin(reference: "deleted"))
+    }
+
+    func testExplicitWebOrganizationNeverFallsBackToAnotherMembershipOrOwner() async throws {
+        for organization in ["removed", "work"] {
+            let requests = BindingRequestCounter()
+            let client = session { request in
+                requests.increment()
+                XCTAssertEqual(request.url?.path, "/api/account")
+                return Self.response(
+                    request, body: #"{"uuid":"different-user","memberships":[{"organization":{"uuid":"work"}}]}"#)
+            }
+            do {
+                _ = try await ClaudeWebUsageFetcher.fetch(
+                    sessionKey: "fixture", organizationID: organization,
+                    requiredOwner: .init(accountID: "me", organizationID: organization), session: client)
+                XCTFail("An explicitly tracked organization must match both the owner and membership")
+            } catch { XCTAssertEqual(error as? UsageAccountFetchError, .unavailable) }
+            XCTAssertEqual(requests.count, 1)
+        }
     }
 
     func testRejectedResetCreditQueryFallsBackToPlainUsageOnce() async throws {
@@ -278,6 +640,16 @@ final class UsageAccountBindingTests: XCTestCase {
                 "rateLimits": ["primary": ["usedPercent": 42, "windowDurationMins": 300, "resetsAt": 1_790_000_000]],
             ]))
     }
+}
+
+private actor BindingOAuthReader: ClaudeOAuthCredentialReading {
+    func readAccessToken() async throws -> String? { nil }
+    func refreshCredentialInventoryWithoutUI() async throws -> ClaudeOAuthCredentialInventoryRefresh {
+        .init(accessToken: nil, credentialChanged: false)
+    }
+    func forceRefreshAccessToken() async throws -> String? { nil }
+    func invalidateCache() async {}
+    func importActiveCLICredential() async -> ClaudeOAuthCredentialImportResult { .notFound }
 }
 
 private nonisolated struct BindingAccountFixture: Sendable {

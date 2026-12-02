@@ -2,11 +2,12 @@ import Foundation
 
 nonisolated struct ClaudeCredentialRefreshRequest: Equatable, Sendable {
     let accountID: String?
+    var organizationID: String? = nil
     let refreshOAuthCredentialInventory: Bool
     let requireUsageValidation: Bool
 
     func satisfies(_ request: ClaudeCredentialRefreshRequest) -> Bool {
-        guard accountID == request.accountID else { return false }
+        guard accountID == request.accountID, organizationID == request.organizationID else { return false }
         if request.refreshOAuthCredentialInventory && !refreshOAuthCredentialInventory {
             return false
         }

@@ -47,7 +47,9 @@ extension PopoverViewModel {
                 ),
             // Claude 미인증은 두 버튼짜리 rich 패널을 쓰므로 본문 뷰포트가 더 필요하다.
             // (PopoverView.providerBodyContent의 분기와 같은 조건이어야 한다.)
-            richAuthPanel: phase == .authRequired && service == .claude
+            richAuthPanel: phase == .authRequired && service == .claude,
+            showsCompactIdentity: density.isCompact
+                && compactHeaderContext(for: service, settings: settings)?.accountLabel != nil
         )
         let showsIntroduction =
             phase == .content && isDesignIntroductionPresented
@@ -96,19 +98,32 @@ extension PopoverViewModel {
         for service: PopoverService,
         settings: AppSettings
     ) -> CompactPopoverHeaderContext? {
-        guard service != .antigravity else {
-            return nil
+        if service == .antigravity {
+            guard case .content(let presentation) = antigravityRuntimeSnapshot.quotaPresentation else { return nil }
+            let status: CompactPopoverHeaderContext.Status
+            switch presentation.context.phase {
+            case .current: return nil
+            case .refreshing: status = .refreshing
+            case .stale: status = .refreshFailed
+            }
+            return CompactPopoverHeaderContext(
+                accountLabel: presentation.identityRail.accountLabel, status: status,
+                lastSuccessLabel: presentation.identityRail.freshnessLabel)
         }
         let state = runtimeServiceState(
             for: service,
             settings: settings
         )
-        let accountCount = service == .claude ? (usageHealthSnapshot?.accounts.count ?? 0) : 0
-        let accountLabel = service == .claude ? claudeAccountPresentation?.compactLabel : nil
+        if let table = multiAccount[service], !table.rows.isEmpty { return nil }
+        let owner = displayedAccounts[service]
+        let showsAccount =
+            owner?.hasMultipleAccounts == true
+            || (service == .claude && (usageHealthSnapshot?.accounts.count ?? 0) > 1)
+        let accountLabel = owner?.name ?? (service == .claude ? claudeAccountPresentation?.compactLabel : nil)
         var context =
             CompactPopoverHeaderPresentationPolicy
             .resolve(
-                accountCount: accountCount,
+                showsAccount: showsAccount,
                 accountLabel: accountLabel,
                 isLoading: state.isLoading,
                 isAuthenticationRequired:
@@ -147,7 +162,7 @@ extension PopoverViewModel {
                 antigravityRuntimeSnapshot
                     .quotaPresentation
         else {
-            return catalogSections.count
+            return catalogSections.reduce(0) { $0 + $1.displayRowCount }
         }
         return presentation.compact.metrics.count
     }
@@ -201,7 +216,7 @@ extension PopoverViewModel {
                 return .empty
             }
         }
-        if multiAccount[service]?.rows.contains(where: { $0.usage?.lowestRemainingPercent != nil }) == true {
+        if let comparison = multiAccount[service], !comparison.rows.isEmpty {
             return .content
         }
         if runtimeState.isAuthRequired {
@@ -249,21 +264,25 @@ extension PopoverViewModel {
         let context = makeContext(for: service, density: density, settings: settings)
 
         var sections: [PopoverDisplaySection] = []
-        if let restriction = context.quotaAvailability.accountRestriction {
+        let multi = multiAccount[service]
+        if let restriction = context.quotaAvailability.accountRestriction,
+            multi == nil || multi?.rows.contains(where: \.isRuntime) == true
+        {
             sections.append(
                 PopoverDisplaySection(
                     id: "quota-account-restriction", kind: .status, importance: .primary,
                     payload: .status(PopoverStatusSectionData(title: restriction, error: nil, statusText: "한도 도달"))))
         }
         for item in visibleItems {
-            sections.append(contentsOf: catalog.expandedSections(for: item.id, context: context))
+            let original = catalog.expandedSections(for: item.id, context: context)
+            let effective =
+                multi?.sections(
+                    for: item.id, runtimeSections: original,
+                    timeStyle: service == .codex ? settings.codexTimeFormat : settings.timeFormat) ?? original
+            sections.append(contentsOf: effective)
         }
-        if let multi = multiAccount[service] {
-            sections = multi.sections(catalog: sections)
-        }
-
         if density == .compact {
-            return sections.filter { $0.importance == .primary }
+            sections = sections.filter { $0.importance == .primary }
         }
         return sections
     }

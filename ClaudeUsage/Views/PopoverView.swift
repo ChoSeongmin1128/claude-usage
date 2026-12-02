@@ -49,7 +49,6 @@ struct PopoverView: View {
                 for receipt in receipts { viewModel.onResetCreditVisible?(receipt) }
             }
         }
-        .environment(\.popoverAccountActions, viewModel.accountActions)
         .environment(\.usagePaceMarkerVisible, settings.usagePaceMarkerVisible)
         .onAppear {
             normalizeSelectedServiceIfNeeded()
@@ -69,7 +68,7 @@ struct PopoverView: View {
                 HStack(spacing: AppDesign.Space.row) {
                     headerServiceSelector
                         .layoutPriority(1)
-                    if let context = compactHeaderContext {
+                    if layoutSpec.compactIdentityHeight == 0, let context = compactHeaderContext {
                         compactHeaderContextView(context)
                             .layoutPriority(0)
                     }
@@ -78,7 +77,12 @@ struct PopoverView: View {
                 }
                 .frame(height: PopoverLayoutMetrics.providerSelectorSize(compact: isCompact))
 
-                if !isCompact {
+                if layoutSpec.compactIdentityHeight > 0, let context = compactHeaderContext {
+                    compactHeaderContextView(context)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(height: layoutSpec.compactIdentityHeight)
+                }
+                if !isCompact, viewModel.multiAccount[selectedService] == nil {
                     providerStatusRail.frame(height: 12)
                 }
             }
@@ -86,7 +90,8 @@ struct PopoverView: View {
             .padding(.top, edgeInset)
             .frame(
                 height: isCompact
-                    ? PopoverLayoutMetrics.compactHeaderHeight : PopoverLayoutMetrics.standardHeaderContainerHeight,
+                    ? PopoverLayoutMetrics.compactHeaderHeight + layoutSpec.compactIdentityHeight
+                    : PopoverLayoutMetrics.standardHeaderContainerHeight,
                 alignment: .top)
 
             if layoutSpec.designIntroductionHeight > 0 {
@@ -131,9 +136,6 @@ struct PopoverView: View {
                     IconActionButton(symbol: "slider.horizontal.3", label: "팝업 표시 설정", compact: false) {
                         openPopoverSettings()
                     }
-                    IconActionButton(symbol: "gearshape", label: "설정 열기", compact: false) {
-                        viewModel.openSettings()
-                    }
                     IconActionButton(symbol: "power", label: "\(AppDistribution.current.appName) 종료", compact: false) {
                         NSApplication.shared.terminate(nil)
                     }
@@ -168,6 +170,9 @@ struct PopoverView: View {
                 isLoading: currentServiceLoading,
                 isEnabled: viewModel.canRefresh(service: selectedService)
             ) { viewModel.refresh() }
+            IconActionButton(symbol: "person.crop.circle", label: "\(selectedService.displayName) 계정 관리") {
+                viewModel.openSettings(for: selectedService)
+            }
             IconActionButton(
                 symbol: isCompact ? "rectangle.expand.vertical" : "rectangle.compress.vertical",
                 label: isCompact ? "일반 보기로 전환" : "간소화 보기로 전환"

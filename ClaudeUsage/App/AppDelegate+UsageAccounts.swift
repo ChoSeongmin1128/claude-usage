@@ -13,13 +13,52 @@ extension AppDelegate {
 
     func bootstrapUsageAccounts() {
         let controller = usageAccountsController
-        controller.onChange = { [weak self] in self?.updatePopoverViewModel() }
+        controller.onChange = { [weak self, weak controller] in
+            guard let self, let controller else { return }
+            let target = usageAccountsController.codexMenuBarTarget
+            if codexRefreshController.select(target) {
+                let generation = codexRefreshController.selectionGeneration
+                Task {
+                    let preview = await controller.verifiedDisplay(
+                        controller.cachedCodexDisplayState(for: target), for: .codex)
+                    guard controller.codexMenuBarTarget == target,
+                        codexRefreshController.selectionGeneration == generation
+                    else { return }
+                    let state = runtimeProviderState(for: .codex)
+                    if let preview, state.lastSuccessfulPayload == nil, !state.isLoading, state.lastAttemptError == nil
+                    {
+                        codexRefreshController.retainDefaultPreview(
+                            owner: preview.lastSuccessfulMetadata?.account?.identity)
+                        setRuntimeProviderState(preview, for: .codex)
+                        let complete = controller.hasCompleteCachedDisplay(preview)
+                        if complete { observeAcceptedAccountPreview(preview, for: .codex) }
+                        syncRuntimePresentation()
+                        if complete { return }
+                    }
+                    refreshCodexUsage(force: true)
+                }
+                usageAccountsController.refreshIfNeeded()
+            }
+            updatePopoverViewModel()
+            refreshServiceStatusPresentation()
+        }
+        controller.onClaudeDisplaySelection = { [weak self, weak controller] account in
+            guard let self, let controller else { return }
+            pendingClaudeDisplayAccount = account
+            claudeCredentialRefreshGeneration &+= 1
+            claudeCredentialRefreshTask?.cancel()
+            claudeCredentialRefreshRequest = nil
+            claudeRefreshController.cancel()
+            let cached = controller.cachedClaudeDisplayState(for: account)
+            let immutableWebPreview = cached?.lastSuccessfulMetadata?.account?.source.role == .web ? cached : nil
+            resetClaudeRuntimeAfterAccountBoundaryChange(refreshHealthSnapshot: false, preview: immutableWebPreview)
+        }
         controller.onMenuBarChoiceNeeded = { [weak self] choice, completion in
             self?.askMenuBarAccount(choice, completion: completion)
         }
         controller.onWebReconnect = { [weak self, weak controller] account in
             guard let self else { return }
-            if controller?.isRuntime(account) == true,
+            if account.isDefaultLogin, controller?.isRuntime(account) == true,
                 ClaudeAccountStore.shared.activeAccount()?.kind == .claudeCodeExternal
             {
                 showLoginWindow(startCLIActivationOnOpen: true)
@@ -28,20 +67,6 @@ extension AppDelegate {
             }
         }
         controller.onDefaultLoginSwitched = { [weak self] service in self?.defaultLoginDidSwitch(service) }
-        popoverViewModel.accountActions = PopoverAccountActions(
-            toggle: { [weak controller] service, id in controller?.toggleSelection(id, service: service) },
-            reconnect: { [weak self, weak controller] service, accountID in
-                controller?.requestReconnect(service: service, accountID: accountID)
-                self?.closePopover()
-                AppSettings.shared.settingsLastTab = ServiceSelectionHelper.settingsRootTab(for: service)
-                self?.showSettingsWindow()
-            },
-            allow: { [weak controller] service, id in
-                guard let account = controller?.visibleAccounts(for: service).first(where: { $0.id == id }) else {
-                    return
-                }
-                controller?.grantPermission(for: account)
-            })
         usageAccountsObserver = NotificationCenter.default.addObserver(
             forName: .claudeAccountsDidChange, object: nil, queue: .main
         ) { [weak controller] _ in
@@ -112,31 +137,43 @@ extension AppDelegate {
         var result: [PopoverService: MultiAccountPresentation] = [:]
         for provider in controller.providers where controller.isMultiAccount(provider.service) {
             let service = provider.service
-            let visible = controller.visibleAccounts(for: service)
-            let runtime = runtimeProviderSnapshot(for: service)
-            let runtimeUsage = provider.runtimeUsage(from: runtime)
-            let basis = AppSettings.shared.usageValueBasis(for: service)
-            let rows = visible.map { account -> PopoverAccountRowData in
-                let candidate = runtime.lastSuccessfulMetadata?.account
-                let isRuntime =
-                    controller.isRuntime(account)
-                    && candidate.map {
-                        account.matches($0)
-                    } == true
-                let state = controller.states[account.id] ?? UsageAccountState()
-                return PopoverAccountRowData(
-                    id: account.id, service: service, name: controller.displayName(for: account),
-                    badges: controller.badges(for: account),
-                    status: isRuntime
-                        ? runtime.accountRowStatus(hasUsage: runtimeUsage != nil)
-                        : state.status(isArchived: controller.isArchived(account)),
-                    usage: isRuntime ? runtimeUsage : state.usage,
-                    fetchedAt: isRuntime ? runtime.lastUpdated : state.fetchedAt, isRuntime: isRuntime, basis: basis)
-            }
-            result[service] = MultiAccountPresentation(
-                service: service, mode: controller.popoverMode(for: service), rows: rows,
-                selectedIDs: controller.selection(for: service))
+            result[service] = controller.comparisonPresentation(
+                provider: provider, runtime: runtimeProviderSnapshot(for: service),
+                basis: AppSettings.shared.usageValueBasis(for: service))
         }
         return result
+    }
+}
+
+extension UsageAccountsController {
+    func comparisonPresentation(
+        provider: any UsageAccountProvider, runtime: RuntimeProviderSnapshot, basis: UsageValueBasis
+    )
+        -> MultiAccountPresentation
+    {
+        let service = provider.service
+        let visible = comparisonAccounts(for: service)
+        let runtimeUsage = provider.runtimeUsage(from: runtime)
+        let labels = tableLabels(for: visible)
+        let rows = visible.map { account -> PopoverAccountRowData in
+            let candidate = runtime.lastSuccessfulMetadata?.account
+            let isRuntime =
+                self.isRuntime(account)
+                && candidate.map {
+                    account.matches($0)
+                } == true
+            let state = self.states[account.id] ?? UsageAccountState()
+            var row = PopoverAccountRowData(
+                id: account.id, service: service, name: self.displayName(for: account),
+                status: isRuntime
+                    ? runtime.accountRowStatus(hasUsage: runtimeUsage != nil)
+                    : state.status(isArchived: self.isArchived(account)),
+                usage: isRuntime ? runtimeUsage : state.usage,
+                fetchedAt: isRuntime ? runtime.lastUpdated : state.fetchedAt, isRuntime: isRuntime, basis: basis)
+            row.email = labels[account.id]?.email
+            row.scopeName = labels[account.id]?.scopeName
+            return row
+        }
+        return MultiAccountPresentation(service: service, rows: rows)
     }
 }

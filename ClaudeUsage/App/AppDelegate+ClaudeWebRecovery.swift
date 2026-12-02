@@ -25,7 +25,7 @@ extension AppDelegate {
         let source = UsageAccountSource(role: .web, reference: stored.id)
         return .init(
             account: stored, expectedIdentity: identity,
-            previousAccountID: account?.id
+            previousAccountID: account.flatMap { $0.sources.contains(source) ? $0.id : nil }
                 ?? UsageAccount.id(
                     service: .claude,
                     identity: identity ?? .init(), source: source), activeAccountID: activeID)
@@ -42,7 +42,11 @@ extension AppDelegate {
                 guard hasWebAuthenticationFailure else { return }
             }
             guard let request = webRecoveryRequest(account: account) else {
-                if reconnect { showLoginWindow() }
+                if account != nil {
+                    showWebRecoveryError(UsageAccountFetchError.accountChanged)
+                } else if reconnect {
+                    showLoginWindow()
+                }
                 return
             }
             claudeManualSessionIntent = .recoverExisting
@@ -55,7 +59,7 @@ extension AppDelegate {
                 } else if request.account.source == .manualInput {
                     pendingClaudeWebRecovery = request
                     AppSettings.shared.shouldRevealClaudeAdvancedAuth = true
-                    showSettingsWindow(settingsPanelRawValue: SettingsProviderPanel.claude.rawValue)
+                    showSettingsWindow(destination: SettingsDestination(panel: .claude, section: .connection))
                 } else {
                     showWebRecoveryError(ClaudeWebSessionRecoveryCoordinator.Failure.loginRequired)
                 }
@@ -69,7 +73,7 @@ extension AppDelegate {
                 load: { KeychainManager.shared.load(for: $0, bypassCache: true) },
                 importSession: { try ClaudeBrowserLoginDetector.importer(for: $0.family).attemptImport(source: $0) },
                 validate: { key, organization in
-                    let validator = ClaudeAPIService(sessionKey: key)
+                    let validator = ClaudeAPIService(sessionKey: key, validationOwnerStore: .shared)
                     await validator.updatePreferredOrganizationID(organization ?? "")
                     return try await validator.validateWebSession()
                 },

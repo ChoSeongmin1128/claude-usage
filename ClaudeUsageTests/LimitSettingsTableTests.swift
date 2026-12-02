@@ -137,7 +137,8 @@ final class LimitSettingsTableTests: XCTestCase {
         let codex = SettingsProviderPanel.resolve(storedValue: "codex")
         XCTAssertEqual(codex?.panel, .codex)
         XCTAssertEqual(codex?.provider, .codex)
-        XCTAssertEqual(SettingsProviderPanel.resolve(storedValue: "accounts", fallbackProvider: .codex)?.panel, .codex)
+        XCTAssertEqual(
+            SettingsProviderPanel.resolve(storedValue: "accounts", fallbackProvider: .codex)?.panel, .accounts)
         XCTAssertEqual(
             SettingsProviderPanel.resolve(storedValue: "limits", fallbackProvider: .antigravity)?.panel, .antigravity)
         XCTAssertEqual(SettingsProviderPanel.resolve(storedValue: "welcome")?.panel, .welcome)

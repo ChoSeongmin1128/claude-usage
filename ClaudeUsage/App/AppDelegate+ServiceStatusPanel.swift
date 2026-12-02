@@ -28,8 +28,12 @@ extension AppDelegate {
                     basis: settings.usageDisplayMode.basis)
             }
             guard let service = kind.runtimeService else { return nil }
-            return MenuBarHoverUsageContent.catalogProvider(
-                snapshot: runtimeProviderSnapshot(for: service), settings: settings)
+            let snapshot = runtimeProviderSnapshot(for: service)
+            var provider = MenuBarHoverUsageContent.catalogProvider(snapshot: snapshot, settings: settings)
+            if let owner = displayedAccount(for: snapshot), owner.hasMultipleAccounts {
+                provider?.accountLabel = owner.name
+            }
+            return provider
         }
         return ServiceStatusPanelContent.make(
             statuses: statuses, now: now,

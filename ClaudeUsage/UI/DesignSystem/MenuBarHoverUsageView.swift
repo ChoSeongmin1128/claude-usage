@@ -33,6 +33,7 @@ struct MenuBarHoverUsageView: View {
                                     .frame(width: AppDesign.Hover.columnWidth, alignment: .trailing)
                             }
                         }
+                        accountCaption(provider)
                         if let state = provider.stateText {
                             Text(state).font(AppDesign.Typography.metadata).foregroundStyle(AppDesign.Text.secondary)
                         }
@@ -54,6 +55,7 @@ struct MenuBarHoverUsageView: View {
                                 .foregroundStyle(AppDesign.Text.secondary)
                         }
                         .hoverPositionID("usage.\(provider.kind.rawValue)")
+                        accountCaption(provider)
                         quotaNotice(provider.quotaNotice)
                         ForEach(provider.items) { item in
                             VStack(alignment: .leading, spacing: AppDesign.Hover.rowGap) {
@@ -83,6 +85,18 @@ struct MenuBarHoverUsageView: View {
             Text(text).font(AppDesign.Typography.metadata)
                 .foregroundStyle(AppDesign.Text.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder
+    private func accountCaption(_ provider: MenuBarHoverUsageContent.Provider) -> some View {
+        if let name = provider.accountLabel {
+            Text(name)
+                .font(AppDesign.Typography.metadata)
+                .foregroundStyle(AppDesign.Text.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(name)
         }
     }
 

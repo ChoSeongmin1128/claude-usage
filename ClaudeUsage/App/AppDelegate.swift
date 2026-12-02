@@ -25,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var usageAccountsTimer: Timer?
     let updateCoordinator = AppUpdateCoordinator()
     lazy var apiService = ClaudeAPIService()
+    var pendingClaudeDisplayAccount: UsageAccount?
     let codexAPIService = CodexAPIService(authManager: CodexAuthManager.shared)
     lazy var codexRefreshController = makeCodexRefreshController()
     lazy var antigravityRuntimeTask:

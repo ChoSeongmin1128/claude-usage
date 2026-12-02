@@ -198,8 +198,8 @@ final class PopoverInteractionTests: XCTestCase {
             XCTAssertEqual(
                 destinations,
                 [
-                    SettingsDestination(panel: .service(service.providerKind), section: .connection),
-                    SettingsDestination(panel: .service(service.providerKind), section: .connection),
+                    SettingsDestination(panel: .accounts, section: .accounts(for: service.providerKind)),
+                    SettingsDestination(panel: .accounts, section: .accounts(for: service.providerKind)),
                 ])
             XCTAssertEqual(model.selectedService, service)
         }

@@ -22,6 +22,8 @@ nonisolated struct UsageAccountSource: Hashable, Sendable {
     let role: Role
     /// 웹 로그인 id 또는 폴더 경로
     let reference: String
+    /// 추가로 선택한 웹 조직. nil은 해당 로그인의 대표 조직을 따른다.
+    var organizationID: String? = nil
 }
 
 nonisolated struct UsageAccountIdentity: Hashable, Codable, Sendable {
@@ -102,6 +104,70 @@ nonisolated struct UsageAccount: Identifiable, Equatable, Sendable {
     }
 }
 
+nonisolated struct UsageAccountTableLabel: Equatable {
+    let loginGroupID: String
+    let email: String?
+    let scopeName: String
+
+    static func labels(for rows: [UsageAccount], aliases: [String: String], verifiedEmailRows: Set<String>)
+        -> [String: Self]
+    {
+        func emailKey(_ row: UsageAccount) -> String? { nonempty(row.identity.email)?.lowercased() }
+        let claudeOwners = Dictionary(
+            grouping: rows.filter {
+                $0.service == .claude && nonempty($0.identity.accountID) != nil && emailKey($0) != nil
+            }, by: { emailKey($0) ?? "" })
+        func loginID(_ row: UsageAccount) -> String {
+            if row.service == .claude, let user = nonempty(row.identity.accountID) { return "claude:user:" + user }
+            guard let email = emailKey(row) else { return "source:" + row.id }
+            if row.service == .codex,
+                row.identity.accountID?.lowercased() == email && row.identity.mergeKey != nil
+            {
+                return "codex:email:" + email
+            }
+            guard verifiedEmailRows.contains(row.id) else { return "source:" + row.id }
+            let knownOwners = Set((claudeOwners[email] ?? []).compactMap { nonempty($0.identity.accountID) })
+            if row.service == .claude, let owner = knownOwners.first {
+                return knownOwners.count == 1 ? "claude:user:" + owner : "source:" + row.id
+            }
+            return row.service.rawValue + ":email:" + email
+        }
+
+        var result: [String: Self] = [:]
+        for (groupID, group) in Dictionary(grouping: rows, by: loginID) {
+            // Prefer the label from the same row; a UUID-only profile may borrow its own login's email.
+            let groupEmail = group.lazy.compactMap { nonempty($0.identity.email) }.first
+            let names = Dictionary(
+                uniqueKeysWithValues: group.map { row in
+                    let defaultScope = row.service == .codex ? "워크스페이스" : "조직"
+                    let fallback = row.identity.organizationID == nil ? defaultScope + " 미확인" : defaultScope
+                    return (row.id, nonempty(aliases[row.id]) ?? nonempty(row.identity.organizationName) ?? fallback)
+                })
+            for row in group {
+                let name = names[row.id]!
+                var scope = name
+                let peers = group.filter { $0.id != row.id && names[$0.id] == name }
+                if let id = nonempty(row.identity.organizationID),
+                    !peers.isEmpty
+                        || (nonempty(aliases[row.id]) == nil && nonempty(row.identity.organizationName) == nil)
+                {
+                    let short = String(id.suffix(6))
+                    let collision = peers.contains { $0.identity.organizationID?.suffix(6) == id.suffix(6) }
+                    scope = "\(name) (\(collision ? id : short))"
+                }
+                result[row.id] = Self(
+                    loginGroupID: groupID, email: nonempty(row.identity.email) ?? groupEmail, scopeName: scope)
+            }
+        }
+        return result
+    }
+
+    private static func nonempty(_ value: String?) -> String? {
+        guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+        return value
+    }
+}
+
 /// 사용자가 정한 계정 표시 방식. 계정 자체(로그인)는 각 제품이 가진다.
 /// 키가 빠진 이전 저장값도 읽히도록 항목마다 기본값으로 읽는다.
 nonisolated struct UsageAccountPreferences: Codable, Equatable, Sendable {
@@ -124,6 +190,8 @@ nonisolated struct UsageAccountPreferences: Codable, Equatable, Sendable {
         /// 골라 보기에서 고른 계정
         var selected: [String] = []
         var pinnedTop: String?
+        /// 선택한 Codex 계정의 사용자/워크스페이스 ID. nil이면 기본 로그인을 따른다.
+        var menuBarAccountID: String?
         /// 사용자가 추가한 CLI 폴더
         var directories: [String] = []
         /// 앱이 전환한 기본 로그인. 나중에 다른 프로그램이 되돌리면 알린다.
@@ -139,6 +207,7 @@ nonisolated struct UsageAccountPreferences: Codable, Equatable, Sendable {
             isMultiAccountEnabled = container.value(.isMultiAccountEnabled, default: defaults.isMultiAccountEnabled)
             popoverMode = container.value(.popoverMode, default: defaults.popoverMode)
             selected = container.value(.selected, default: defaults.selected)
+            menuBarAccountID = container.value(.menuBarAccountID, default: defaults.menuBarAccountID)
             pinnedTop = container.value(.pinnedTop, default: defaults.pinnedTop)
             directories = container.value(.directories, default: defaults.directories)
             expectedDefault = container.value(.expectedDefault, default: defaults.expectedDefault)
@@ -155,6 +224,9 @@ nonisolated struct UsageAccountPreferences: Codable, Equatable, Sendable {
     /// 웹 로그인의 계정 uuid와 조직. 같은 계정을 실행 사이에도 한 줄로 합치려고 남긴다.
     var knownIdentities: [String: UsageAccountIdentity] = [:]
 
+    /// 웹 인증은 복제하지 않고 로그인 reference별로 함께 볼 조직의 검증된 identity만 보존한다.
+    var trackedClaudeOrganizations: [String: [String: UsageAccountIdentity]] = [:]
+
     static let key = AppIdentifiers.defaultsKey("usageAccounts")
     private var persistence = PreferencePersistenceContext()
 
@@ -170,11 +242,14 @@ nonisolated struct UsageAccountPreferences: Codable, Equatable, Sendable {
         archived = persistence.read(Set<String>.self, at: ["archived"], fallback: [])
         order = persistence.read([String].self, at: ["order"], fallback: [])
         knownIdentities = persistence.dictionary(UsageAccountIdentity.self, at: "knownIdentities")
+        trackedClaudeOrganizations = persistence.dictionary(
+            [String: UsageAccountIdentity].self, at: "trackedClaudeOrganizations")
         for id in services.keys {
             let base = ["services", id]
             _ = persistence.read(Bool.self, at: base + ["isMultiAccountEnabled"], fallback: false)
             _ = persistence.read(PopoverMode.self, at: base + ["popoverMode"], fallback: .pick)
             _ = persistence.read([String].self, at: base + ["selected"], fallback: [])
+            _ = persistence.read(String?.self, at: base + ["menuBarAccountID"], fallback: nil)
             _ = persistence.read(String?.self, at: base + ["pinnedTop"], fallback: nil)
             _ = persistence.read([String].self, at: base + ["directories"], fallback: [])
             _ = persistence.read(UsageAccountIdentity?.self, at: base + ["expectedDefault"], fallback: nil)
@@ -199,6 +274,7 @@ nonisolated struct UsageAccountPreferences: Codable, Equatable, Sendable {
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.services == rhs.services && lhs.aliases == rhs.aliases && lhs.hidden == rhs.hidden
             && lhs.archived == rhs.archived && lhs.order == rhs.order && lhs.knownIdentities == rhs.knownIdentities
+            && lhs.trackedClaudeOrganizations == rhs.trackedClaudeOrganizations
     }
 
     private static func identityJSON(_ identity: UsageAccountIdentity) -> [String: Any] {
@@ -217,6 +293,7 @@ nonisolated struct UsageAccountPreferences: Codable, Equatable, Sendable {
                 "selected": service.selected, "directories": service.directories,
                 "isMenuBarAccountChosen": service.isMenuBarAccountChosen,
             ]
+            if let accountID = service.menuBarAccountID { value["menuBarAccountID"] = accountID }
             if let pin = service.pinnedTop { value["pinnedTop"] = pin }
             if let expected = service.expectedDefault { value["expectedDefault"] = Self.identityJSON(expected) }
             entries[id] = value
@@ -224,6 +301,7 @@ nonisolated struct UsageAccountPreferences: Codable, Equatable, Sendable {
         return [
             "services": entries, "aliases": aliases, "hidden": hidden.sorted(), "archived": archived.sorted(),
             "order": order, "knownIdentities": knownIdentities.mapValues(Self.identityJSON),
+            "trackedClaudeOrganizations": trackedClaudeOrganizations.mapValues { $0.mapValues(Self.identityJSON) }
         ]
     }
 
@@ -294,10 +372,19 @@ nonisolated struct UsageAccountPreferences: Codable, Equatable, Sendable {
     func displayName(for account: UsageAccount, among accounts: [UsageAccount]) -> String {
         if let alias = aliases[account.id], !alias.isEmpty { return alias }
         let email = account.identity.email ?? "이름 없는 계정"
-        // 같은 이메일이 여러 조직에 있을 때만 조직 이름을 붙인다.
-        let siblings = accounts.filter { $0.identity.email == account.identity.email }
-        if siblings.count > 1, let organization = account.identity.organizationName {
-            return "\(email) (\(organization))"
+        let siblings = accounts.filter {
+            $0.id != account.id && $0.identity.email?.lowercased() == account.identity.email?.lowercased()
+        }
+        guard !siblings.isEmpty else { return email }
+        let name = account.identity.organizationName
+        if let name, !name.isEmpty, !siblings.contains(where: { $0.identity.organizationName == name }) {
+            return "\(email) (\(name))"
+        }
+        if let id = account.identity.organizationID, !id.isEmpty {
+            let suffix = id.suffix(6)
+            let collision = siblings.contains { $0.identity.organizationID?.suffix(6) == suffix }
+            let label = [name, collision ? id : String(suffix)].compactMap { $0 }.filter { !$0.isEmpty }
+            return "\(email) (\(label.joined(separator: ", ")))"
         }
         return email
     }
@@ -315,10 +402,12 @@ nonisolated struct UsageAccountUsage: Equatable, Sendable {
     struct Window: Equatable, Sendable {
         let usedPercent: Double
         let resetsAt: Date?
+        var lengthSeconds: Int?
     }
 
     var fiveHour: Window?
     var weekly: Window?
+    var planLabel: String?
 
     var lowestRemainingPercent: Double? {
         [fiveHour, weekly].compactMap { $0.map { 100 - $0.usedPercent } }.min()

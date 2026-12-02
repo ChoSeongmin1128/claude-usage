@@ -69,7 +69,11 @@ final class PopoverViewModel: ObservableObject {
     @Published var nextUsageRetryAt: Date?
     /// 계정이 2개 이상인 서비스만 들어 있다.
     @Published var multiAccount: [PopoverService: MultiAccountPresentation] = [:]
-    var accountActions = PopoverAccountActions()
+    struct DisplayedAccount: Equatable {
+        let name: String
+        let hasMultipleAccounts: Bool
+    }
+    @Published var displayedAccounts: [PopoverService: DisplayedAccount] = [:]
     @Published private(set) var claudeHasReadyCredential: Bool?
     @Published private(set) var runtimeSnapshots: [PopoverService: RuntimeProviderSnapshot] = [:]
     @Published var antigravityRuntimeSnapshot = AntigravityRuntimeSnapshot.idle {
@@ -327,7 +331,7 @@ final class PopoverViewModel: ObservableObject {
             freshness: snapshot?.freshness ?? .unavailable,
             sourceLabel: provenance?.sourceLabel,
             accountID: provenance?.accountID,
-            accountLabel: accountLabel(snapshot, provenance)
+            accountLabel: displayedAccounts[service]?.name ?? accountLabel(snapshot, provenance)
         )
     }
 

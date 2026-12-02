@@ -263,6 +263,127 @@ final class ClaudeAccountStore: @unchecked Sendable {
         if saved { postAccountNotifications(activeAccountChanged: activeAccountChanged) }
     }
 
+    nonisolated func verifiedWebIdentity(for reference: String?, sessionKey: String) -> UsageAccountIdentity? {
+        let fingerprint = Self.fingerprint(for: sessionKey)
+        guard let reference, reference == Self.webSessionAccountID(fingerprint: fingerprint),
+            accounts().contains(where: {
+                $0.id == reference && $0.isWebSession && $0.identity.fingerprint == fingerprint
+            })
+        else { return nil }
+        return UsageAccountPreferences.load(from: defaults).knownIdentities[reference]
+    }
+
+    /// Publish the new row only after its credential, provenance and display preferences are ready.
+    /// Re-adding the same key repairs missing metadata without replacing an existing display selection.
+    nonisolated func addVerifiedWebLogin(
+        sessionKey: String, identity: UsageAccountIdentity, origin: ClaudeWebSessionOrigin, showTogether: Bool
+    ) throws {
+        ensureLegacyMigrationIfNeeded()
+        let fingerprint = Self.fingerprint(for: sessionKey)
+        let reference = Self.webSessionAccountID(fingerprint: fingerprint)
+        let vaultAccount = ClaudeKeychainStore.accountName(for: reference)
+        guard !sessionKey.isEmpty, identity.mergeKey != nil, identity.email != nil else {
+            throw KeychainError.invalidData
+        }
+        let result = try lock.withLock { () -> (activeChanged: Bool, keyChanged: Bool) in
+            guard canUseAccountID(reference) else { throw KeychainError.invalidData }
+            let state = rawState()
+            var rows = state.accounts
+            var prefs = UsageAccountPreferences.load(from: defaults)
+            if let knownOwner = prefs.knownIdentities[reference]?.accountID, knownOwner != identity.accountID {
+                throw UsageAccountFetchError.accountChanged
+            }
+            let isNew = !rows.contains { $0.id == reference }
+            if let index = rows.firstIndex(where: { $0.id == reference }) {
+                if rows[index].browserSource == nil, rows[index].source == .chromeProfile,
+                    rows[index].sourceDetail == origin.sourceDetail
+                {
+                    rows[index].browserSource = origin.browserSource
+                }
+            } else {
+                let metadata = ClaudeAccountIdentity(
+                    email: identity.email, organizationName: identity.organizationName,
+                    organizationID: identity.organizationID, fingerprint: fingerprint)
+                rows.append(
+                    ClaudeAccount(
+                        id: reference, kind: .webSession,
+                        displayName: origin.displayName ?? metadata.primaryLabel ?? "브라우저 계정", identity: metadata,
+                        source: origin.source, sourceDetail: origin.sourceDetail, browserSource: origin.browserSource,
+                        lastValidationState: .verified))
+            }
+            if prefs.knownIdentities[reference]?.mergeKey == nil { prefs.knownIdentities[reference] = identity }
+            if isNew && showTogether {
+                prefs[.claude].isMultiAccountEnabled = true
+                let id = UsageAccount.id(
+                    service: .claude, identity: identity, source: .init(role: .web, reference: reference))
+                prefs.hidden.remove(id)
+                prefs.archived.remove(id)
+            }
+
+            let oldPreferences = defaults.object(forKey: UsageAccountPreferences.key)
+            let oldKey = try keychainVault.loadString(account: vaultAccount)
+            guard oldKey == nil || oldKey == sessionKey else { throw KeychainError.invalidData }
+            do {
+                if oldKey == nil {
+                    try keychainVault.saveString(sessionKey, account: vaultAccount)
+                    guard try keychainVault.loadString(account: vaultAccount) == sessionKey else {
+                        throw KeychainError.invalidData
+                    }
+                }
+                try Task.checkCancellation()
+                guard prefs.commit(to: defaults, intent: .user).accepted else {
+                    throw KeychainError.storageFailed("계정 표시 설정을 저장하지 못했습니다.")
+                }
+                let active = state.activeAccountID ?? reference
+                guard saveRaw(accounts: rows, activeAccountID: active) else {
+                    PreferencePersistenceContext.restore(oldPreferences, to: defaults, key: UsageAccountPreferences.key)
+                    throw KeychainError.storageFailed("웹 로그인 정보를 저장하지 못했습니다.")
+                }
+                return (active != state.activeAccountID, oldKey == nil)
+            } catch {
+                if oldKey == nil && isNew { try? keychainVault.delete(account: vaultAccount) }
+                throw error
+            }
+        }
+        postAccountNotifications(activeAccountChanged: result.activeChanged)
+        if result.keyChanged { postSessionCredentialNotification(accountID: reference) }
+    }
+
+    nonisolated func trackedOrganization(_ organizationID: String?, for reference: String?) -> UsageAccountIdentity? {
+        guard let organizationID, let reference,
+            let identity = UsageAccountPreferences.load(from: defaults).trackedClaudeOrganizations[reference]?[
+                organizationID],
+            identity.organizationID == organizationID, identity.mergeKey != nil
+        else { return nil }
+        return identity
+    }
+
+    /// 대표 조직을 바꾸고 기존 대표 조직도 함께 보기 목록에 유지한다.
+    nonisolated func activateTrackedOrganization(_ organizationID: String, for reference: String) {
+        lock.lock()
+        let state = rawState()
+        var accounts = state.accounts
+        var prefs = UsageAccountPreferences.load(from: defaults)
+        guard let index = accounts.firstIndex(where: { $0.id == reference && $0.isWebSession }),
+            let selected = prefs.trackedClaudeOrganizations[reference]?[organizationID],
+            selected.organizationID == organizationID, selected.mergeKey != nil
+        else { lock.unlock(); return }
+        let oldPrefs = defaults.object(forKey: UsageAccountPreferences.key)
+        if let previous = prefs.knownIdentities[reference], previous.accountID == selected.accountID,
+            let previousID = previous.organizationID, previous.mergeKey != nil
+        {
+            prefs.trackedClaudeOrganizations[reference]?[previousID] = previous
+        }
+        guard prefs.commit(to: defaults, intent: .user).accepted else { lock.unlock(); return }
+        accounts[index].preferredOrganizationID = organizationID
+        accounts[index].preferredOrganizationWasUserSelected = true
+        accounts[index].lastUsedAt = Date()
+        let saved = saveRaw(accounts: accounts, activeAccountID: reference, replacingProtectedActive: true)
+        if !saved { PreferencePersistenceContext.restore(oldPrefs, to: defaults, key: UsageAccountPreferences.key) }
+        lock.unlock()
+        if saved { postAccountNotifications(activeAccountChanged: true) }
+    }
+
     @discardableResult
     nonisolated func upsertWebSessionAccount(
         sessionKey: String,
@@ -495,13 +616,14 @@ final class ClaudeAccountStore: @unchecked Sendable {
         return account
     }
 
-    nonisolated func deleteAccount(id: String) {
+    @discardableResult
+    nonisolated func deleteAccount(id: String) -> Bool {
         ensureLegacyMigrationIfNeeded()
         lock.lock()
         var state = rawState()
         guard let removed = state.accounts.first(where: { $0.id == id }) else {
             lock.unlock()
-            return
+            return false
         }
         state.accounts.removeAll { $0.id == id }
         let activeID: String?
@@ -511,9 +633,17 @@ final class ClaudeAccountStore: @unchecked Sendable {
         } else {
             activeID = state.activeAccountID
         }
+        var prefs = UsageAccountPreferences.load(from: defaults)
+        let previousPreferences = defaults.object(forKey: UsageAccountPreferences.key)
+        let removedSelection = prefs.trackedClaudeOrganizations.removeValue(forKey: id) != nil
+        if removedSelection, !prefs.commit(to: defaults, intent: .user).accepted { lock.unlock(); return false }
         guard saveRaw(accounts: state.accounts, activeAccountID: activeID) else {
+            if removedSelection {
+                PreferencePersistenceContext.restore(
+                    previousPreferences, to: defaults, key: UsageAccountPreferences.key)
+            }
             lock.unlock()
-            return
+            return false
         }
         lock.unlock()
 
@@ -531,6 +661,7 @@ final class ClaudeAccountStore: @unchecked Sendable {
         if deletedSessionCredential {
             postSessionCredentialNotification(accountID: removed.id)
         }
+        return true
     }
 
     nonisolated func updatePreferredOrganizationID(_ organizationID: String, for accountID: String) {

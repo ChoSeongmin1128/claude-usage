@@ -29,9 +29,7 @@ enum PopoverDisplaySectionKind: Equatable {
     case overage
     case account
     case status
-    case accountPicker
-    case accountRow
-    case accountSummary
+    case accountQuotaGroup
 }
 
 /// 여러 계정 화면의 한 계정 줄. 숫자는 게이지에만, 줄에는 상태와 시간만 쓴다.
@@ -39,84 +37,70 @@ struct PopoverAccountRowData: Identifiable, Equatable {
     let id: String
     let service: PopoverService
     let name: String
-    let badges: [AccountBadge]
     let status: UsageAccountState.Status
     let usage: UsageAccountUsage?
     let fetchedAt: Date?
     let isRuntime: Bool
     let basis: UsageValueBasis
-}
-
-struct PopoverAccountPickerData: Equatable {
-    struct Chip: Identifiable, Equatable {
-        let id: String
-        let name: String
-        let isSelected: Bool
-    }
-
-    let service: PopoverService
-    let chips: [Chip]
-}
-
-struct PopoverAccountSummaryData: Equatable {
-    let text: String
-    let isWarning: Bool
+    var email: String?
+    var scopeName: String?
 }
 
 /// 여러 계정을 켜고 계정이 2개 이상일 때 팝오버에 넘기는 계정 목록
 struct MultiAccountPresentation: Equatable {
     let service: PopoverService
-    let mode: UsageAccountPreferences.PopoverMode
     let rows: [PopoverAccountRowData]
-    let selectedIDs: [String]
 
-    /// 숨긴 한도도 요약에는 넣는다. 문제가 없으면 한 줄로 끝낸다.
-    var summary: PopoverAccountSummaryData {
-        let threshold = AdaptiveRefreshPolicy.lowRemainingPercent
-        let low = rows.filter { ($0.usage?.lowestRemainingPercent).map { $0 <= threshold } == true }
-        let expired = rows.filter { $0.status == .loginExpired }
-        var parts: [String] = []
-        if !low.isEmpty { parts.append("남은 한도 \(PercentageText.string(threshold)) 이하 \(low.count)개") }
-        if !expired.isEmpty { parts.append("로그인 만료 \(expired.count)개") }
-        let unconfirmed = rows.filter {
-            $0.usage?.lowestRemainingPercent == nil || $0.status != .current
+    func sections(
+        for itemID: String, runtimeSections: [PopoverDisplaySection], timeStyle: TimeFormatStyle
+    ) -> [PopoverDisplaySection] {
+        let weekly: Bool
+        switch (service, itemID) {
+        case (.claude, "currentSession"), (.codex, "codexPrimary"): weekly = false
+        case (.claude, "weeklyLimit"), (.codex, "codexSecondary"): weekly = true
+        default: return rows.contains(where: \.isRuntime) ? runtimeSections : []
         }
-        if !parts.isEmpty {
-            return PopoverAccountSummaryData(text: parts.joined(separator: ", "), isWarning: true)
+        let runtimeMetric = runtimeSections.compactMap { section -> PopoverUsageSectionData? in
+            if case .usage(let metric) = section.payload { return metric }
+            return nil
+        }.first
+        let names = Dictionary(grouping: rows, by: { $0.scopeName ?? $0.name })
+        let entries = rows.map { row in
+            let name = row.scopeName ?? row.name
+            let label: String
+            if (names[name]?.count ?? 0) > 1, let email = row.email {
+                label = name + " / " + email
+            } else {
+                label = name
+            }
+            return AccountQuotaGroup.Entry(
+                row: row, label: label, window: weekly ? row.usage?.weekly : row.usage?.fiveHour)
         }
-        if unconfirmed.count == rows.count {
-            return PopoverAccountSummaryData(text: "사용량 확인 전", isWarning: false)
-        }
-        if !unconfirmed.isEmpty {
-            return PopoverAccountSummaryData(text: "확인한 계정은 여유 있음, \(unconfirmed.count)개 미확인", isWarning: false)
-        }
-        return PopoverAccountSummaryData(text: "모든 계정 여유 있음", isWarning: false)
+        guard entries.contains(where: { $0.window != nil || $0.row.usage == nil }) else { return [] }
+        let group = AccountQuotaGroup(
+            service: service, weekly: weekly, entries: entries, timeStyle: timeStyle, runtimeMetric: runtimeMetric)
+        return [.init(id: itemID, kind: .accountQuotaGroup, importance: .primary, payload: .accountQuotaGroup(group))]
     }
+}
 
-    func sections(catalog: [PopoverDisplaySection]) -> [PopoverDisplaySection] {
-        func row(_ data: PopoverAccountRowData) -> PopoverDisplaySection {
-            PopoverDisplaySection(
-                id: "account-\(data.id)", kind: .accountRow, importance: .primary, payload: .accountRow(data))
-        }
-        let others = rows.filter { !$0.isRuntime }
-        switch mode {
-        case .pick:
-            let picker = PopoverDisplaySection(
-                id: "account-picker", kind: .accountPicker, importance: .primary,
-                payload: .accountPicker(
-                    PopoverAccountPickerData(
-                        service: service,
-                        chips: rows.map { .init(id: $0.id, name: $0.name, isSelected: selectedIDs.contains($0.id)) })))
-            let runtimeSelected = rows.contains { $0.isRuntime && selectedIDs.contains($0.id) }
-            return [picker] + (runtimeSelected ? catalog : []) + others.filter { selectedIDs.contains($0.id) }.map(row)
-        case .featuredList:
-            return catalog + others.map(row)
-        case .summaryRows:
-            let summary = PopoverDisplaySection(
-                id: "account-summary", kind: .accountSummary, importance: .primary,
-                payload: .accountSummary(self.summary))
-            return [summary] + rows.map(row)
-        }
+struct AccountQuotaGroup {
+    struct Entry: Identifiable {
+        let row: PopoverAccountRowData
+        let label: String
+        let window: UsageAccountUsage.Window?
+        var id: String { row.id }
+    }
+    let service: PopoverService
+    let weekly: Bool
+    let entries: [Entry]
+    let timeStyle: TimeFormatStyle
+    let runtimeMetric: PopoverUsageSectionData?
+
+    var expectedSeconds: Int { weekly ? UsageWindowLength.weekly : UsageWindowLength.fiveHour }
+    var periods: Set<Int> { Set(entries.compactMap { $0.window.map { $0.lengthSeconds ?? expectedSeconds } }) }
+    var title: String {
+        if periods.count > 1 { return weekly ? "장기 한도" : "세션 한도" }
+        return UsageLimitCatalog.periodTitle(periods.first ?? expectedSeconds) + " 한도"
     }
 }
 
@@ -196,13 +180,12 @@ enum PopoverDisplayPayload {
     case overage(PopoverOverageSectionData)
     case account(PopoverAccountSectionData)
     case status(PopoverStatusSectionData)
-    case accountPicker(PopoverAccountPickerData)
-    case accountRow(PopoverAccountRowData)
-    case accountSummary(PopoverAccountSummaryData)
+    case accountQuotaGroup(AccountQuotaGroup)
 }
 
 struct PopoverDisplaySection: Identifiable {
     var displayRowCount: Int {
+        if case .accountQuotaGroup(let group) = payload { return 1 + group.entries.count }
         if case .resetCredits(let data) = payload { return data.rows.count }
         return 1
     }
@@ -224,6 +207,7 @@ struct PopoverLayoutSpec: Equatable {
     let bodyInsets: EdgeInsets
     let contentBottomSpacing: CGFloat
     let sectionSpacing: CGFloat
+    var compactIdentityHeight: CGFloat = 0
     var designIntroductionHeight: CGFloat = 0
 
     var isCompact: Bool {

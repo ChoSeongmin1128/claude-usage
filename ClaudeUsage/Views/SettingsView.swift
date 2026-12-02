@@ -191,6 +191,7 @@ struct SettingsView: View {
     @State var installGuide: AppProviderKind?
     var onImportClaudeFromBrowser: ((ClaudeBrowserFamily?) -> Void)?
     var usageAccounts: UsageAccountsController?
+    var onAddClaudeWebLogin: ((UsageAccountAddMethod) -> Void)?
     var onOpenEmbeddedLogin: (() -> Void)?
     var welcomeStatuses: (() -> [AppProviderKind: WelcomeServiceStatus])?
     var onVerifyService: ((PopoverService) -> Void)?
@@ -239,6 +240,7 @@ struct SettingsView: View {
         onVerifyService: ((PopoverService) -> Void)? = nil,
         onShowWhatsNew: (() -> Void)? = nil,
         onImportClaudeFromBrowser: ((ClaudeBrowserFamily?) -> Void)? = nil,
+        onAddClaudeWebLogin: ((UsageAccountAddMethod) -> Void)? = nil,
         onOpenEmbeddedLogin: (() -> Void)? = nil,
         usageAccounts: UsageAccountsController? = nil,
         resetCreditsAreNew: @escaping (PopoverService) -> Bool = { _ in false }
@@ -256,6 +258,7 @@ struct SettingsView: View {
         self.onVerifyService = onVerifyService
         self.onShowWhatsNew = onShowWhatsNew
         self.onImportClaudeFromBrowser = onImportClaudeFromBrowser
+        self.onAddClaudeWebLogin = onAddClaudeWebLogin
         self.onOpenEmbeddedLogin = onOpenEmbeddedLogin
         self.usageAccounts = usageAccounts
         self.resetCreditsAreNew = resetCreditsAreNew

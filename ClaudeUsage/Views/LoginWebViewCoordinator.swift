@@ -1,7 +1,9 @@
 import Foundation
 import WebKit
 
-final class LoginWebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKHTTPCookieStoreObserver {
+final class LoginWebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKHTTPCookieStoreObserver,
+    NSWindowDelegate
+{
     let parent: LoginWebView
     private let extractor = ClaudeSessionKeyExtractor()
     private var sessionKeyExtracted = false
@@ -63,12 +65,24 @@ final class LoginWebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegat
     }
 
     func closePopup() {
-        let wv = popupWebView
-        let win = popupWindow
+        guard let window = popupWindow else { return }
+        detachPopup(window)
+        window.close()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === popupWindow else { return }
+        detachPopup(window)
+    }
+
+    private func detachPopup(_ window: NSWindow) {
+        window.parent?.removeChildWindow(window)
+        window.delegate = nil
+        popupWebView?.navigationDelegate = nil
+        popupWebView?.uiDelegate = nil
+        popupWebView?.stopLoading()
         popupWebView = nil
         popupWindow = nil
-        wv?.stopLoading()
-        win?.close()
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
@@ -178,12 +192,20 @@ final class LoginWebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegat
             window.title = "로그인"
         }
         window.contentView = popup
-        window.center()
-        window.makeKeyAndOrderFront(nil)
-
-        closePopup()
+        window.delegate = self
         popupWindow = window
         popupWebView = popup
+        if let opener = webView.window {
+            let size = window.frame.size
+            let centered = NSRect(
+                x: opener.frame.midX - size.width / 2, y: opener.frame.midY - size.height / 2,
+                width: size.width, height: size.height)
+            window.setFrame(window.constrainFrameRect(centered, to: opener.screen), display: false)
+            opener.addChildWindow(window, ordered: .above)
+        } else {
+            window.center()
+        }
+        window.makeKeyAndOrderFront(nil)
         scheduleRetryChecks(webView: popup)
 
         return popup
@@ -217,8 +239,16 @@ final class LoginWebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegat
         }
     }
 
+    private static func isLoginHost(_ host: String?) -> Bool {
+        guard let host = host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")) else {
+            return false
+        }
+        return host == "claude.ai" || host.hasSuffix(".claude.ai")
+            || host == "anthropic.com" || host.hasSuffix(".anthropic.com")
+    }
+
     private func extractViaJavaScript(webView: WKWebView) {
-        guard !sessionKeyExtracted else { return }
+        guard !sessionKeyExtracted, Self.isLoginHost(webView.url?.host) else { return }
 
         webView.evaluateJavaScript("document.cookie") { [weak self] result, error in
             guard let self = self, !self.sessionKeyExtracted else { return }
@@ -236,7 +266,7 @@ final class LoginWebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegat
     }
 
     private func extractFromWebStorage(webView: WKWebView) {
-        guard !sessionKeyExtracted else { return }
+        guard !sessionKeyExtracted, Self.isLoginHost(webView.url?.host) else { return }
 
         let js = """
         (() => {
@@ -277,7 +307,7 @@ final class LoginWebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegat
     }
 
     private func extractFromHTML(webView: WKWebView) {
-        guard !sessionKeyExtracted else { return }
+        guard !sessionKeyExtracted, Self.isLoginHost(webView.url?.host) else { return }
 
         webView.evaluateJavaScript("document.documentElement ? document.documentElement.outerHTML : ''") { [weak self] result, _ in
             guard let self, !self.sessionKeyExtracted else { return }
@@ -290,8 +320,8 @@ final class LoginWebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegat
 
     private func scheduleRetryChecks(webView: WKWebView) {
         for delay in [1.0, 3.0, 5.0, 8.0] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self = self, !self.sessionKeyExtracted else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak webView] in
+                guard let self, let webView, webView.uiDelegate === self, !self.sessionKeyExtracted else { return }
                 self.checkCookiesFromStore(webView: webView)
                 self.extractViaJavaScript(webView: webView)
                 self.extractFromHTML(webView: webView)
@@ -301,8 +331,8 @@ final class LoginWebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegat
     }
 
     private func schedulePostLoginProbe(webView: WKWebView) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-            guard let self = self, !self.sessionKeyExtracted else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self, weak webView] in
+            guard let self, let webView, webView.uiDelegate === self, !self.sessionKeyExtracted else { return }
             self.checkCookiesFromStore(webView: webView)
             self.extractViaJavaScript(webView: webView)
             self.extractFromWebStorage(webView: webView)
@@ -313,8 +343,7 @@ final class LoginWebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegat
         guard !sessionKeyExtracted else { return }
 
         let authCookies = cookies.filter {
-            let domain = $0.domain.lowercased()
-            return domain.contains("claude.ai") || domain.contains("anthropic.com")
+            Self.isLoginHost($0.domain)
         }
 
         if let extracted = self.extractor.extractSessionKey(from: authCookies) {
@@ -338,18 +367,21 @@ final class LoginWebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegat
     private func foundSessionKey(_ value: String, source: String) {
         guard !sessionKeyExtracted else { return }
         sessionKeyExtracted = true
+        let finishedPopup = popupWindow
         popupWebView?.stopLoading()
 
-        DispatchQueue.main.async { [weak self] in
+        DispatchQueue.main.async { [weak self, weak finishedPopup] in
             Logger.info("세션 키 자동 추출 성공 (\(source))")
             self?.parent.onSessionKeyFound(value)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self, weak finishedPopup] in
+                guard let finishedPopup, self?.popupWindow === finishedPopup else { return }
                 self?.closePopup()
             }
         }
     }
 
     private func inspectRequestForSessionKey(_ request: URLRequest, source: String) {
+        guard Self.isLoginHost(request.url?.host) else { return }
         if let cookieHeader = request.value(forHTTPHeaderField: "Cookie"),
            let key = self.extractor.extractSessionKey(fromCookieHeader: cookieHeader) {
             foundSessionKey(key, source: "\(source) header")
@@ -363,7 +395,7 @@ final class LoginWebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegat
     }
 
     private func inspectResponseForSessionKey(_ response: URLResponse, source: String) {
-        guard let http = response as? HTTPURLResponse else { return }
+        guard let http = response as? HTTPURLResponse, Self.isLoginHost(http.url?.host) else { return }
         for (key, value) in http.allHeaderFields {
             let headerKey = String(describing: key).lowercased()
             guard headerKey == "set-cookie" || headerKey == "set-cookie2" else { continue }

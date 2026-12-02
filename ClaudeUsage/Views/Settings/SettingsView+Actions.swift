@@ -127,7 +127,13 @@ extension SettingsView {
                         displayName: nil, source: .manualInput, sourceDetail: nil)
                 }
                 syncClaudeAccountsState()
-                storedSessionKey.markSaved(normalizedKey)
+                let reference = ClaudeAccountStore.webSessionAccountID(
+                    fingerprint: ClaudeAccountStore.fingerprint(for: normalizedKey))
+                if activeClaudeAccountID == reference {
+                    storedSessionKey.markSaved(normalizedKey)
+                } else {
+                    await storedSessionKey.reload().value
+                }
                 testResult = .success("저장했습니다.")
             } catch {
                 testResult = .failure(error.localizedDescription)
@@ -163,7 +169,10 @@ extension SettingsView {
         cancelOrganizationLoad(clearState: true)
         cancelUsageHealthLoad(clearSnapshot: true)
         profileMetadata = nil
-        claudeAccountStore.deleteAccount(id: account.id)
+        guard claudeAccountStore.deleteAccount(id: account.id) else {
+            claudeAccountMessage = SettingsNotice("웹 로그인을 지우지 못했습니다.", isWarning: true)
+            return
+        }
         usageAccounts?.removeResetCreditStateForDeletedWebLogin(account.id)
         syncClaudeAccountsState()
         syncStoredSessionKeyState()

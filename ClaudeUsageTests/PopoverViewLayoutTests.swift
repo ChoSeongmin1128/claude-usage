@@ -13,7 +13,7 @@ final class PopoverViewLayoutTests: XCTestCase {
 
         XCTAssertNil(
             CompactPopoverHeaderPresentationPolicy.resolve(
-                accountCount: 1,
+                showsAccount: false,
                 accountLabel: account.identity.email ?? account.identity.organizationName,
                 isLoading: false,
                 isAuthenticationRequired: false,
@@ -24,11 +24,11 @@ final class PopoverViewLayoutTests: XCTestCase {
 
     func testCompactHeaderNamesReconnectSeparatelyFromLogin() {
         let reconnect = CompactPopoverHeaderPresentationPolicy.resolve(
-            accountCount: 1, accountLabel: nil, isLoading: false,
+            showsAccount: false, accountLabel: nil, isLoading: false,
             isAuthenticationRequired: true, hasRefreshError: false,
             claudeCodeCredentialIssue: .reconnectRequired)
         let login = CompactPopoverHeaderPresentationPolicy.resolve(
-            accountCount: 1, accountLabel: nil, isLoading: false,
+            showsAccount: false, accountLabel: nil, isLoading: false,
             isAuthenticationRequired: true, hasRefreshError: false)
 
         XCTAssertEqual(reconnect?.labels, ["다시 연결 필요"])
@@ -55,7 +55,7 @@ final class PopoverViewLayoutTests: XCTestCase {
         )
 
         let context = CompactPopoverHeaderPresentationPolicy.resolve(
-            accountCount: 2,
+            showsAccount: true,
             accountLabel: account.identity.email ?? account.identity.organizationName,
             isLoading: false,
             isAuthenticationRequired: false,
@@ -74,7 +74,7 @@ final class PopoverViewLayoutTests: XCTestCase {
 
         XCTAssertNil(
             CompactPopoverHeaderPresentationPolicy.resolve(
-                accountCount: 2,
+                showsAccount: true,
                 accountLabel: account.identity.email ?? account.identity.organizationName,
                 isLoading: false,
                 isAuthenticationRequired: false,
@@ -86,7 +86,7 @@ final class PopoverViewLayoutTests: XCTestCase {
     func testCompactHeaderShowsOnlyActionableRuntimeStates() {
         XCTAssertEqual(
             CompactPopoverHeaderPresentationPolicy.resolve(
-                accountCount: 0,
+                showsAccount: false,
                 accountLabel: nil,
                 isLoading: true,
                 isAuthenticationRequired: false,
@@ -96,7 +96,7 @@ final class PopoverViewLayoutTests: XCTestCase {
         )
         XCTAssertEqual(
             CompactPopoverHeaderPresentationPolicy.resolve(
-                accountCount: 0,
+                showsAccount: false,
                 accountLabel: nil,
                 isLoading: false,
                 isAuthenticationRequired: true,
@@ -106,7 +106,7 @@ final class PopoverViewLayoutTests: XCTestCase {
         )
         XCTAssertEqual(
             CompactPopoverHeaderPresentationPolicy.resolve(
-                accountCount: 0,
+                showsAccount: false,
                 accountLabel: nil,
                 isLoading: false,
                 isAuthenticationRequired: false,

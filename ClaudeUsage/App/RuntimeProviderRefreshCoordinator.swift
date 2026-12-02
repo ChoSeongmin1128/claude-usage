@@ -56,6 +56,7 @@ enum RuntimeProviderRefreshCoordinator {
         metadata: RuntimeProviderFetchMetadata? = nil,
         updatedAt: Date = Date()
     ) {
+        state.cachedAccountObservation = nil
         state.lastSuccessfulPayload = payload
         state.lastSuccessfulAt = updatedAt
         state.consecutiveFailures = 0

@@ -63,13 +63,35 @@ final class MenuBarHoverContentTests: XCTestCase {
     func testAccessibilityHelpIncludesEveryHoverItemWithItsUnitAndState() throws {
         try withSettings { settings, _ in
             settings.usageDisplayMode = .remaining
-            let provider = try XCTUnwrap(
+            var provider = try XCTUnwrap(
                 MenuBarHoverUsageContent.catalogProvider(
                     snapshot: self.snapshot(error: .networkError("fixture failure")), settings: settings))
+            provider.accountLabel = "회사"
             let content = ServiceStatusPanelContent(services: [], usage: .init(providers: [provider]))
-            XCTAssertTrue(content.accessibilitySummary.contains("5시간 한도 75% 남음"))
+            XCTAssertTrue(content.accessibilitySummary.contains("Claude, 회사, 5시간 한도 75% 남음"))
             XCTAssertTrue(content.accessibilitySummary.contains("주간 한도 60% 남음"))
             XCTAssertTrue(content.accessibilitySummary.contains("조회 실패 / 이전 값"))
+        }
+    }
+
+    func testDisplayedOwnerUsesAnIndependentLineInCompactPopover() throws {
+        try withSettings { settings, _ in
+            settings.setProviderEnabled(true, for: .codex)
+            settings.popoverCompact = true
+            let model = PopoverViewModel()
+            let single = model.layoutSpec(for: .codex, settings: settings)
+            model.displayedAccounts = [
+                .codex: .init(name: "averylongaddress@example.com (Workspace A)", hasMultipleAccounts: true)
+            ]
+            let multiple = model.layoutSpec(for: .codex, settings: settings)
+            XCTAssertGreaterThan(multiple.compactIdentityHeight, 0)
+            XCTAssertEqual(multiple.bodyViewportHeight, single.bodyViewportHeight)
+            XCTAssertEqual(multiple.fittingViewport(multiple.size).bodyRegionHeight, single.bodyRegionHeight)
+            XCTAssertEqual(
+                model.compactHeaderContext(for: .codex, settings: settings)?.accountLabel,
+                model.runtimeServiceState(for: .codex, settings: settings).accountLabel)
+            settings.popoverCompact = false
+            XCTAssertEqual(model.layoutSpec(for: .codex, settings: settings).compactIdentityHeight, 0)
         }
     }
 

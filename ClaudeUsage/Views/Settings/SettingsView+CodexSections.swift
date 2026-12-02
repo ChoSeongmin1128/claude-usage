@@ -2,35 +2,21 @@ import AppKit
 import SwiftUI
 
 extension SettingsView {
-    var codexAuthSection: some View {
-        VStack(alignment: .leading, spacing: AppDesign.Space.content) {
-            ProviderSettingsSectionHeader(provider: .codex, title: "Codex")
-
-            settingsToggleRow(
-                "Codex 사용",
-                isOn: Binding(
-                    get: { settings.isProviderEnabled(.codex) },
-                    set: { settings.setProviderEnabled($0, for: .codex) }
-                )
-            )
-
-            if settings.isProviderEnabled(.codex) {
-                VStack(alignment: .leading, spacing: AppDesign.Space.row) {
-                    HStack {
-                        Text(codexStatusBadgeTitle)
-                            .font(AppDesign.Typography.subheadline.weight(.semibold))
-                            .foregroundStyle(codexStatusTone)
-                        Spacer()
-                        if codexAuthStatus == .checking { ProgressView().controlSize(.small) }
-                        Button("다시 확인") { checkCodexAuth() }
-                            .controlSize(.small).disabled(codexAuthStatus == .checking)
-                    }
-                    codexActionCard
+    var codexConnectionTools: some View {
+        DisclosureGroup("Codex 기본 로그인 진단") {
+            VStack(alignment: .leading, spacing: AppDesign.Space.row) {
+                HStack {
+                    Text(codexStatusBadgeTitle)
+                        .font(AppDesign.Typography.subheadline.weight(.semibold))
+                        .foregroundStyle(codexStatusTone)
+                    Spacer()
+                    if codexAuthStatus == .checking { ProgressView().controlSize(.small) }
+                    Button("다시 확인") { checkCodexAuth() }.controlSize(.small).disabled(codexAuthStatus == .checking)
                 }
-                .padding(AppDesign.Space.content)
-                .appPanelStyle(role: .editable)
-            }
+                codexActionCard
+            }.padding(.top, AppDesign.Space.control)
         }
+        .font(AppDesign.Typography.subheadline)
     }
 
     private var codexPresentation: CodexAuthPresentation {

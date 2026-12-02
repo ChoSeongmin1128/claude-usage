@@ -1,6 +1,7 @@
 import AppKit
 import CoreFoundation
 import SwiftUI
+import Vision
 import XCTest
 
 @testable import ClaudeUsage
@@ -1373,6 +1374,79 @@ final class DesignSystemTests: XCTestCase {
         XCTAssertNil(metadata)
     }
 
+    func testUnifiedAccountSettingsGalleryShowsAliasesAndScopedMetadataUsingFixtureLogins() async throws {
+        let suite = "DesignSystemTests.account-settings.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = AppSettings(defaults: defaults, hasExistingAccountStorage: false)
+        settings.welcomeState = .completed
+        settings.motion.mode = .instant
+        for provider in AppProviderKind.allCases { settings.setProviderEnabled(true, for: provider) }
+        let dependencies = await makeSettingsGalleryDependencies(defaults: defaults, settings: settings)
+        let claude = FakeAccountProvider(service: .claude, accounts: [], menuBarTarget: "system")
+        let codex = FakeAccountProvider(service: .codex, accounts: [])
+        let accounts = UsageAccountsController(
+            providers: [claude, codex], defaults: defaults, isServiceEnabled: { _ in true })
+        for (service, source, user, org, name, alias) in [
+            (
+                PopoverService.claude, UsageAccountSource(role: .web, reference: "personal-session"), "A", "a-home",
+                "Personal", "개인"
+            ),
+            (.claude, .init(role: .directory, reference: "team-directory"), "A", "a-team", "Research", "Studio"),
+            (.claude, .init(role: .defaultLogin, reference: "system"), "B", "b-home", "Personal", "프로젝트 B"),
+            (.codex, .init(role: .defaultLogin, reference: "codex-system"), "B", "b-code", "Workspace", "Backend"),
+        ] {
+            let email = user.lowercased() + "@example.org"
+            let candidate = UsageAccountCandidate(
+                source: source,
+                identity: .init(
+                    accountID: service == .codex ? email : user, organizationID: org, email: email,
+                    organizationName: name))
+            accounts.bindRuntimeAccount(candidate, for: service)
+            accounts.rememberRuntimeUsage(.init(planLabel: "Team"), account: candidate, for: service)
+            let row = try XCTUnwrap(accounts.accounts[service]?.first(where: { $0.matches(candidate) }))
+            accounts.rename(row, to: alias)
+            let label = SettingsAccountRowLabel(
+                account: row, alias: accounts.alias(for: row), scope: name,
+                plan: accounts.states[row.id]?.usage?.planLabel)
+            XCTAssertEqual(label.title, alias)
+            XCTAssertEqual(label.detail, [name, "Team", email].joined(separator: " · "))
+        }
+        let size = AppDesign.Window.settingsIdeal
+        for service in [PopoverService.claude, .codex, .antigravity] {
+            let target = SettingsDestination(panel: .service(service.providerKind), section: .connection)
+            let view = SettingsView(
+                claudeAPIService: dependencies.claude, antigravitySettings: dependencies.antigravity,
+                settings: settings, updateRuntimeState: dependencies.updates,
+                claudeAccountStore: dependencies.accountStore,
+                sessionKeyLoader: { _ in nil }, codexAuthStatusReader: dependencies.codex.status,
+                claudeOAuthMigrationCoordinator: dependencies.migration, initialPanel: target.panel,
+                initialSection: target.section, usageAccounts: accounts)
+            let image = try await renderSettingsOffscreen(
+                view.frame(width: size.width, height: size.height)
+                    .background(Color(nsColor: .windowBackgroundColor)).preferredColorScheme(.light),
+                size: size, appearance: .aqua,
+                ready: { dependencies.updates.engineStatus != nil && dependencies.codex.calls > 0 })
+            XCTAssertEqual(settings.settingsLastTab, "accounts")
+            attach(image, "Unified-Accounts-\(service.rawValue)-A-B")
+            let pixels = try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+            let request = VNRecognizeTextRequest()
+            request.recognitionLanguages = ["ko-KR", "en-US"]
+            request.usesLanguageCorrection = false
+            try VNImageRequestHandler(cgImage: pixels).perform([request])
+            let text = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+                .joined().filter { !$0.isWhitespace }.lowercased()
+            let marker: String
+            switch service {
+            case .claude: marker = "studio"
+            case .codex: marker = "backend"
+            case .antigravity: marker = "agycli"
+            }
+            XCTAssertTrue(
+                text.contains(marker), "Account destination \(service.rawValue) did not show its rows: \(text)")
+        }
+    }
+
     func testEntitySettingsGalleryUsesTheProductionLayoutWithFakeDependencies() async throws {
         let suite = "DesignSystemTests.settings.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -1383,7 +1457,7 @@ final class DesignSystemTests: XCTestCase {
         settings.notificationsEnabled = true
         for provider in AppProviderKind.allCases { settings.setProviderEnabled(true, for: provider) }
         let dependencies = await makeSettingsGalleryDependencies(defaults: defaults, settings: settings)
-        let panels: [SettingsProviderPanel] = [.common, .display, .claude, .codex, .antigravity, .updates]
+        let panels: [SettingsProviderPanel] = [.common, .accounts, .display, .claude, .codex, .antigravity, .updates]
         for panel in panels {
             for size in [AppDesign.Window.settingsMinimum, AppDesign.Window.settingsIdeal] {
                 for scheme in [ColorScheme.light, .dark] {
@@ -1451,16 +1525,20 @@ final class DesignSystemTests: XCTestCase {
                 let outline = try XCTUnwrap(settingsSidebarOutline(in: host))
                 XCTAssertEqual(outline.numberOfChildren(ofItem: nil), 2)
                 let groups = try (0..<2).map { try XCTUnwrap(outline.child($0, ofItem: nil)) }
-                for group in groups {
-                    XCTAssertEqual(outline.numberOfChildren(ofItem: group), 3)
+                for (group, expected) in zip(
+                    groups, [SettingsProviderRegistry.appPanels.count, SettingsProviderRegistry.servicePanels.count])
+                {
+                    XCTAssertEqual(outline.numberOfChildren(ofItem: group), expected)
                     outline.expandItem(group)
                 }
                 await yieldSettingsNativeMainQueue()
-                XCTAssertEqual(outline.numberOfRows, 8)
+                XCTAssertEqual(outline.numberOfRows, panels.count + groups.count)
                 let leaves = try groups.flatMap { group in
-                    try (0..<3).map { try XCTUnwrap(outline.child($0, ofItem: group)) }
+                    try (0..<outline.numberOfChildren(ofItem: group)).map {
+                        try XCTUnwrap(outline.child($0, ofItem: group))
+                    }
                 }
-                XCTAssertEqual(Set(leaves.map { outline.row(forItem: $0) }).count, 6)
+                XCTAssertEqual(Set(leaves.map { outline.row(forItem: $0) }).count, panels.count)
                 for (index, item) in leaves.enumerated() {
                     let row = outline.row(forItem: item)
                     XCTAssertGreaterThanOrEqual(row, 0)
@@ -1494,7 +1572,7 @@ final class DesignSystemTests: XCTestCase {
                 let expandedGroup = try XCTUnwrap(outline.child(0, ofItem: nil))
                 let expandedChild = try XCTUnwrap(outline.child(0, ofItem: expandedGroup))
                 XCTAssertGreaterThanOrEqual(outline.row(forItem: expandedChild), 0)
-                XCTAssertEqual(outline.numberOfRows, 8)
+                XCTAssertEqual(outline.numberOfRows, panels.count + groups.count)
                 XCTAssertEqual(settings.settingsLastTab, "antigravity")
             },
             ready: { dependencies.updates.engineStatus != nil })

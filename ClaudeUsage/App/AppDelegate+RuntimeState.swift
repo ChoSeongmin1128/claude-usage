@@ -204,7 +204,7 @@ extension AppDelegate {
             selectionState: AppSettings.shared.providerSelectionState,
             hasClaudeSessionKey: KeychainManager.shared.hasSessionKey,
             hasClaudeOAuthCredential: claudeCredentialAvailability.oauthCredentialAvailable,
-            isCodexAuthenticated: CodexAuthManager.shared.isAuthenticated,
+            isCodexAuthenticated: isCodexDisplayAccountAvailable,
             antigravityRuntimeReachability: antigravityRuntimeReachability,
             antigravityRefreshReachability: antigravityRefreshReachability
         )

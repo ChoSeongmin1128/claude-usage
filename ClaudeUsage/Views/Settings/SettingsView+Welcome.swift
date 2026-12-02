@@ -194,14 +194,7 @@ extension SettingsView {
     /// 기본 브라우저에서 claude.ai를 열고, 로그인 쿠키가 생기면 가져오기를 시작한다.
     private func startBrowserLogin(family: ClaudeBrowserFamily?) {
         stopBrowserLoginWatch()
-        let url = URL(string: "https://claude.ai/login")!
-        if let appURL = family?.bundleIdentifiers.lazy.compactMap({
-            NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0)
-        }).first {
-            NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration())
-        } else {
-            NSWorkspace.shared.open(url)
-        }
+        ClaudeBrowserLoginDetector.openLoginPage(in: family)
         guard let family else { return }
         browserLoginWatch = Task {
             let deadline = Date().addingTimeInterval(600)

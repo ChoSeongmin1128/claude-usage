@@ -13,6 +13,17 @@ nonisolated struct ClaudeBrowserLoginFinding: Equatable, Sendable {
 }
 
 enum ClaudeBrowserLoginDetector {
+    static func openLoginPage(in family: ClaudeBrowserFamily?) {
+        let url = URL(string: "https://claude.ai/login")!
+        if let appURL = family?.bundleIdentifiers.lazy.compactMap({
+            NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0)
+        }).first {
+            NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration())
+        } else {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     nonisolated static func defaultBrowserApp() -> URL? {
         URL(string: "https://claude.ai").flatMap { NSWorkspace.shared.urlForApplication(toOpen: $0) }
     }

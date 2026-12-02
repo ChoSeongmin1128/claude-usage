@@ -3,12 +3,19 @@ import SwiftUI
 
 final class LoginWindowCoordinator: NSObject, NSWindowDelegate {
     private(set) var window: NSWindow?
+    private let activateApplication: () -> Void
+
+    init(activateApplication: @escaping () -> Void = { NSApp.activate(ignoringOtherApps: true) }) {
+        self.activateApplication = activateApplication
+        super.init()
+    }
 
     @discardableResult
     func focusIfVisible() -> Bool {
         guard let window, window.isVisible else { return false }
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        let target = window.attachedSheet ?? window.childWindows?.last(where: \.isVisible) ?? window
+        target.makeKeyAndOrderFront(nil)
+        activateApplication()
         return true
     }
 
@@ -19,12 +26,11 @@ final class LoginWindowCoordinator: NSObject, NSWindowDelegate {
         window.styleMask = [.titled, .closable]
         window.center()
         window.isReleasedWhenClosed = false
-        window.level = .floating
         window.delegate = self
 
         self.window = window
         window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        activateApplication()
     }
 
     func close() {

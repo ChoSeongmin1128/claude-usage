@@ -665,7 +665,9 @@ nonisolated enum AntigravityQuotaPresentationMapper {
     ) -> ProviderIdentityRailProjection {
         let identity = snapshot.identity
             ?? snapshot.provenance.accountIdentity
-        let accountLabel = identity.map(maskedAccountLabel) ?? cliReportAccountLabel
+        let accountLabel =
+            identity.map(maskedAccountLabel)
+            ?? (context.phase == .current ? cliReportAccountLabel : "조회 당시 CLI 계정")
         let sourceLabel = sourceLabel(snapshot.provenance.transport)
         let freshnessLabel = relativeFreshness(
             fetchedAt: snapshot.fetchedAt,
@@ -692,6 +694,9 @@ nonisolated enum AntigravityQuotaPresentationMapper {
         case .stale:
             statusLabels.append(UsageStatusLabel.previousValue)
             statusDetails.append("조회에 실패해 마지막으로 읽은 한도를 보여줍니다.")
+            if identity == nil {
+                statusDetails.append("당시 로그인 이메일은 보고서에 포함되지 않았습니다.")
+            }
             tone = .attention
         }
 

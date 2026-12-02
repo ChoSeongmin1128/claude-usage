@@ -35,6 +35,44 @@ final class ClaudeAccountStoreTests: XCTestCase {
         super.tearDown()
     }
 
+    func testVerifiedAdditionRollsBackFailedPreferencesThenRetriesWithoutRewritingAnExistingLogin() throws {
+        let suite = "ClaudeVerifiedAddition.\(UUID())"
+        let local = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { local.removePersistentDomain(forName: suite) }
+        let store = ClaudeAccountStore(defaults: local, keychainVault: vault, postsNotifications: false)
+        let primary = store.upsertWebSessionAccount(sessionKey: "primary", preferredOrganizationID: "existing-org")
+        let key = "additional"
+        let reference = ClaudeAccountStore.webSessionAccountID(fingerprint: ClaudeAccountStore.fingerprint(for: key))
+        let keyName = ClaudeKeychainStore.accountName(for: reference)
+        let owner = UsageAccountIdentity(
+            accountID: "additional-owner", organizationID: "own-org", email: "b@example.com")
+        let browser = ClaudeBrowserSource(family: .chrome, profileName: "Work")
+        let origin = ClaudeWebSessionOrigin(
+            source: .chromeProfile, sourceDetail: "Work", browserSource: browser, displayName: "Office")
+        local.set(Data("unreadable".utf8), forKey: UsageAccountPreferences.key)
+        XCTAssertThrowsError(
+            try store.addVerifiedWebLogin(sessionKey: key, identity: owner, origin: origin, showTogether: true))
+        XCTAssertEqual(store.accounts().map(\.id), [primary.id])
+        XCTAssertNil(try vault.loadString(account: keyName))
+        local.removeObject(forKey: UsageAccountPreferences.key)
+        try store.addVerifiedWebLogin(sessionKey: key, identity: owner, origin: origin, showTogether: true)
+        let added = try XCTUnwrap(store.accounts().first { $0.id == reference })
+        XCTAssertEqual(store.activeAccount()?.id, primary.id)
+        XCTAssertEqual(added.browserSource, browser)
+        XCTAssertNil(added.userSelectedPreferredOrganizationID)
+        XCTAssertEqual(added.identity.organizationID, "own-org")
+        XCTAssertEqual(try vault.loadString(account: keyName), key)
+        var preferences = UsageAccountPreferences.load(from: local)
+        XCTAssertEqual(preferences.knownIdentities[reference], owner)
+        XCTAssertTrue(preferences[.claude].isMultiAccountEnabled)
+        preferences[.claude].isMultiAccountEnabled = false
+        XCTAssertTrue(preferences.save(to: local).accepted)
+        try store.addVerifiedWebLogin(
+            sessionKey: key, identity: owner, origin: .init(source: .manualInput), showTogether: true)
+        XCTAssertEqual(store.accounts().first { $0.id == reference }, added)
+        XCTAssertFalse(UsageAccountPreferences.load(from: local)[.claude].isMultiAccountEnabled)
+    }
+
     func testLegacySessionKeyMigratesToScopedWebAccountOnce() throws {
         let legacySession = "sk-ant-legacy-session"
         let preferredOrganizationID = "org-company"

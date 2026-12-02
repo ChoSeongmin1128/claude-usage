@@ -25,14 +25,26 @@ extension AppDelegate {
 
     func observeResetCredits() {
         for service in [PopoverService.claude, .codex] {
-            let summary = resetCreditSummary(for: service)
-            let count =
-                service == .codex
-                ? runtimeProviderSnapshot(for: .codex).codexUsage?.resetCredits?.availableCount()
-                : summary?.availableCount
-            ResetCreditSeenStore.observe(
-                summary: summary, count: count, accountKey: resetCreditAccountKey(for: service))
+            guard runtimeProviderState(for: service).cachedAccountObservation == nil else { continue }
+            observeResetCredits(for: service)
         }
+    }
+
+    func observeAcceptedAccountPreview(_ preview: RuntimeProviderState, for service: PopoverService) {
+        let current = runtimeProviderState(for: service)
+        guard current.cachedAccountObservation == .recent, current.lastSuccessfulAt == preview.lastSuccessfulAt,
+            current.lastSuccessfulMetadata == preview.lastSuccessfulMetadata
+        else { return }
+        observeResetCredits(for: service)
+    }
+
+    /// Called only for a new verified result or a fresh, verified cached selection that replaces a read.
+    func observeResetCredits(for service: PopoverService) {
+        let summary = resetCreditSummary(for: service)
+        let count =
+            service == .codex
+            ? runtimeProviderSnapshot(for: .codex).codexUsage?.resetCredits?.availableCount() : summary?.availableCount
+        ResetCreditSeenStore.observe(summary: summary, count: count, accountKey: resetCreditAccountKey(for: service))
     }
 
     func recordVisibleResetCredits(_ receipt: ResetCreditSeenReceipt) {

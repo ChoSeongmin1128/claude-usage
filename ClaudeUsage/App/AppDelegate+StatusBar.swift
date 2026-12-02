@@ -380,8 +380,8 @@ extension AppDelegate {
 
     @objc func statusItemClicked(_ sender: NSStatusBarButton) {
         serviceStatusHover.hide()
-        guard let event = NSApp.currentEvent else { return }
-        if event.type == .rightMouseUp {
+        // VoiceOver can invoke the primary action without a mouse event.
+        if NSApp.currentEvent?.type == .rightMouseUp {
             showUnifiedContextMenu()
         } else {
             toggleUnifiedPopover()

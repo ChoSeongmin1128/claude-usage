@@ -468,6 +468,31 @@ final class CodexTokenRefreshRecoveryTests: XCTestCase {
         await controller.shutdown()
     }
 
+    func testLateSelectedAccountResultCannotReplaceNewMenuBarSelection() async throws {
+        let (_, manager) = try fixture()
+        let entered = expectation(description: "old owner lookup started")
+        let gate = CodexTestGate()
+        let account = UsageAccountCandidate(
+            source: .init(role: .directory, reference: "/fixture/old"),
+            identity: .init(accountID: "user", organizationID: "old", email: "user@example.com"))
+        let usage = try JSONDecoder().decode(CodexUsageResponse.self, from: Data(usageJSON(primary: 90).utf8))
+        let controller = CodexRefreshController(
+            authManager: manager, apiService: CodexAPIService(authManager: manager), isEnabled: { true },
+            prepare: { _ in true }, clearPresentation: {}, applySuccess: { _ in XCTFail("Unexpected default read") },
+            applyFailure: { _ in XCTFail("Stale failures must be discarded") }, applyDetails: { _ in },
+            readSelected: { _ in
+                entered.fulfill()
+                await gate.wait()
+                return .init(usage: usage, identity: account.identity, credentialRevision: "old")
+            }, applySelected: { _, _, _ in XCTFail("The previous selection must not publish quota") })
+        controller.select(.account(account))
+        controller.refresh(force: true)
+        await fulfillment(of: [entered], timeout: 2)
+        controller.select(.defaultLogin)
+        await gate.open()
+        await controller.shutdown()
+    }
+
     func testCredentialRetrySharesOwnerRecoveryLimit() async throws {
         let (path, manager) = try fixture()
         let failed = expectation(description: "recovery limit reached")

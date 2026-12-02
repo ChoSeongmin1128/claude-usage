@@ -62,21 +62,30 @@ nonisolated struct CodexAuthToken: Codable, Sendable {
     }
 }
 
-private nonisolated struct CodexAuthJSONStore: Sendable {
-    static func decode(_ data: Data) -> CodexAuthToken? {
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+/// The CLI stores OAuth fields under `tokens`. Older files store them at the root.
+nonisolated struct CodexAuthJSONStore {
+    private let json: [String: Any]
+    private let tokens: [String: Any]
+
+    init?(_ data: Data) {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        self.json = json
+        self.tokens = json["tokens"] as? [String: Any] ?? json
+    }
+
+    private var idToken: String? { tokens["id_token"] as? String }
+    private var accountID: String? { (tokens["account_id"] as? String) ?? (json["account_id"] as? String) }
+
+    /// Discovery can label a partial profile. Quota still requires a usable credential and a verified owner.
+    var discoveryIdentity: UsageAccountIdentity? {
+        guard json["tokens"] is [String: Any] || (tokens["access_token"] as? String)?.isEmpty == false else {
             return nil
         }
+        let email = idToken.flatMap(JWTClaims.decode)?["email"] as? String
+        return UsageAccountIdentity(accountID: email, organizationID: accountID, email: email)
+    }
 
-        // Codex CLI 형식: { "tokens": { "access_token": "...", "refresh_token": "...", ... }, "last_refresh": "..." }
-        // 레거시 형식: { "access_token": "...", "refresh_token": "..." }
-        let tokens: [String: Any]
-        if let nested = json["tokens"] as? [String: Any] {
-            tokens = nested
-        } else {
-            tokens = json
-        }
-
+    func decodeToken() -> CodexAuthToken? {
         guard let accessToken = tokens["access_token"] as? String, !accessToken.isEmpty else {
             if let apiKey = json["OPENAI_API_KEY"] as? String, !apiKey.isEmpty {
                 return CodexAuthToken(accessToken: apiKey, refreshToken: nil, expiresAt: nil)
@@ -85,8 +94,6 @@ private nonisolated struct CodexAuthJSONStore: Sendable {
         }
 
         let refreshToken = tokens["refresh_token"] as? String
-        let idToken = tokens["id_token"] as? String
-        let accountID = (tokens["account_id"] as? String) ?? (json["account_id"] as? String)
         let lastRefresh = Self.parseISODate(json["last_refresh"] as? String)
 
         // 1순위: auth.json 이 명시한 expires_at.
@@ -223,7 +230,7 @@ nonisolated final class CodexAuthManager: @unchecked Sendable {
                 }) {
                     return existing
                 }
-                guard let token = CodexAuthJSONStore.decode(data) else { throw CodexCredentialError.malformed }
+                guard let token = CodexAuthJSONStore(data)?.decodeToken() else { throw CodexCredentialError.malformed }
                 return try cache.withLock { state in
                     guard state.epoch == epoch else { throw CodexCredentialError.changed }
                     let snapshot = CodexCredentialSnapshot(token: token, generation: UUID(), sourceURL: sourceURL)

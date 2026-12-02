@@ -43,6 +43,19 @@ final class UsageAccountsController: ObservableObject {
 
     var onWebReconnect: ((UsageAccount) -> Void)?
 
+    @discardableResult
+    func reconnectClaudeWebLogin(reference: String) -> Bool {
+        let source = UsageAccountSource(role: .web, reference: reference)
+        guard var row = accounts[.claude]?.first(where: { $0.sources.contains(source) }), let onWebReconnect else {
+            return false
+        }
+        // Several browser sessions or the default CLI may share this row. Recover only the selected login.
+        row.sources = [source]
+        reconnectTarget = row
+        onWebReconnect(row)
+        return true
+    }
+
     func requestReconnect(service: PopoverService, accountID: String) {
         reconnectTarget = accounts[service]?.first { $0.id == accountID }
         if let target = reconnectTarget, target.service == .claude, target.source(.web) != nil {
@@ -100,6 +113,14 @@ final class UsageAccountsController: ObservableObject {
     private var discoveryTask: Task<Void, Never>?
     private var needsAnotherDiscovery = false
     private var runtimeAccounts: [PopoverService: UsageAccountCandidate] = [:]
+    private struct DisplayObservation {
+        let payload: RuntimeProviderPayload
+        let metadata: RuntimeProviderFetchMetadata
+        let fetchedAt: Date
+        let credentialRevision: String?
+    }
+    private var displayObservations: [String: DisplayObservation] = [:]
+    var onClaudeDisplaySelection: ((UsageAccount) -> Void)?
     private var successfulBindings: [String: UsageAccountFetchBinding] = [:]
     private var askingMenuBarChoice: Set<PopoverService> = []
     /// 마지막으로 본 메뉴바 계정과 앱이 바꾼 메뉴바 계정. 다른 경로로 바뀌면 사용자가 고른 것으로 본다.
@@ -148,7 +169,21 @@ final class UsageAccountsController: ObservableObject {
         orderedAccounts(for: service).filter { !preferences.hidden.contains($0.id) }
     }
 
+    /// A menu bar selection does not move the row under the pointer.
+    func comparisonAccounts(for service: PopoverService) -> [UsageAccount] {
+        preferences.ordered(accounts[service] ?? [], service: service).filter { !isHidden($0) }
+    }
+
+    var codexMenuBarTarget: CodexMenuBarTarget {
+        guard let id = preferences[.codex].menuBarAccountID else { return .defaultLogin }
+        guard let account = accounts[.codex]?.first(where: { $0.id == id }),
+            let source = account.source(.defaultLogin) ?? account.source(.directory)
+        else { return .missing(id) }
+        return .account(.init(source: source, identity: account.identity))
+    }
+
     func isRuntime(_ account: UsageAccount) -> Bool {
+        if account.service == .codex, let id = preferences[.codex].menuBarAccountID { return id == account.id }
         if let candidate = runtimeAccounts[account.service] {
             return account.matches(candidate)
         }
@@ -177,6 +212,152 @@ final class UsageAccountsController: ObservableObject {
         preferences.remember(merged)
     }
 
+    func rememberRuntimeUsage(
+        _ usage: UsageAccountUsage, account: UsageAccountCandidate, for service: PopoverService,
+        now: Date = Date(), payload: RuntimeProviderPayload? = nil, metadata: RuntimeProviderFetchMetadata? = nil,
+        credentialRevision: String? = nil
+    ) {
+        guard account.identity.mergeKey != nil,
+            let row = accounts[service]?.first(where: { $0.matches(account) })
+        else { return }
+        // Store only quota for the verified owner. No credential or folder-based identity is cached.
+        states[row.id] = UsageAccountState(usage: usage, fetchedAt: now, attemptedAt: now)
+        if let payload {
+            displayObservations[row.id] = DisplayObservation(
+                payload: payload, metadata: metadata ?? .init(account: account), fetchedAt: now,
+                credentialRevision: credentialRevision)
+        }
+    }
+
+    /// Restore a previously validated payload only for the same user, organization and login source.
+    func cachedDisplayState(for account: UsageAccount, source: UsageAccountSource, now: Date = Date())
+        -> RuntimeProviderState?
+    {
+        guard isMenuBarSelected(account), let observation = displayObservations[account.id],
+            let observed = observation.metadata.account, let owner = account.identity.mergeKey,
+            observed.identity.mergeKey == owner,
+            observed.source.role == source.role, observed.source.reference == source.reference,
+            account.sources.contains(source), let state = states[account.id], state.issue == nil,
+            state.usage != nil, state.fetchedAt == observation.fetchedAt, now >= observation.fetchedAt
+        else { return nil }
+        let candidate = UsageAccountCandidate(source: source, identity: observed.identity)
+        let original = observation.metadata
+        let metadata = RuntimeProviderFetchMetadata(
+            sourceLabel: original.sourceLabel, accountID: original.accountID,
+            attemptedSourceLabels: original.attemptedSourceLabels, account: candidate,
+            claudeProfileMetadata: original.claudeProfileMetadata)
+        var result = RuntimeProviderState(
+            payload: observation.payload, lastUpdated: observation.fetchedAt,
+            lastSuccessfulMetadata: metadata)
+        let resetElapsed = [state.usage?.fiveHour?.resetsAt, state.usage?.weekly?.resetsAt].compactMap { $0 }.contains {
+            $0 <= now
+        }
+        result.cachedAccountObservation =
+            now.timeIntervalSince(observation.fetchedAt) >= Self.refreshInterval
+                || resetElapsed || state.consecutiveFailures > 0 ? .stale : .recent
+        return result
+    }
+
+    /// CLI folders are mutable even while the discovered list is unchanged. Never publish their
+    /// cached numbers until the local credential has been checked against the original observation.
+    func verifiedDisplay(_ preview: RuntimeProviderState?, for service: PopoverService) async -> RuntimeProviderState? {
+        guard let preview, let candidate = preview.lastSuccessfulMetadata?.account,
+            let row = accounts[service]?.first(where: { $0.matches(candidate) }), isMenuBarSelected(row),
+            let provider = provider(for: service), let observation = displayObservations[row.id],
+            observation.fetchedAt == preview.lastSuccessfulAt
+        else { return nil }
+        if candidate.source.role != .web {
+            guard let revision = observation.credentialRevision else { return nil }
+            do {
+                try await provider.validateFetchBinding(.init(account: candidate, credentialRevision: revision))
+            } catch {
+                if !Task.isCancelled {
+                    if displayObservations[row.id]?.fetchedAt == observation.fetchedAt {
+                        displayObservations[row.id] = nil
+                    }
+                    rediscover()
+                }
+                return nil
+            }
+        }
+        guard !Task.isCancelled, let current = accounts[service]?.first(where: { $0.matches(candidate) }),
+            let rechecked = cachedDisplayState(for: current, source: candidate.source),
+            rechecked.lastSuccessfulAt == preview.lastSuccessfulAt
+        else { return nil }
+        return rechecked
+    }
+
+    func hasCompleteCachedDisplay(_ preview: RuntimeProviderState) -> Bool {
+        guard preview.cachedAccountObservation == .recent else { return false }
+        switch preview.lastSuccessfulPayload {
+        case .claude(let usage):
+            return usage.extraUsage != nil && !usage.hasMalformedExtraUsage && !usage.hasMalformedSessionWindow
+                && preview.lastSuccessfulMetadata?.claudeProfileMetadata != nil
+        case .codex(let usage):
+            guard let credits = usage.resetCredits, let count = credits.availableCountField else { return false }
+            return count == 0 || credits.hasCompleteDetails
+        case nil: return false
+        }
+    }
+
+    func forgetDisplayObservation(for service: PopoverService) {
+        if let selected = accounts[service]?.first(where: isMenuBarSelected) { displayObservations[selected.id] = nil }
+    }
+
+    func cachedCodexDisplayState(for target: CodexMenuBarTarget) -> RuntimeProviderState? {
+        let row: UsageAccount?
+        let source: UsageAccountSource?
+        switch target {
+        case .account(let candidate):
+            row = accounts[.codex]?.first { $0.matches(candidate) }
+            source = candidate.source
+        case .defaultLogin:
+            row = accounts[.codex]?.first(where: \.isDefaultLogin)
+            source = row?.source(.defaultLogin)
+        case .missing: return nil
+        }
+        guard let row, let source else { return nil }
+        return cachedDisplayState(for: row, source: source)
+    }
+
+    func cachedClaudeDisplayState(for row: UsageAccount) -> RuntimeProviderState? {
+        guard row.service == .claude, let current = provider(for: .claude)?.menuBar?.currentTarget else { return nil }
+        if let provider = provider(for: .claude) as? ClaudeUsageAccountProvider,
+            provider.storedWebLogins.contains(where: { $0.id == current && $0.lastValidationState == .failed })
+        {
+            return nil
+        }
+        let source =
+            current == ClaudeAccountStore.claudeCodeExternalAccountID
+            ? row.source(.defaultLogin)
+            : row.sources.first { $0.role == .web && $0.reference == current }
+        guard let source else { return nil }
+        return cachedDisplayState(for: row, source: source)
+    }
+
+    /// Failed reads identify the requested row, but never establish ownership of any quota.
+    @discardableResult
+    func recordSelectedCodexFailure(_ error: APIError, account: UsageAccountCandidate, now: Date = Date()) -> Bool {
+        guard case .account(let selected) = codexMenuBarTarget, selected.source == account.source,
+            let key = selected.identity.mergeKey, account.identity.mergeKey == key,
+            let row = accounts[.codex]?.first(where: { $0.matches(account) })
+        else { return false }
+        var state = states[row.id] ?? UsageAccountState()
+        state.attemptedAt = now
+        state.consecutiveFailures += 1
+        state.issue = nil
+        if error.isDefinitiveAuthFailure {
+            displayObservations[row.id] = nil
+            state.usage = nil
+            state.fetchedAt = nil
+            if case .codexReauthRequired(let reason) = error, reason == "selected_account_expired" {
+                state.issue = .loginExpired
+            }
+        }
+        states[row.id] = state
+        return true
+    }
+
     func adoptWebSessionReplacement(oldReference: String, newReference: String) async {
         storedPreferences = UsageAccountPreferences.load(from: defaults)
         if runtimeAccounts[.claude]?.source.reference == oldReference { runtimeAccounts[.claude] = nil }
@@ -191,16 +372,18 @@ final class UsageAccountsController: ObservableObject {
         let next = Task { [weak self] in
             guard !Task.isCancelled else { return }
             await previous?.value
-            guard let self, !Task.isCancelled,
-                let account = accounts[.claude]?.first(where: { row in
-                    row.sources.contains { $0.role == .web && $0.reference == newReference }
-                }), let provider = provider(for: .claude), canRefresh(account, provider: provider)
-            else { return }
-            // The previous credential's queued fetch must finish before reserving its canonical ID again.
-            lastAttempts[account.id] = nil
-            retryNotBefore[account.id] = nil
-            queued.insert(account.id)
-            await refresh(account, preferredWebReference: newReference)
+            guard let self, !Task.isCancelled, let provider = provider(for: .claude) else { return }
+            let affected = (accounts[.claude] ?? []).filter { account in
+                account.sources.contains { $0.role == .web && $0.reference == newReference }
+                    && canRefresh(account, provider: provider)
+            }
+            for account in affected {
+                guard !Task.isCancelled else { return }
+                lastAttempts[account.id] = nil
+                retryNotBefore[account.id] = nil
+                queued.insert(account.id)
+                await refresh(account, preferredWebReference: newReference)
+            }
         }
         refreshTask = next
         await withTaskCancellationHandler {
@@ -214,6 +397,8 @@ final class UsageAccountsController: ObservableObject {
         _ candidates: [UsageAccountCandidate], service: PopoverService
     ) -> [UsageAccountCandidate] {
         guard let runtime = runtimeAccounts[service] else { return candidates }
+        // Codex directories are mutable. Fresh discovery owns which login is in each folder.
+        if service == .codex, preferences[service].menuBarAccountID != nil { return candidates }
         return candidates.filter { $0.source != runtime.source } + [runtime]
     }
 
@@ -230,15 +415,6 @@ final class UsageAccountsController: ObservableObject {
         onChange?()
     }
 
-    func popoverMode(for service: PopoverService) -> UsageAccountPreferences.PopoverMode {
-        preferences[service].popoverMode
-    }
-
-    func setPopoverMode(_ mode: UsageAccountPreferences.PopoverMode, for service: PopoverService) {
-        guard changeUserPreferences({ $0[service].popoverMode = mode }) else { return }
-        onChange?()
-    }
-
     func isPinned(_ account: UsageAccount) -> Bool { preferences[account.service].pinnedTop == account.id }
 
     func togglePinned(_ account: UsageAccount) {
@@ -251,6 +427,21 @@ final class UsageAccountsController: ObservableObject {
         preferences.displayName(for: account, among: accounts[account.service] ?? [])
     }
 
+    /// These labels group presentation only. Fetches, preferences and actions continue to use each row's canonical ID.
+    func tableLabels(for rows: [UsageAccount], includeAliases: Bool = true) -> [String: UsageAccountTableLabel] {
+        let verifiedEmails = Set(
+            rows.compactMap { row -> String? in
+                guard let email = row.identity.email, !email.isEmpty else { return nil }
+                let owners = [runtimeAccounts[row.service], successfulBindings[row.id]?.account]
+                let verified = owners.compactMap { $0 }.contains {
+                    row.matches($0) && $0.identity.email?.caseInsensitiveCompare(email) == .orderedSame
+                }
+                return verified ? row.id : nil
+            })
+        return UsageAccountTableLabel.labels(
+            for: rows, aliases: includeAliases ? preferences.aliases : [:], verifiedEmailRows: verifiedEmails)
+    }
+
     func badges(for account: UsageAccount) -> [AccountBadge] {
         account.roles.map { role in
             AccountBadge(title: role.badgeTitle, help: provider(for: account.service)?.badgeHelp(for: role) ?? "")
@@ -261,23 +452,26 @@ final class UsageAccountsController: ObservableObject {
     func isHidden(_ account: UsageAccount) -> Bool { preferences.hidden.contains(account.id) }
     func isArchived(_ account: UsageAccount) -> Bool { preferences.archived.contains(account.id) }
 
-    func selection(for service: PopoverService) -> [String] {
-        preferences.selection(for: service, visible: visibleAccounts(for: service))
-    }
-
     /// 사용자가 직접 추가한 폴더라 목록에서 뺄 수 있는지
     func isUserAdded(_ account: UsageAccount) -> Bool {
         let added = preferences[account.service].directories
-        return account.sources.contains { $0.role == .directory && added.contains($0.reference) }
+        return account.sources.contains {
+            $0.role == .directory && added.contains($0.reference)
+                && !isManagedDirectory($0.reference, service: account.service)
+        }
     }
 
     /// 앱이 만든 로그인 폴더. 앱이 늘 찾으므로 목록에서 빼는 대신 폴더를 지운다.
     func managedFolders(of account: UsageAccount) -> [URL] {
-        guard let root = provider(for: account.service)?.managedDirectoryRoot?.standardizedFileURL.path else {
-            return []
-        }
-        return account.sources.filter { $0.role == .directory && $0.reference.hasPrefix(root + "/") }
+        account.sources.filter { $0.role == .directory && isManagedDirectory($0.reference, service: account.service) }
             .map { URL(fileURLWithPath: $0.reference, isDirectory: true) }
+    }
+
+    private func isManagedDirectory(_ path: String, service: PopoverService) -> Bool {
+        guard let root = provider(for: service)?.managedDirectoryRoot else { return false }
+        let directory = URL(fileURLWithPath: path, isDirectory: true)
+        return directory.lastPathComponent != "." && directory.lastPathComponent != ".."
+            && directory.deletingLastPathComponent().path == root.path
     }
 
     // MARK: - 찾기
@@ -313,8 +507,9 @@ final class UsageAccountsController: ObservableObject {
         var discovered: [PopoverService: [UsageAccount]] = [:]
         for provider in activeProviders {
             let service = provider.service
-            let input = provider.discoveryInput(
+            var input = provider.discoveryInput(
                 directories: preferences[service].directories, knownIdentities: preferences.knownIdentities)
+            input.trackedClaudeOrganizations = preferences.trackedClaudeOrganizations
             let candidates = await Task.detached(priority: .utility) { await provider.candidates(input) }.value
             discovered[service] = UsageAccount.merge(candidates, service: service)
             found[service] = UsageAccount.merge(
@@ -385,6 +580,13 @@ final class UsageAccountsController: ObservableObject {
     }
 
     private func discardConflictingCachedUsage(in found: [PopoverService: [UsageAccount]]) {
+        // A removed or reconnected source must acquire a new observation before it can seed a display.
+        for (service, rows) in found {
+            let ids = Set(rows.map(\.id))
+            displayObservations = displayObservations.filter { key, _ in
+                !key.hasPrefix(service.rawValue + ":") || ids.contains(key)
+            }
+        }
         for account in found.values.flatMap({ $0 }) {
             guard let binding = successfulBindings[account.id], !binding.matchesOwner(of: account.identity) else {
                 continue
@@ -396,11 +598,57 @@ final class UsageAccountsController: ObservableObject {
 
     // MARK: - 메뉴바 계정
 
+    func isMenuBarSelected(_ account: UsageAccount) -> Bool {
+        if account.service == .codex, let id = preferences[.codex].menuBarAccountID { return account.id == id }
+        return provider(for: account.service)?.isRuntime(account) ?? false
+    }
+
+    func selectMenuBarAccount(_ id: String, for service: PopoverService) {
+        guard let account = visibleAccounts(for: service).first(where: { $0.id == id }), canShowInMenuBar(account)
+        else { return }
+        showInMenuBar(account)
+    }
+
     func canShowInMenuBar(_ account: UsageAccount) -> Bool {
-        provider(for: account.service)?.menuBar?.target(for: account) != nil && !isRuntime(account)
+        if account.service == .codex {
+            return !isMenuBarSelected(account)
+                && (account.isDefaultLogin
+                    || (account.source(.directory) != nil && account.identity.mergeKey != nil))
+        }
+        return provider(for: account.service)?.menuBar?.target(for: account) != nil && !isMenuBarSelected(account)
+    }
+
+    func showDefaultCodexInMenuBar() {
+        guard
+            changeUserPreferences({
+                $0[.codex].menuBarAccountID = nil
+                if let account = accounts[.codex]?.first(where: \.isDefaultLogin) {
+                    $0.hidden.remove(account.id)
+                    $0.archived.remove(account.id)
+                }
+            })
+        else { return }
+        runtimeAccounts[.codex] = nil
+        onChange?()
     }
 
     func showInMenuBar(_ account: UsageAccount) {
+        if account.service == .codex {
+            if account.isDefaultLogin {
+                showDefaultCodexInMenuBar()
+                return
+            }
+            guard canShowInMenuBar(account),
+                changeUserPreferences({
+                    $0[.codex].menuBarAccountID = account.id
+                    $0.hidden.remove(account.id)
+                    $0.archived.remove(account.id)
+                })
+            else { return }
+            runtimeAccounts[.codex] = nil
+            onChange?()
+            return
+        }
         guard let policy = provider(for: account.service)?.menuBar, let target = policy.target(for: account) else {
             return
         }
@@ -410,7 +658,14 @@ final class UsageAccountsController: ObservableObject {
                 $0.hidden.remove(account.id)
             })
         else { return }
-        if target != policy.currentTarget { show(target, policy: policy, service: account.service) }
+        if target != policy.currentTarget {
+            scheduledMenuBarTarget[account.service] = target
+            policy.show(target)
+            if account.service == .claude, isMenuBarSelected(account) {
+                runtimeAccounts[.claude] = nil
+                onClaudeDisplaySelection?(account)
+            }
+        }
         onChange?()
     }
 
@@ -421,7 +676,10 @@ final class UsageAccountsController: ObservableObject {
     }
 
     private func replacementForMenuBar(excluding account: UsageAccount) -> UsageAccount? {
-        provider(for: account.service)?.menuBar?.replacement(
+        if account.service == .codex {
+            return visibleAccounts(for: .codex).first { $0.id != account.id && canShowInMenuBar($0) }
+        }
+        return provider(for: account.service)?.menuBar?.replacement(
             among: visibleAccounts(for: account.service).filter { $0.id != account.id })
     }
 
@@ -487,7 +745,7 @@ final class UsageAccountsController: ObservableObject {
         let due = activeProviders.filter { preferences[$0.service].isMultiAccountEnabled }.flatMap { provider in
             (accounts[provider.service] ?? []).filter { account in
                 !preferences.hidden.contains(account.id) && !preferences.archived.contains(account.id)
-                    && !provider.isRuntime(account) && !queued.contains(account.id)
+                    && !isRuntime(account) && !queued.contains(account.id)
                     && (force || isDue(account.id, now: now))
             }
         }
@@ -568,7 +826,16 @@ final class UsageAccountsController: ObservableObject {
                 ? adoptObservedAccount(result.binding.account, replacing: current) : current
             guard canRefresh(destination, provider: provider) else { return }
             state.usage = result.usage
-            state.fetchedAt = Date()
+            let fetchedAt = Date()
+            state.fetchedAt = fetchedAt
+            if let payload = result.displayPayload, result.binding.account.identity.mergeKey != nil {
+                let candidate = result.binding.account
+                let accountID =
+                    candidate.source.role == .web ? candidate.source.reference : candidate.identity.organizationID
+                displayObservations[destination.id] = .init(
+                    payload: payload, metadata: .init(accountID: accountID, account: candidate), fetchedAt: fetchedAt,
+                    credentialRevision: result.binding.credentialRevision)
+            }
             state.consecutiveFailures = 0
             state.issue = nil
             successfulBindings[destination.id] = result.binding
@@ -578,6 +845,7 @@ final class UsageAccountsController: ObservableObject {
             if learned { rediscover() }
             return
         } catch UsageAccountFetchError.accountChanged {
+            displayObservations[account.id] = nil
             rediscover()
             return
         } catch UsageAccountFetchError.loginExpired {
@@ -601,6 +869,7 @@ final class UsageAccountsController: ObservableObject {
             current.identity == account.identity, current.sources == account.sources,
             canRefresh(current, provider: provider)
         else { return }
+        if state.issue != nil { displayObservations[account.id] = nil }
         states[account.id] = state
         onChange?()
     }
@@ -608,7 +877,7 @@ final class UsageAccountsController: ObservableObject {
     private func canRefresh(_ account: UsageAccount, provider: any UsageAccountProvider) -> Bool {
         isServiceEnabled(account.service) && preferences[account.service].isMultiAccountEnabled
             && !preferences.hidden.contains(account.id) && !preferences.archived.contains(account.id)
-            && !provider.isRuntime(account)
+            && !isRuntime(account)
     }
 
     private func currentAccount(for captured: UsageAccount, binding: UsageAccountFetchBinding) -> UsageAccount? {
@@ -655,18 +924,6 @@ final class UsageAccountsController: ObservableObject {
 
     // MARK: - 사용자 동작
 
-    func toggleSelection(_ id: String, service: PopoverService) {
-        var current = selection(for: service)
-        if let index = current.firstIndex(of: id) {
-            guard current.count > 1 else { return }
-            current.remove(at: index)
-        } else {
-            current.append(id)
-        }
-        guard changeUserPreferences({ $0[service].selected = current }) else { return }
-        onChange?()
-    }
-
     func setHidden(_ hidden: Bool, _ account: UsageAccount) {
         if hidden, isRuntime(account) {
             guard let replacement = replacementForMenuBar(excluding: account) else { return }
@@ -697,11 +954,13 @@ final class UsageAccountsController: ObservableObject {
     }
 
     func addDirectory(_ url: URL, service: PopoverService) {
-        guard
-            changeUserPreferences({
+        if !isManagedDirectory(url.path, service: service) {
+            guard
+                changeUserPreferences({
                 if !$0[service].directories.contains(url.path) { $0[service].directories.append(url.path) }
-            })
-        else { return }
+                })
+            else { return }
+        }
         Task {
             await discoverAndWait()
             refreshIfNeeded(force: true)
@@ -735,7 +994,76 @@ final class UsageAccountsController: ObservableObject {
         return true
     }
 
+    func claudeRepresentativeOrganizationID(for reference: String) -> String? {
+        let stored = (provider(for: .claude) as? ClaudeUsageAccountProvider)?.storedWebLogins.first {
+            $0.id == reference
+        }
+        return stored?.userSelectedPreferredOrganizationID ?? accounts[.claude]?.first {
+            $0.sources.contains(.init(role: .web, reference: reference))
+        }?.identity.organizationID ?? stored?.identity.organizationID
+    }
+
+    @discardableResult
+    func setTrackedClaudeOrganization(_ identity: UsageAccountIdentity, reference: String, enabled: Bool) -> Bool {
+        applyClaudeOrganizationSelection(
+            reference: reference, adding: enabled ? [identity] : [],
+            removing: enabled ? [] : [identity], representative: nil)
+    }
+
+    @discardableResult
+    func applyClaudeOrganizationSelection(
+        reference: String, adding: [UsageAccountIdentity],
+        removing: [UsageAccountIdentity], representative: UsageAccountIdentity?
+    ) -> Bool {
+        guard
+            let row = accounts[.claude]?.first(where: { $0.sources.contains(.init(role: .web, reference: reference)) })
+        else {
+            return false
+        }
+        let changes = adding + removing
+        guard
+            changes.allSatisfy({
+                $0.mergeKey != nil && (row.identity.accountID == nil || row.identity.accountID == $0.accountID)
+            })
+        else {
+            return false
+        }
+        guard
+            changeUserPreferences({ prefs in
+                var tracked = prefs.trackedClaudeOrganizations[reference] ?? [:]
+                for identity in removing {
+                    if let organization = identity.organizationID { tracked[organization] = nil }
+                }
+                for identity in adding {
+                    guard let organization = identity.organizationID else { continue }
+                    tracked[organization] = identity
+                    let id = UsageAccount.id(
+                        service: .claude, identity: identity, source: .init(role: .web, reference: reference))
+                    prefs.hidden.remove(id)
+                    prefs.archived.remove(id)
+                }
+                if !adding.isEmpty {
+                    prefs[.claude].isMultiAccountEnabled = true
+                    if let representative, representative.mergeKey != nil,
+                        representative.organizationID == claudeRepresentativeOrganizationID(for: reference),
+                        adding.allSatisfy({ $0.accountID == representative.accountID })
+                    {
+                        prefs.knownIdentities[reference] = representative
+                    }
+                }
+                prefs.trackedClaudeOrganizations[reference] = tracked.isEmpty ? nil : tracked
+            })
+        else { return false }
+        Task {
+            await discoverAndWait()
+            refreshIfNeeded()
+            onChange?()
+        }
+        return true
+    }
+
     func removeResetCreditStateForDeletedWebLogin(_ reference: String) {
+        storedPreferences = UsageAccountPreferences.load(from: defaults)
         ResetCreditSeenStore.removeWebSession(reference: reference, defaults: defaults)
         for account in accounts[.claude] ?? []
         where !account.sources.isEmpty

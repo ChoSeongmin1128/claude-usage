@@ -301,17 +301,17 @@ extension UpdateServiceTests {
                 engine: FakeUpdateEngine(supportsInteractiveCheck: false)))
         let model = PopoverViewModel(updateRuntimeState: update)
         model.multiAccount[.claude] = .init(
-            service: .claude, mode: .summaryRows,
+            service: .claude,
             rows: [
                 .init(
-                    id: "other", service: .claude, name: "other", badges: [], status: .current,
+                    id: "other", service: .claude, name: "other", status: .current,
                     usage: .init(fiveHour: .init(usedPercent: 20, resetsAt: nil)), fetchedAt: Date(),
                     isRuntime: false, basis: .used)
-            ], selectedIDs: [])
+            ])
         XCTAssertEqual(model.contentPhase(for: .claude, settings: settings), .content)
         XCTAssertTrue(
             model.displaySections(for: .claude, density: .standard, settings: settings).contains {
-                $0.kind == .accountRow
+                $0.kind == .accountQuotaGroup
             })
         model.multiAccount.removeAll()
         XCTAssertEqual(model.contentPhase(for: .claude, settings: settings), .authRequired)

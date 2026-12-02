@@ -99,14 +99,27 @@ extension AppDelegate {
                 service: service, accountKey: key)
             popoverViewModel.resetCreditNewness[service] = ResetCreditSeenStore.isNew(accountKey: key)
         }
+        let snapshots = runtimeProviderSnapshots()
+        var owners: [PopoverService: PopoverViewModel.DisplayedAccount] = [:]
+        for snapshot in snapshots { owners[snapshot.service] = displayedAccount(for: snapshot) }
+        popoverViewModel.displayedAccounts = owners
         popoverViewModel.update(
-            snapshots: runtimeProviderSnapshots(),
+            snapshots: snapshots,
             claudeHasReadyCredential: hasReadyClaudeCredential
         )
         popoverViewModel.systemStatus = systemStatus
         popoverViewModel.nextUsageRetryAt = nextUsageRefreshAllowedAt
         popoverViewModel.multiAccount = multiAccountPresentations()
         refreshVisiblePopoverSizeForCurrentState()
+    }
+
+    /// Read the owner attached to these values, including when showing the last successful report.
+    func displayedAccount(for snapshot: RuntimeProviderSnapshot) -> PopoverViewModel.DisplayedAccount? {
+        let accounts = usageAccountsController.accounts[snapshot.service] ?? []
+        guard let candidate = snapshot.lastSuccessfulMetadata?.account,
+            let account = accounts.first(where: { $0.matches(candidate) })
+        else { return nil }
+        return .init(name: usageAccountsController.displayName(for: account), hasMultipleAccounts: accounts.count > 1)
     }
 
     func resolvedPopoverService() -> PopoverService {

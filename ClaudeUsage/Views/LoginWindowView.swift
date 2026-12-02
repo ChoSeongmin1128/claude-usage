@@ -758,6 +758,7 @@ struct LoginWindowView: View {
             isEmbeddedActivating = false
             switch result {
             case .success(let summary): step = .success(summary)
+            case .failure(is CancellationError): step = .methodSelection
             case .failure(let error):
                 step = .failure(FailureContext(message: error.localizedDescription, retryDestination: retryDestination))
             }

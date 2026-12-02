@@ -112,7 +112,7 @@ enum PopoverService: String, CaseIterable, Sendable {
     }
 }
 
-enum RuntimeProviderPayload {
+nonisolated enum RuntimeProviderPayload: Sendable {
     case claude(ClaudeUsageResponse)
     case codex(CodexUsageResponse)
 }
@@ -249,6 +249,7 @@ struct RuntimeProviderState {
     var nextRefreshAllowedAt: Date?
     var hasAuthError: Bool
     var consecutiveFailures = 0
+    var cachedAccountObservation: AccountObservationAge?
 
     init(
         payload: RuntimeProviderPayload? = nil,
@@ -382,6 +383,8 @@ struct RuntimeProviderStateCatalog {
     }
 }
 
+enum AccountObservationAge: Sendable, Equatable { case recent, stale }
+
 struct RuntimeProviderSnapshot {
     let service: PopoverService
     let claudeOverage: OverageSpendLimitResponse?
@@ -400,6 +403,7 @@ struct RuntimeProviderSnapshot {
     let lastSuccessfulMetadata: RuntimeProviderFetchMetadata?
     let lastAttemptMetadata: RuntimeProviderFetchMetadata?
     let consecutiveFailures: Int
+    let cachedAccountObservation: AccountObservationAge?
 
     init(
         service: PopoverService,
@@ -418,10 +422,12 @@ struct RuntimeProviderSnapshot {
         claudeOverage: OverageSpendLimitResponse? = nil,
         claudeOverageUpdatedAt: Date? = nil,
         claudeOverageIsStale: Bool = false,
-        consecutiveFailures: Int = 0
+        consecutiveFailures: Int = 0,
+        cachedAccountObservation: AccountObservationAge? = nil
     ) {
         self.service = service
         self.consecutiveFailures = consecutiveFailures
+        self.cachedAccountObservation = cachedAccountObservation
         self.claudeOverageUpdatedAt = claudeOverageUpdatedAt
         self.claudeOverageIsStale = claudeOverageIsStale
         self.claudeOverage = service == .claude && payload != nil ? claudeOverage : nil
@@ -459,6 +465,7 @@ struct RuntimeProviderSnapshot {
 
     var isStaleRecoverable: Bool { displayPayload != nil && lastAttemptState == .temporaryFailure }
     var freshness: RuntimeProviderFreshness {
+        if cachedAccountObservation == .stale, displayPayload != nil { return .stale }
         if isLoading { return .loading }
         guard displayPayload != nil else { return .unavailable }
         guard lastAttemptError != nil,

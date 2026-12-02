@@ -8,6 +8,7 @@ struct ClaudeRuntimeRefreshSuccess {
     let sessionContextRevision: Int
     let credentialGeneration: Int?
     let fetchedAt: Date
+    var credentialRevision: String? = nil
 }
 
 enum ClaudeRuntimeRefresher {
@@ -51,7 +52,7 @@ enum ClaudeRuntimeRefresher {
             metadata: metadata,
             supplementalUsage: supplementalUsage,
             sessionContextRevision: contextRevision, credentialGeneration: outcome.credentialGeneration,
-            fetchedAt: outcome.fetchedAt
+            fetchedAt: outcome.fetchedAt, credentialRevision: outcome.credentialRevision
         )
     }
 }

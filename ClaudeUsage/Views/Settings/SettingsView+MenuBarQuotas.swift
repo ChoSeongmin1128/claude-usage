@@ -63,6 +63,14 @@ extension SettingsView {
         }
     }
 
+    private var hasCodexMenuBarLogin: Bool {
+        switch usageAccounts?.codexMenuBarTarget {
+        case .account: true
+        case .missing: false
+        case .defaultLogin, nil: codexAuthStatus == .authenticated
+        }
+    }
+
     private func previewShowsEditedLayout(for provider: AppProviderKind) -> Bool {
         switch provider {
         case .claude:
@@ -70,7 +78,7 @@ extension SettingsView {
                 || claudeLastUsage?() == nil || !hasReadyClaudeCredential
         case .codex:
             return settings.menuBarDisplayConfig(for: provider)?.quotaSelection?.arrangement == nil
-                || codexLastUsage?() == nil || codexAuthStatus != .authenticated
+                || codexLastUsage?() == nil || !hasCodexMenuBarLogin
         case .antigravity:
             return antigravitySettings.state.display?.menuBar.arrangement == nil
                 || antigravityEditorPresentation == nil || antigravitySettings.state.display?.menuBar.isVisible != true
@@ -149,7 +157,7 @@ extension SettingsView {
         } else {
             snapshot = MenuBarStatusComposer.codexSnapshot(
                 config: config, usage: codexLastUsage?(), error: codexLastError?(), hasAuthError: false,
-                isAuthenticated: codexAuthStatus == .authenticated, secondaryColor: secondaryColor,
+                isAuthenticated: hasCodexMenuBarLogin, secondaryColor: secondaryColor,
                 icon: icon, appearance: appearance)
         }
         return MenuBarStatusComposer.quotaPreviewLayout(

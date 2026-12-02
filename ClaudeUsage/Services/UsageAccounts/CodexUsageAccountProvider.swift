@@ -1,7 +1,7 @@
 import Foundation
 
 /// Codex 계정: 기본 로그인(`~/.codex`, CLI와 ChatGPT 앱이 함께 씀), 다른 CODEX_HOME 폴더, 앱이 만든 계정 폴더.
-/// 메뉴바에는 기본 로그인만 오므로 다른 계정은 기본 로그인을 전환해야 메뉴바에 나온다.
+/// 기본 로그인과 다른 폴더의 소유권을 같은 사용자/워크스페이스 기준으로 검증한다.
 @MainActor
 final class CodexUsageAccountProvider: UsageAccountProvider {
     let service = PopoverService.codex
@@ -65,18 +65,20 @@ final class CodexUsageAccountProvider: UsageAccountProvider {
     }
 
     func fetchUsage(for account: UsageAccount, interactive: Bool) async throws -> UsageAccountFetchResult {
-        guard let directory = account.source(.directory) else { throw UsageAccountFetchError.unavailable }
+        guard let directory = account.source(.defaultLogin) ?? account.source(.directory) else {
+            throw UsageAccountFetchError.unavailable
+        }
         let result = try await CodexHomeAccount.fetchOwnedUsage(
             home: URL(fileURLWithPath: directory.reference), expectedIdentity: account.identity, owner: owner)
         return UsageAccountFetchResult(
             usage: UsageAccountUsage(codex: result.usage),
             binding: .init(
                 account: .init(source: directory, identity: result.identity),
-                credentialRevision: result.credentialRevision))
+                credentialRevision: result.credentialRevision), displayPayload: .codex(result.usage))
     }
 
     func validateFetchBinding(_ binding: UsageAccountFetchBinding) async throws {
-        guard binding.account.source.role == .directory else { throw UsageAccountFetchError.accountChanged }
+        guard binding.account.source.role != .web else { throw UsageAccountFetchError.accountChanged }
         let revision: String
         do {
             revision = try await CodexHomeAccount.currentCredentialRevision(
@@ -89,7 +91,8 @@ final class CodexUsageAccountProvider: UsageAccountProvider {
     }
 
     func canSwitch(to account: UsageAccount) -> Bool {
-        !account.isDefaultLogin && account.source(.directory) != nil && account.identity.organizationID != nil
+        !account.isDefaultLogin && account.source(.directory) != nil
+            && account.identity.organizationID?.isEmpty == false && account.identity.email?.isEmpty == false
     }
 
     func switchPlan(for account: UsageAccount, name: String) -> UsageAccountSwitchPlan {
@@ -110,8 +113,7 @@ final class CodexUsageAccountProvider: UsageAccountProvider {
     }
 
     func switchDefault(to account: UsageAccount, plan: UsageAccountSwitchPlan) async throws {
-        guard let directory = account.source(.directory), account.identity.organizationID != nil,
-            account.identity.email != nil
+        guard canSwitch(to: account), let directory = account.source(.directory)
         else {
             throw AccountSwitchError.unavailable
         }

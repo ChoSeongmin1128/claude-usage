@@ -78,6 +78,43 @@ final class UsageAccountsTests: XCTestCase {
         XCTAssertEqual(preferences.displayName(for: other, among: all), "회사")
     }
 
+    func testUnnamedWorkspacesWithMatchingIDSuffixRemainDistinguishable() {
+        let accounts = ["work-abc123", "personal-abc123"].map { id in
+            UsageAccount(
+                id: id, service: .codex,
+                identity: .init(organizationID: id, email: "me@example.com"), sources: [])
+        }
+        let labels = accounts.map { UsageAccountPreferences().displayName(for: $0, among: accounts) }
+        XCTAssertEqual(labels, ["me@example.com (work-abc123)", "me@example.com (personal-abc123)"])
+    }
+
+    func testOrganizationTableGroupsClaudeByOwnerAndOnlyUsesVerifiedUnambiguousEmails() throws {
+        let email = "person@example.com"
+        func row(_ id: String, owner: String?, org: String?) -> UsageAccount {
+            UsageAccount(
+                id: id, service: .claude,
+                identity: .init(accountID: owner, organizationID: org, email: email, organizationName: "Team"),
+                sources: [.init(role: .web, reference: id)])
+        }
+        let a = row("primary", owner: "owner-1", org: "first-abc123")
+        let b = row("work", owner: "owner-1", org: "other-abc123")
+        let unknown = row("unconfirmed", owner: nil, org: nil)
+        let another = row("different", owner: "owner-2", org: "first-abc123")
+        let labels = UsageAccountTableLabel.labels(for: [a, b, unknown], aliases: [:], verifiedEmailRows: [])
+        XCTAssertEqual(labels[a.id]?.loginGroupID, labels[b.id]?.loginGroupID)
+        XCTAssertNotEqual(labels[a.id]?.loginGroupID, labels[unknown.id]?.loginGroupID)
+        XCTAssertEqual(labels[a.id]?.scopeName, "Team (first-abc123)")
+        XCTAssertEqual(labels[b.id]?.scopeName, "Team (other-abc123)")
+        let verified = UsageAccountTableLabel.labels(
+            for: [a, b, unknown], aliases: [b.id: "회사"],
+            verifiedEmailRows: [unknown.id])
+        XCTAssertEqual(verified[a.id]?.loginGroupID, verified[unknown.id]?.loginGroupID)
+        XCTAssertEqual(verified[b.id]?.scopeName, "회사")
+        let ambiguous = UsageAccountTableLabel.labels(
+            for: [a, another, unknown], aliases: [:], verifiedEmailRows: [unknown.id])
+        XCTAssertEqual(Set(ambiguous.values.map(\.loginGroupID)).count, 3)
+    }
+
     func testStatusSeparatesFirstFailureFromStaleValues() {
         var state = UsageAccountState()
         XCTAssertEqual(state.status(isArchived: false), .checking)
@@ -145,58 +182,35 @@ final class MultiAccountPresentationTests: XCTestCase {
         _ id: String, runtime: Bool = false, five: Double = 20, status: UsageAccountState.Status = .current
     ) -> PopoverAccountRowData {
         PopoverAccountRowData(
-            id: id, service: .claude, name: id, badges: [], status: status,
+            id: id, service: .claude, name: id, status: status,
             usage: UsageAccountUsage(
                 fiveHour: .init(usedPercent: five, resetsAt: nil), weekly: .init(usedPercent: 30, resetsAt: nil)),
             fetchedAt: Date(timeIntervalSince1970: 1_800_000_000), isRuntime: runtime, basis: .used)
     }
 
-    private let catalog = [
-        PopoverDisplaySection(
-            id: "currentSession", kind: .status, importance: .primary,
-            payload: .status(PopoverStatusSectionData(title: "5시간 한도", error: nil)))
-    ]
-
-    func testExhaustedAccountRowShowsDurationOnlyForAUsedLimitWithResetTime() {
-        let now = Date(timeIntervalSince1970: 1_800_000_000)
-        let window = UsageAccountUsage.Window(
-            usedPercent: 100, resetsAt: now.addingTimeInterval(3 * 86400 + 14 * 3600 + 22 * 60))
-        let account = OtherAccountRow(data: row("a"), density: .compact)
-        XCTAssertEqual(account.exhaustedQuotaText(for: window, isWeekly: true, now: now), "3d 14h")
-        XCTAssertNil(
-            account.exhaustedQuotaText(for: .init(usedPercent: 99, resetsAt: window.resetsAt), isWeekly: true, now: now)
-        )
-        XCTAssertNil(account.exhaustedQuotaText(for: .init(usedPercent: 100, resetsAt: nil), isWeekly: true, now: now))
-    }
-
-    func testPickShowsPickerCatalogOnlyWhenRuntimeSelectedAndSelectedOthers() {
+    func testSpliceReplacesOnlyTheTwoCommonQuotasAndKeepsVerifiedOwnerDetailsOnce() {
         let rows = [row("live", runtime: true), row("a"), row("b")]
-        let picked = MultiAccountPresentation(service: .claude, mode: .pick, rows: rows, selectedIDs: ["live", "b"])
+        let multi = MultiAccountPresentation(service: .claude, rows: rows)
+        let detail = PopoverDisplaySection(
+            id: "model-1", kind: .status, importance: .primary, payload: .status(.init(title: "모델 한도", error: nil)))
+        func sections(_ presentation: MultiAccountPresentation) -> [PopoverDisplaySection] {
+            ["currentSession", "weeklyLimit", "modelUsage"].flatMap { item in
+                presentation.sections(for: item, runtimeSections: [detail], timeStyle: .h24)
+            }
+        }
+        let projected = sections(multi)
+        XCTAssertEqual(projected.map(\.id), ["currentSession", "weeklyLimit", "model-1"])
+        for (index, expected) in ["5시간 한도", "주간 한도"].enumerated() {
+            guard case .accountQuotaGroup(let group) = projected[index].payload else {
+                return XCTFail("Expected one group for each configured quota period.")
+            }
+            XCTAssertEqual(group.title, expected)
+            XCTAssertEqual(group.entries.map(\.id), rows.map(\.id))
+        }
         XCTAssertEqual(
-            picked.sections(catalog: catalog).map(\.id),
-            ["account-picker", "currentSession", "account-b"])
-        let withoutRuntime = MultiAccountPresentation(service: .claude, mode: .pick, rows: rows, selectedIDs: ["a"])
-        XCTAssertEqual(
-            withoutRuntime.sections(catalog: catalog).map(\.id),
-            ["account-picker", "account-a"])
+            sections(.init(service: .claude, rows: [row("a"), row("b")])).map(\.id), ["currentSession", "weeklyLimit"])
     }
 
-    func testFeaturedListAndSummaryRowsUseTheLowRemainingThreshold() {
-        let rows = [row("live", runtime: true), row("a", five: 95), row("b", status: .loginExpired)]
-        let featured = MultiAccountPresentation(service: .claude, mode: .featuredList, rows: rows, selectedIDs: [])
-        XCTAssertEqual(
-            featured.sections(catalog: catalog).map(\.id),
-            ["currentSession", "account-a", "account-b"])
-        let summary = MultiAccountPresentation(service: .claude, mode: .summaryRows, rows: rows, selectedIDs: [])
-        XCTAssertEqual(
-            summary.sections(catalog: catalog).map(\.id),
-            ["account-summary", "account-live", "account-a", "account-b"])
-        let threshold = PercentageText.string(AdaptiveRefreshPolicy.lowRemainingPercent)
-        XCTAssertEqual(summary.summary, .init(text: "남은 한도 \(threshold) 이하 1개, 로그인 만료 1개", isWarning: true))
-        let calm = MultiAccountPresentation(
-            service: .claude, mode: .summaryRows, rows: [row("x"), row("y")], selectedIDs: [])
-        XCTAssertEqual(calm.summary.text, "모든 계정 여유 있음")
-    }
 }
 
 /// 서비스 종류와 관계없는 컨트롤러 규칙을 가짜 서비스로 확인한다.
@@ -210,6 +224,244 @@ final class UsageAccountsControllerTests: XCTestCase {
         addTeardownBlock { UserDefaults().removePersistentDomain(forName: suiteName) }
         return UsageAccountsController(
             providers: providers, defaults: defaults, isServiceEnabled: { enabled.contains($0) })
+    }
+
+    func testCodexMenuBarSelectionUsesWorkspaceAndDoesNotFollowAReusedDirectory() async throws {
+        let provider = FakeAccountProvider(service: .codex, accounts: [("live", .defaultLogin), ("team", .directory)])
+        let email = "person@example.com"
+        provider.identities = [
+            "live": .init(accountID: email, organizationID: "personal", email: email),
+            "team": .init(accountID: email, organizationID: "company", email: email),
+        ]
+        let sut = controller([provider])
+        await sut.discoverAndWait()
+        let account = try XCTUnwrap(sut.accounts[.codex]?.first { !$0.isDefaultLogin })
+        let original = try XCTUnwrap(sut.accounts[.codex]?.first(where: \.isDefaultLogin))
+        let originalSource = try XCTUnwrap(original.source(.defaultLogin))
+        let previous = UsageAccountCandidate(source: originalSource, identity: original.identity)
+        sut.bindRuntimeAccount(previous, for: .codex)
+        sut.rememberRuntimeUsage(.init(fiveHour: .init(usedPercent: 19, resetsAt: nil)), account: previous, for: .codex)
+        let before = sut.comparisonAccounts(for: .codex).map(\.id)
+        let labels = sut.tableLabels(for: sut.visibleAccounts(for: .codex))
+        XCTAssertEqual(labels[original.id]?.loginGroupID, labels[account.id]?.loginGroupID)
+        XCTAssertNotEqual(labels[original.id]?.scopeName, labels[account.id]?.scopeName)
+        sut.selectMenuBarAccount(account.id, for: .codex)
+        XCTAssertEqual(sut.comparisonAccounts(for: .codex).map(\.id), before)
+        XCTAssertTrue(sut.isMenuBarSelected(account))
+        XCTAssertFalse(sut.isMenuBarSelected(original))
+        XCTAssertEqual(sut.states[original.id]?.usage?.fiveHour?.usedPercent, 19)
+        XCTAssertNil(sut.states[account.id]?.usage)
+        XCTAssertEqual(sut.accounts[.codex]?.first(where: \.isDefaultLogin)?.id, original.id)
+        let target = try XCTUnwrap(account.source(.directory))
+        XCTAssertEqual(sut.codexMenuBarTarget, .account(.init(source: target, identity: account.identity)))
+        XCTAssertEqual(sut.orderedAccounts(for: .codex).first?.id, account.id)
+        XCTAssertFalse(sut.isMultiAccountEnabled(.codex))
+        XCTAssertEqual(
+            try JSONDecoder().decode(
+                UsageAccountPreferences.self,
+                from: JSONEncoder().encode(sut.preferences))[.codex].menuBarAccountID, account.id)
+
+        // Even a validated previous runtime snapshot must not resurrect a directory's old owner.
+        sut.bindRuntimeAccount(.init(source: target, identity: account.identity), for: .codex)
+        provider.identities["team"] = .init(accountID: email, organizationID: "third", email: email)
+        await sut.discoverAndWait()
+        XCTAssertEqual(sut.codexMenuBarTarget, .missing(account.id))
+        XCTAssertFalse(sut.accounts[.codex]?.contains(where: sut.isRuntime) ?? false)
+        sut.showDefaultCodexInMenuBar()
+        XCTAssertEqual(sut.codexMenuBarTarget, .defaultLogin)
+        XCTAssertEqual(sut.orderedAccounts(for: .codex).first?.identity.organizationID, "personal")
+    }
+
+    func testVerifiedClaudeSelectionImmediatelyKeepsRawModelWindowsAndOriginalTimeDuringDetailRefresh() async throws {
+        let provider = FakeAccountProvider(
+            service: .claude, accounts: [("cli", .defaultLogin), ("web", .web)], menuBarTarget: "cli")
+        let email = "same@example.com"
+        provider.identities = [
+            "cli": .init(accountID: "me", organizationID: "home", email: email),
+            "web": .init(accountID: "me", organizationID: "work", email: email),
+        ]
+        provider.displayPayload = .claude(
+            try JSONDecoder().decode(
+                ClaudeUsageResponse.self,
+                from: Data(
+                    #"{"five_hour":{"utilization":10},"seven_day_opus":{"utilization":62}}"#.utf8)))
+        let sut = controller([provider])
+        await sut.discoverAndWait()
+        let row = try XCTUnwrap(sut.accounts[.claude]?.first { $0.source(.web) != nil })
+        XCTAssertNil(sut.cachedClaudeDisplayState(for: row))
+        sut.setMultiAccountEnabled(true, for: .claude)
+        try await waitUntil { sut.states[row.id]?.fetchedAt != nil }
+        let capturedTime = try XCTUnwrap(sut.states[row.id]?.fetchedAt)
+        var preview: RuntimeProviderState?
+        sut.onClaudeDisplaySelection = { preview = sut.cachedClaudeDisplayState(for: $0) }
+        sut.selectMenuBarAccount(row.id, for: .claude)
+        var state = try XCTUnwrap(preview)
+        XCTAssertEqual(state.cachedAccountObservation, .recent)
+        XCTAssertEqual(state.lastSuccessfulAt, capturedTime)
+        XCTAssertEqual(state.lastSuccessfulMetadata?.account?.identity.organizationID, "work")
+        XCTAssertEqual(state.claudeUsage?.sevenDayOpus?.utilization, 62)
+        let maySkip = sut.hasCompleteCachedDisplay(state)
+        XCTAssertFalse(maySkip, "Missing detail must be refreshed without blanking the selected account.")
+        _ = RuntimeProviderRefreshCoordinator.prepareForRefresh(state: &state, force: true)
+        XCTAssertTrue(state.isLoading)
+        XCTAssertEqual(state.claudeUsage?.fiveHour?.utilization, 10)
+        XCTAssertEqual(state.lastSuccessfulAt, capturedTime)
+        sut.onClaudeDisplaySelection = nil
+    }
+
+    func testOnlyCurrentCompleteCodexObservationCanSkipForcedRefresh() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "CodexDisplay-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        func writeCredential(workspace: String) throws {
+            let token = ["access_token": "fixture-" + workspace, "account_id": workspace]
+            try JSONSerialization.data(withJSONObject: ["tokens": token]).write(
+                to: CodexHomeAccount.authFile(in: directory), options: .atomic)
+        }
+        try writeCredential(workspace: "work")
+        let provider = FakeAccountProvider(
+            service: .codex, accounts: [("live", .defaultLogin), (directory.path, .directory)])
+        provider.identities = [
+            "live": .init(accountID: "me", organizationID: "home", email: "me@example.com"),
+            directory.path: .init(accountID: "me", organizationID: "work", email: "me@example.com"),
+        ]
+        provider.revision = try await CodexHomeAccount.currentCredentialRevision(home: directory)
+        let realProvider = CodexUsageAccountProvider()
+        provider.validateBinding = { try await realProvider.validateFetchBinding($0) }
+        let raw = try CodexHomeAccount.usageResponse(fromAppServer: [
+            "accountId": "work", "rateLimits": ["primary": ["usedPercent": 10, "windowDurationMins": 300]],
+            "rateLimitResetCredits": ["availableCount": 0],
+        ])
+        provider.displayPayload = .codex(raw)
+        let sut = controller([provider])
+        await sut.discoverAndWait()
+        let row = try XCTUnwrap(sut.accounts[.codex]?.first { !$0.isDefaultLogin })
+        let source = try XCTUnwrap(row.source(.directory))
+        sut.setMultiAccountEnabled(true, for: .codex)
+        try await waitUntil { sut.states[row.id]?.fetchedAt != nil }
+        sut.selectMenuBarAccount(row.id, for: .codex)
+        let preview = try XCTUnwrap(sut.cachedCodexDisplayState(for: sut.codexMenuBarTarget))
+        XCTAssertEqual(preview.codexUsage?.sessionWindow?.utilization, 10)
+        let capturedTime = try XCTUnwrap(preview.lastSuccessfulAt)
+        let verified = await sut.verifiedDisplay(preview, for: .codex)
+        XCTAssertTrue(sut.hasCompleteCachedDisplay(try XCTUnwrap(verified)))
+        let stale = try XCTUnwrap(
+            sut.cachedDisplayState(
+                for: row, source: source,
+                now: capturedTime.addingTimeInterval(UsageAccountsController.refreshInterval + 1)))
+        XCTAssertEqual(stale.cachedAccountObservation, .stale)
+        let keepOld = sut.hasCompleteCachedDisplay(stale)
+        XCTAssertFalse(keepOld)
+        XCTAssertNil(sut.cachedDisplayState(for: row, source: .init(role: .directory, reference: "wrong-folder")))
+        try writeCredential(workspace: "replacement")
+        let changed = await sut.verifiedDisplay(preview, for: .codex)
+        XCTAssertNil(changed, "A replaced CLI credential cannot publish even the first cached frame")
+        XCTAssertTrue(
+            sut.recordSelectedCodexFailure(
+                .codexReauthRequired(reason: "selected_account_expired"),
+                account: .init(source: source, identity: row.identity)))
+        XCTAssertNil(sut.cachedCodexDisplayState(for: sut.codexMenuBarTarget))
+    }
+
+    func testSelectedCodexReadFailureUpdatesOnlyRequestedRowBeforeItsFirstRuntimeSuccess() async throws {
+        let provider = FakeAccountProvider(service: .codex, accounts: [("live", .defaultLogin), ("other", .directory)])
+        let email = "same@example.com"
+        provider.identities = [
+            "live": .init(accountID: email, organizationID: "personal", email: email),
+            "other": .init(accountID: email, organizationID: "work", email: email),
+        ]
+        let sut = controller([provider])
+        await sut.discoverAndWait()
+        let live = try XCTUnwrap(sut.accounts[.codex]?.first(where: \.isDefaultLogin))
+        let work = try XCTUnwrap(sut.accounts[.codex]?.first { !$0.isDefaultLogin })
+        let a = UsageAccountCandidate(source: try XCTUnwrap(live.source(.defaultLogin)), identity: live.identity)
+        let b = UsageAccountCandidate(source: try XCTUnwrap(work.source(.directory)), identity: work.identity)
+        sut.rememberRuntimeUsage(.init(fiveHour: .init(usedPercent: 90, resetsAt: nil)), account: a, for: .codex)
+        sut.selectMenuBarAccount(work.id, for: .codex)
+        let failure = APIError.codexTokenRefreshTemporary(reason: "owner_refresh_failed")
+        func workRow() throws -> PopoverAccountRowData {
+            let snapshot = RuntimeProviderSnapshot(
+                service: .codex, error: failure, credentialState: .usable,
+                isDetected: true, canAttemptRefresh: true, hasAuthError: false,
+                lastAttemptMetadata: .init(account: b))
+            return try XCTUnwrap(
+                sut.comparisonPresentation(provider: provider, runtime: snapshot, basis: .remaining)
+                    .rows.first { $0.id == work.id })
+        }
+        XCTAssertFalse(sut.recordSelectedCodexFailure(failure, account: a))
+        XCTAssertTrue(sut.recordSelectedCodexFailure(failure, account: b))
+        XCTAssertEqual(try workRow().status, .failed)
+        XCTAssertNil(try workRow().usage)
+        sut.rememberRuntimeUsage(.init(fiveHour: .init(usedPercent: 14, resetsAt: nil)), account: b, for: .codex)
+        XCTAssertTrue(sut.recordSelectedCodexFailure(failure, account: b))
+        XCTAssertTrue(sut.recordSelectedCodexFailure(failure, account: b))
+        XCTAssertEqual(try workRow().status, .stale)
+        XCTAssertEqual(try workRow().usage?.fiveHour?.usedPercent, 14)
+        XCTAssertTrue(
+            sut.recordSelectedCodexFailure(.codexReauthRequired(reason: "selected_account_expired"), account: b))
+        XCTAssertEqual(try workRow().status, .loginExpired)
+        XCTAssertNil(try workRow().usage)
+        XCTAssertEqual(sut.states[live.id]?.usage?.fiveHour?.usedPercent, 90)
+        sut.showDefaultCodexInMenuBar()
+        XCTAssertFalse(sut.recordSelectedCodexFailure(failure, account: b))
+    }
+
+    func testGroupedQuotasKeepTwoLoginsAndThreeWorkspacesInPlaceAcrossDisplaySelections() async throws {
+        let provider = FakeAccountProvider(
+            service: .codex,
+            accounts: [
+                ("live", .defaultLogin), ("a-personal", .directory), ("b-personal", .directory),
+            ])
+        let a = "a@example.com", b = "b@example.com"
+        provider.identities = [
+            "live": .init(accountID: a, organizationID: "a-team", email: a, organizationName: "팀"),
+            "a-personal": .init(accountID: a, organizationID: "a-personal", email: a, organizationName: "개인"),
+            "b-personal": .init(accountID: b, organizationID: "b-personal", email: b, organizationName: "개인"),
+        ]
+        let sut = controller([provider])
+        await sut.discoverAndWait()
+        let snapshot = RuntimeProviderSnapshot(
+            service: .codex, credentialState: .usable,
+            isDetected: true, canAttemptRefresh: true, hasAuthError: false)
+        func presentation() -> MultiAccountPresentation {
+            sut.comparisonPresentation(provider: provider, runtime: snapshot, basis: .remaining)
+        }
+        let initial = presentation()
+        XCTAssertEqual(initial.rows.map(\.email), [a, a, b])
+        XCTAssertEqual(initial.rows.map(\.scopeName), ["팀", "개인", "개인"])
+        let order = initial.rows.map(\.id)
+        let systemLogin = try XCTUnwrap(sut.accounts[.codex]?.first(where: \.isDefaultLogin))
+        for organization in ["b-personal", "a-personal", "a-team"] {
+            let chosen = try XCTUnwrap(sut.accounts[.codex]?.first { $0.identity.organizationID == organization })
+            sut.selectMenuBarAccount(chosen.id, for: .codex)
+            XCTAssertEqual(presentation().rows.map(\.id), order)
+            XCTAssertTrue(sut.isMenuBarSelected(chosen))
+            XCTAssertEqual(sut.accounts[.codex]?.first(where: \.isDefaultLogin)?.id, systemLogin.id)
+        }
+    }
+
+    func testManagedLoginsAreDiscoveredWithoutRegisteringThemAsExternalFolders() async {
+        let provider = FakeAccountProvider(service: .codex, accounts: [])
+        let root = URL(fileURLWithPath: "/fixture/managed", isDirectory: true)
+        provider.managedDirectoryRoot = root
+        let sut = controller([provider])
+        let managed = root.appendingPathComponent("team", isDirectory: true)
+        let external = URL(fileURLWithPath: "/fixture/other", isDirectory: true)
+        var account = UsageAccount(
+            id: "team", service: .codex, identity: .init(), sources: [.init(role: .directory, reference: managed.path)])
+        sut.addDirectory(managed, service: .codex)
+        XCTAssertTrue(sut.preferences[.codex].directories.isEmpty)
+        var oldPreferences = sut.preferences
+        oldPreferences[.codex].directories = [managed.path]
+        sut.commitPreferences(oldPreferences, intent: .user)
+        XCTAssertFalse(sut.isUserAdded(account))
+        XCTAssertEqual(sut.managedFolders(of: account).map(\.path), [managed.path])
+        sut.addDirectory(external, service: .codex)
+        account.sources.append(.init(role: .directory, reference: external.path))
+        XCTAssertTrue(sut.isUserAdded(account))
+        XCTAssertEqual(sut.managedFolders(of: account).map(\.path), [managed.path])
+        await sut.discoverAndWait()
     }
 
     func testDisabledServiceIsNotDiscoveredOrFetched() async {
@@ -396,12 +648,12 @@ final class UsageAccountsControllerTests: XCTestCase {
 }
 
 @MainActor
-private final class FakeAccountProvider: UsageAccountProvider, UsageAccountMenuBarPolicy {
+final class FakeAccountProvider: UsageAccountProvider, UsageAccountMenuBarPolicy {
     let service: PopoverService
     let cliName = "Fake"
     let configDirectoryVariable = "FAKE_HOME"
     let addMethods: [UsageAccountAddMethod] = [.folder]
-    let managedDirectoryRoot: URL? = nil
+    var managedDirectoryRoot: URL?
     var menuBar: (any UsageAccountMenuBarPolicy)? { hasMenuBar ? self : nil }
 
     private let hasMenuBar: Bool
@@ -410,6 +662,8 @@ private final class FakeAccountProvider: UsageAccountProvider, UsageAccountMenuB
     var menuBarTarget: String?
     var preferredDefault: String?
     var fetches: [String] = []
+    var displayPayload: RuntimeProviderPayload?
+    var revision: String?
     var fetchDelay: Duration?
     var beforeFetch: (@MainActor (String) async -> Void)?
     var failure: Error?
@@ -469,7 +723,8 @@ private final class FakeAccountProvider: UsageAccountProvider, UsageAccountMenuB
         let identity = returnedIdentities[source.reference] ?? account.identity
         return UsageAccountFetchResult(
             usage: UsageAccountUsage(fiveHour: .init(usedPercent: 10, resetsAt: nil)),
-            binding: .init(account: .init(source: source, identity: identity), credentialRevision: nil),
+            binding: .init(account: .init(source: source, identity: identity), credentialRevision: revision),
+            displayPayload: displayPayload,
             learnedIdentity: learnedIdentities[source.reference].map { (source.reference, $0) })
     }
 
@@ -478,7 +733,8 @@ private final class FakeAccountProvider: UsageAccountProvider, UsageAccountMenuB
         try await validateBinding?(binding)
     }
 
-    func canSwitch(to account: UsageAccount) -> Bool { false }
+    var permitsDirectorySwitch = false
+    func canSwitch(to account: UsageAccount) -> Bool { permitsDirectorySwitch && account.source(.directory) != nil }
     func switchPlan(for account: UsageAccount, name: String) -> UsageAccountSwitchPlan {
         UsageAccountSwitchPlan(message: "", confirmTitle: "", terminatesRunningApps: false)
     }
@@ -679,22 +935,6 @@ private actor UsageAccountFetchGate {
         resumed = true
         continuation?.resume()
         continuation = nil
-    }
-}
-
-extension MultiAccountPresentationTests {
-    func testSummaryDoesNotCallUnknownOrStaleAccountsHealthy() {
-        let unknown = PopoverAccountRowData(
-            id: "unknown", service: .claude, name: "unknown", badges: [], status: .checking,
-            usage: nil, fetchedAt: nil, isRuntime: false, basis: .used)
-        let pending = MultiAccountPresentation(service: .claude, mode: .summaryRows, rows: [unknown], selectedIDs: [])
-        XCTAssertEqual(pending.summary, .init(text: "사용량 확인 전", isWarning: false))
-        let mixed = MultiAccountPresentation(
-            service: .claude, mode: .summaryRows, rows: [row("ready"), unknown], selectedIDs: [])
-        XCTAssertEqual(mixed.summary, .init(text: "확인한 계정은 여유 있음, 1개 미확인", isWarning: false))
-        let stale = MultiAccountPresentation(
-            service: .claude, mode: .summaryRows, rows: [row("old", status: .stale)], selectedIDs: [])
-        XCTAssertNotEqual(stale.summary.text, "모든 계정 여유 있음")
     }
 }
 

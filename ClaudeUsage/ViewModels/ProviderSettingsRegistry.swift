@@ -3,6 +3,7 @@ import Foundation
 nonisolated enum SettingsProviderPanel: String, CaseIterable, Sendable {
     case welcome
     case common
+    case accounts
     case display
     case updates
     case claude
@@ -14,7 +15,7 @@ nonisolated enum SettingsProviderPanel: String, CaseIterable, Sendable {
         case .claude: .claude
         case .codex: .codex
         case .antigravity: .antigravity
-        case .welcome, .common, .display, .updates: nil
+        case .welcome, .common, .accounts, .display, .updates: nil
         }
     }
 
@@ -32,7 +33,7 @@ nonisolated enum SettingsProviderPanel: String, CaseIterable, Sendable {
     ) -> (panel: SettingsProviderPanel, provider: AppProviderKind?)? {
         if let panel = Self(rawValue: storedValue) { return (panel, panel.providerKind) }
         switch storedValue {
-        case "accounts", "limits": return (.service(fallbackProvider), fallbackProvider)
+        case "limits": return (.service(fallbackProvider), fallbackProvider)
         case "notifications": return (.common, nil)
         default: return nil
         }
@@ -41,6 +42,15 @@ nonisolated enum SettingsProviderPanel: String, CaseIterable, Sendable {
 
 nonisolated enum SettingsSection: String, Hashable, Sendable {
     case connection
+    case claudeAccounts, codexAccounts, antigravityAccounts
+
+    static func accounts(for provider: AppProviderKind) -> Self {
+        switch provider {
+        case .claude: .claudeAccounts
+        case .codex: .codexAccounts
+        case .antigravity: .antigravityAccounts
+        }
+    }
     case menuBar
     case limits
     case popover
@@ -48,7 +58,17 @@ nonisolated enum SettingsSection: String, Hashable, Sendable {
 
 nonisolated struct SettingsDestination: Equatable, Sendable {
     let panel: SettingsProviderPanel
-    var section: SettingsSection? = nil
+    let section: SettingsSection?
+
+    init(panel: SettingsProviderPanel, section: SettingsSection? = nil) {
+        if section == .connection, let provider = panel.providerKind {
+            self.panel = .accounts
+            self.section = .accounts(for: provider)
+        } else {
+            self.panel = panel
+            self.section = section
+        }
+    }
 }
 
 nonisolated struct SettingsProviderPanelDescriptor: Identifiable, Sendable, Equatable {
@@ -63,6 +83,7 @@ nonisolated struct SettingsProviderPanelDescriptor: Identifiable, Sendable, Equa
 enum SettingsProviderRegistry {
     nonisolated static let appPanels: [SettingsProviderPanelDescriptor] = [
         .init(panel: .common, title: "일반", icon: "gearshape"),
+        .init(panel: .accounts, title: "계정", icon: "person.crop.circle"),
         .init(panel: .display, title: "표시", icon: "menubar.rectangle"),
         .init(panel: .updates, title: "업데이트", icon: "arrow.down.circle"),
     ]

@@ -97,9 +97,11 @@ final class AntigravityLiveAGYIntegrationTests: XCTestCase {
             at: stateDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: stateDirectory) }
         let workspace = AntigravityCLIReportWorkspace.url(in: stateDirectory)
+        let captured = LiveAGYReportCapture()
         let source = AntigravityCLIUsageReportSource(
             executable: executable,
             executableRevalidator: resolution.catalog,
+            runner: captured,
             environment: AntigravityCLIReportEnvironment.values(homeDirectory: home),
             prepareWorkingDirectory: { try AntigravityCLIReportWorkspace.prepare(at: workspace) }
         )
@@ -112,25 +114,10 @@ final class AntigravityLiveAGYIntegrationTests: XCTestCase {
             throw LiveAGYIntegrationTestError.report(String(reflecting: error))
         }
         let snapshot = response.snapshot
-        let quotaDiagnostics = snapshot.lanes.map { lane in
-            "\(lane.id.rawValue)=\(lane.remainingFraction.map { String($0) } ?? "nil")"
-        }.joined(separator: ",")
-        Swift.print("LIVE_AGY_QUOTAS \(quotaDiagnostics)")
-
         XCTAssertEqual(snapshot.provenance.transport, .cliUsageReport)
         XCTAssertNil(snapshot.identity)
-        assertNumericQuotaForEachGroup(in: snapshot)
+        try await assertMatchesOfficialReport(snapshot, captured: captured)
         assertNoChildProcess(running: executable.canonicalURL)
-
-        let presentation = AntigravityQuotaPresentationMapper.map(
-            snapshot: snapshot, settings: .default, now: snapshot.fetchedAt, timeZone: .current)
-        for expectedGroup in ["Gemini", "Claude · GPT"] {
-            let group = try XCTUnwrap(
-                presentation.groups.first { $0.title == expectedGroup },
-                "Expected \(expectedGroup) in the live AGY presentation")
-            XCTAssertFalse(group.lanes.isEmpty)
-            XCTAssertTrue(group.lanes.allSatisfy { ["5시간", "주간"].contains($0.cadenceTitle) })
-        }
 
         // The CLI target reads only the report, through the same coordinator
         // path that production refreshes use.
@@ -140,7 +127,7 @@ final class AntigravityLiveAGYIntegrationTests: XCTestCase {
         switch automatic {
         case .ready(let value), .partial(let value, _):
             XCTAssertEqual(value.provenance.transport, .cliUsageReport)
-            assertNumericQuotaForEachGroup(in: value)
+            try await assertMatchesOfficialReport(value, captured: captured)
         case .failed(let failure), .stale(_, let failure):
             XCTFail("Expected CLI report quota: \(failure.diagnosticCode)")
         default:
@@ -164,20 +151,49 @@ final class AntigravityLiveAGYIntegrationTests: XCTestCase {
         return try result.get()
     }
 
-    private func assertNumericQuotaForEachGroup(
-        in snapshot: AntigravityQuotaSnapshot,
-        file: StaticString = #filePath,
-        line: UInt = #line
-    ) {
-        for scope in [AntigravityQuotaScope.gemini, .thirdPartyModels] {
-            let lanes = snapshot.lanes.filter { $0.scope == scope }
-            XCTAssertFalse(lanes.isEmpty, "Expected numeric quota for \(scope)", file: file, line: line)
-            XCTAssertTrue(
-                lanes.allSatisfy {
-                    guard let fraction = $0.remainingFraction else { return false }
-                    return fraction.isFinite && (0...1).contains(fraction)
-                        && ($0.cadence == .fiveHour || $0.cadence == .weekly)
-                }, "Expected supported numeric quota windows", file: file, line: line)
+    private func assertMatchesOfficialReport(
+        _ snapshot: AntigravityQuotaSnapshot, captured: LiveAGYReportCapture,
+        file: StaticString = #filePath, line: UInt = #line
+    ) async throws {
+        let capture = await captured.takeGroups()
+        let groups = try XCTUnwrap(capture, "Missing official structured usage report", file: file, line: line)
+        let expectedCount = groups.reduce(0) { $0 + $1.buckets.count }
+        XCTAssertGreaterThan(expectedCount, 0, "Expected real quota buckets", file: file, line: line)
+        XCTAssertEqual(snapshot.lanes.count, expectedCount, file: file, line: line)
+        let presentation = AntigravityQuotaPresentationMapper.map(
+            snapshot: snapshot, settings: .default, now: snapshot.fetchedAt, timeZone: .current)
+        let visible = presentation.groups.flatMap(\.lanes)
+        XCTAssertEqual(visible.count, expectedCount, file: file, line: line)
+        var matched: Set<AntigravityQuotaLaneID> = []
+        for group in groups {
+            let title: String
+            switch group.name.lowercased() {
+            case "gemini models": title = "Gemini"
+            case "claude and gpt models": title = "Claude · GPT"
+            default: title = group.name
+            }
+            for bucket in group.buckets {
+                let lane = try XCTUnwrap(
+                    snapshot.lanes.first { candidate in
+                        candidate.upstreamBucketID == bucket.id && !matched.contains(candidate.id)
+                            && visible.contains { $0.id == candidate.id && $0.scopeTitle == title }
+                    }, "Reported bucket missing from its display group", file: file, line: line)
+                matched.insert(lane.id)
+                let display = try XCTUnwrap(visible.first { $0.id == lane.id }, file: file, line: line)
+                XCTAssertTrue(
+                    bucket.remainingFraction.isFinite && (0...1).contains(bucket.remainingFraction),
+                    "Expected numeric quota in the official report", file: file, line: line)
+                XCTAssertTrue(
+                    lane.remainingFraction == bucket.remainingFraction, "Decoded quota differs", file: file, line: line)
+                XCTAssertTrue(
+                    display.value.remainingPercentage == bucket.remainingFraction * 100,
+                    "Displayed quota differs", file: file, line: line)
+                switch bucket.window {
+                case "weekly": XCTAssertEqual(display.cadenceTitle, "주간", file: file, line: line)
+                case "5h": XCTAssertEqual(display.cadenceTitle, "5시간", file: file, line: line)
+                default: XCTFail("Unverified AGY quota window", file: file, line: line)
+                }
+            }
         }
     }
 
@@ -200,6 +216,43 @@ final class AntigravityLiveAGYIntegrationTests: XCTestCase {
                 .resolvingSymlinksInPath().standardizedFileURL.path == path
         }
         XCTAssertTrue(agyChildren.isEmpty, "AGY children remained: \(agyChildren)", file: file, line: line)
+    }
+}
+
+/// Read only the independent audit fields from the same process result as the product decoder.
+private actor LiveAGYReportCapture: AntigravityCLIReportProcessRunning {
+    nonisolated struct Group: Decodable, Sendable {
+        struct Bucket: Decodable, Sendable {
+            let id: String
+            let window: String
+            let remainingFraction: Double
+        }
+        let name: String
+        let buckets: [Bucket]
+    }
+    private nonisolated struct Envelope: Decodable {
+        struct Command: Decodable {
+            struct Payload: Decodable { let groups: [Group] }
+            let data: Payload
+        }
+        let command: Command
+    }
+    private let runner = AntigravityCLIReportProcessRunner()
+    private var groups: [Group]?
+
+    func run(_ request: AntigravityCLIReportProcessRequest) async throws -> AntigravityCLIReportProcessResult {
+        let result = try await runner.run(request)
+        if request.arguments.starts(with: AntigravityCLIUsageReportSource.reportArguments) {
+            let decoder = JSONDecoder()
+            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            groups = try? decoder.decode(Envelope.self, from: result.standardOutput).command.data.groups
+        }
+        return result
+    }
+
+    func takeGroups() -> [Group]? {
+        defer { groups = nil }
+        return groups
     }
 }
 

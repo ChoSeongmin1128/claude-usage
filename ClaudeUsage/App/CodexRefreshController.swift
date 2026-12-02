@@ -1,5 +1,11 @@
 import Foundation
 
+nonisolated enum CodexMenuBarTarget: Equatable {
+    case defaultLogin
+    case account(UsageAccountCandidate)
+    case missing(String)
+}
+
 /// Owns the UI transaction separately from the shared network request. A login
 /// change invalidates both stale successes and failures before presentation.
 @MainActor
@@ -12,6 +18,13 @@ final class CodexRefreshController {
     private let applySuccess: (CodexUsageSnapshot) -> Void
     private let applyFailure: (APIError) -> Void
     private let applyDetails: (CodexUsageSnapshot) -> Void
+    private var target = CodexMenuBarTarget.defaultLogin
+    private(set) var selectionGeneration = 0
+    private let readSelected: @Sendable (UsageAccountCandidate) async throws -> CodexHomeAccount.OwnedUsage
+    private let applySelected: (CodexUsageResponse, UsageAccountCandidate, String) -> Void
+    private let applySelectedFailure: (APIError, UsageAccountCandidate) -> Void
+    private let onSelectedAccountChanged: () -> Void
+    private var selectedReads: [UUID: Task<Void, Never>] = [:]
     private var preparation: Task<Void, Never>?
     private var request: Task<Void, Never>?
     private var preparationID: UUID?
@@ -25,7 +38,15 @@ final class CodexRefreshController {
         clearPresentation: @escaping () -> Void,
         applySuccess: @escaping (CodexUsageSnapshot) -> Void,
         applyFailure: @escaping (APIError) -> Void,
-        applyDetails: @escaping (CodexUsageSnapshot) -> Void
+        applyDetails: @escaping (CodexUsageSnapshot) -> Void,
+        readSelected: @escaping @Sendable (UsageAccountCandidate) async throws -> CodexHomeAccount.OwnedUsage = {
+            candidate in
+            try await CodexHomeAccount.fetchOwnedUsage(
+                home: URL(fileURLWithPath: candidate.source.reference), expectedIdentity: candidate.identity)
+        },
+        applySelected: @escaping (CodexUsageResponse, UsageAccountCandidate, String) -> Void = { _, _, _ in },
+        applySelectedFailure: ((APIError, UsageAccountCandidate) -> Void)? = nil,
+        onSelectedAccountChanged: @escaping () -> Void = {}
     ) {
         self.authManager = authManager
         self.apiService = apiService
@@ -35,11 +56,43 @@ final class CodexRefreshController {
         self.applySuccess = applySuccess
         self.applyFailure = applyFailure
         self.applyDetails = applyDetails
+        self.readSelected = readSelected
+        self.applySelected = applySelected
+        self.applySelectedFailure = applySelectedFailure ?? { error, _ in applyFailure(error) }
+        self.onSelectedAccountChanged = onSelectedAccountChanged
+    }
+
+    /// Invalidate both channels before exposing any status or quota for a different owner.
+    @discardableResult
+    func select(_ next: CodexMenuBarTarget) -> Bool {
+        guard next != target else { return false }
+        cancel()
+        target = next
+        selectionGeneration &+= 1
+        clearPresentation()
+        return true
+    }
+
+    /// Native credential inspection still clears the preview if the default login moved to another owner.
+    func retainDefaultPreview(owner: UsageAccountIdentity?) {
+        guard target == .defaultLogin, let workspace = owner?.organizationID, let email = owner?.email else { return }
+        credentialOwner = workspace + "|" + email.lowercased()
     }
 
     func refresh(force: Bool, budget: CodexRequestBudget = CodexRequestBudget(), mayRetryCredentialChange: Bool = true)
     {
         guard isEnabled() else { return }
+        switch target {
+        case .missing:
+            applyFailure(.codexReauthRequired(reason: "selected_account_unavailable"))
+            // The selected folder may have been restored since discovery.
+            onSelectedAccountChanged()
+            return
+        case .account(let candidate):
+            refreshSelected(candidate, force: force)
+            return
+        case .defaultLogin: break
+        }
         preparation?.cancel()
         let id = UUID()
         preparationID = id
@@ -74,6 +127,41 @@ final class CodexRefreshController {
                 applyFailure((error as? APIError) ?? .codexReauthRequired(reason: "credential_unavailable"))
             }
         }
+    }
+
+    private func refreshSelected(_ candidate: UsageAccountCandidate, force: Bool) {
+        guard requestID == nil, prepare(force) else { return }
+        let id = UUID()
+        requestID = id
+        request = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                selectedReads[id] = nil
+                if requestID == id { requestID = nil; request = nil }
+            }
+            do {
+                try Task.checkCancellation()
+                let result = try await readSelected(candidate)
+                guard requestID == id, isEnabled(), !Task.isCancelled else { return }
+                guard let key = candidate.identity.mergeKey, result.identity.mergeKey == key,
+                    result.usage.accountID.map({ $0 == result.identity.organizationID }) != false
+                else { throw UsageAccountFetchError.accountChanged }
+                applySelected(
+                    result.usage, .init(source: candidate.source, identity: result.identity), result.credentialRevision)
+            } catch {
+                guard requestID == id, isEnabled(), !Task.isCancelled else { return }
+                if error as? UsageAccountFetchError == .accountChanged || error is CodexCredentialError {
+                    clearPresentation()
+                    applySelectedFailure(.codexReauthRequired(reason: "selected_account_unavailable"), candidate)
+                    onSelectedAccountChanged()
+                } else if error as? UsageAccountFetchError == .loginExpired {
+                    applySelectedFailure(.codexReauthRequired(reason: "selected_account_expired"), candidate)
+                } else {
+                    applySelectedFailure(.codexTokenRefreshTemporary(reason: "owner_refresh_failed"), candidate)
+                }
+            }
+        }
+        selectedReads[id] = request
     }
 
     private func start(
@@ -145,6 +233,8 @@ final class CodexRefreshController {
 
     func shutdown() async {
         cancel()
+        let settling = Array(selectedReads.values)
+        for task in settling { await task.value }
         await apiService.shutdown()
     }
 

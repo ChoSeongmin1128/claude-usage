@@ -40,7 +40,7 @@ extension AppDelegate {
     func applyClaudeSetupLandingTabsIfNeeded() {
         guard claudeSetupProgress.stage != .complete else { return }
 
-        AppSettings.shared.settingsLastTab = ServiceSelectionHelper.settingsRootTab(for: .claude)
+        AppSettings.shared.settingsLastTab = SettingsProviderPanel.accounts.rawValue
     }
 
     func clearClaudePresentationState(markSetupIncomplete: Bool) {
@@ -97,6 +97,10 @@ extension AppDelegate {
                     try await self.claudeWebRecovery.recover(
                         request, sessionKey: key, origin: .init(source: .manualInput))
                     self.pendingClaudeWebRecovery = nil
+                } else if self.claudeManualSessionIntent == .addAccount {
+                    try await self.addWebLogin(
+                        key, displayName: nil, source: .manualInput, sourceDetail: nil,
+                        browserSource: nil)
                 } else {
                     let initial = ClaudeAccountStore.shared.activeAccount()
                     try await ClaudeSettingsApplyCoordinator.activateSessionKey(
@@ -121,6 +125,9 @@ extension AppDelegate {
             onCodexLogout: { [weak self] in
                 guard let self else { return }
                 CodexAuthManager.shared.clearCache()
+                self.usageAccountsController.rediscover()
+                guard self.usageAccountsController.codexMenuBarTarget == .defaultLogin else { return }
+                self.codexRefreshController.cancel()
                 self.usageAccountsController.bindRuntimeAccount(nil, for: .codex)
                 self.setRuntimeProviderState(RuntimeProviderState(), for: .codex)
                 self.updateMenuBar()
@@ -157,6 +164,17 @@ extension AppDelegate {
             onShowWhatsNew: { [weak self] in self?.presentLatestWhatsNew() },
             onImportClaudeFromBrowser: { [weak self] family in
                 self?.showLoginWindow(startChromeImportOnOpen: true, importFamily: family)
+            },
+            onAddClaudeWebLogin: { [weak self] method in
+                switch method {
+                case .browserLogin(let family):
+                    self?.showLoginWindow(startChromeImportOnOpen: true, importFamily: family, addingWebLogin: true)
+                case .browserImport:
+                    self?.showLoginWindow(startChromeImportOnOpen: true, addingWebLogin: true)
+                case .inAppLogin:
+                    self?.showLoginWindow(startEmbeddedWebOnOpen: true, addingWebLogin: true)
+                case .folder, .deviceLogin, .sessionKey: break
+                }
             },
             onOpenEmbeddedLogin: { [weak self] in self?.showLoginWindow(startEmbeddedWebOnOpen: true) },
             usageAccounts: usageAccountsController,
@@ -248,12 +266,45 @@ extension AppDelegate {
 
     // MARK: - Login Window
 
+    private func addWebLogin(
+        _ key: String, displayName: String?, source: ClaudeAccountSource?, sourceDetail: String?,
+        browserSource: ClaudeBrowserSource?
+    ) async throws {
+        let store = ClaudeAccountStore.shared
+        let reference = ClaudeAccountStore.webSessionAccountID(fingerprint: ClaudeAccountStore.fingerprint(for: key))
+        let preferred = userSelectedPreferredOrganizationID(forSessionKey: key)
+        let validator = ClaudeAPIService(sessionKey: key, validationOwnerStore: .shared)
+        await validator.updatePreferredOrganizationID(preferred)
+        let validated = try await validator.validateWebSession()
+        try Task.checkCancellation()
+        let identity = validated.identity
+        let alert = NSAlert()
+        let exists = store.accounts().contains { $0.id == reference }
+        alert.messageText = exists ? "이미 연결된 Claude 로그인입니다" : "이 Claude 계정을 연결할까요?"
+        alert.informativeText = [identity.email, identity.organizationName ?? identity.organizationID]
+            .compactMap { $0 }.joined(separator: " / ")
+        alert.addButton(withTitle: exists ? "확인" : "연결")
+        alert.addButton(withTitle: "취소")
+        guard alert.runModal() == .alertFirstButtonReturn else { throw CancellationError() }
+        try Task.checkCancellation()
+        let otherRows = usageAccountsController.orderedAccounts(for: .claude)
+        try store.addVerifiedWebLogin(
+            sessionKey: key, identity: identity,
+            origin: .init(
+                source: source, sourceDetail: sourceDetail, browserSource: browserSource, displayName: displayName),
+            showTogether: otherRows.contains { $0.identity.mergeKey != identity.mergeKey }
+                || store.accounts().contains { $0.id != reference && otherRows.isEmpty })
+        await usageAccountsController.discoverAndWait()
+        usageAccountsController.refreshIfNeeded()
+    }
+
     func showLoginWindow(
         clearCookies: Bool = false,
         startChromeImportOnOpen: Bool = false,
         startCLIActivationOnOpen: Bool = false,
         startEmbeddedWebOnOpen: Bool = false,
         importFamily: ClaudeBrowserFamily? = nil,
+        addingWebLogin: Bool = false,
         replacingWebConnection: ClaudeWebSessionRecoveryCoordinator.Request? = nil
     ) {
         pendingClaudeWebRecovery = replacingWebConnection
@@ -283,6 +334,7 @@ extension AppDelegate {
                     guard let self else { return }
 
                     await MainActor.run {
+                        guard !addingWebLogin else { return }
                         self.currentError = nil
                         self.hasAuthError = false
                         if ServiceSelectionHelper.isEnabled(.claude, settings: AppSettings.shared) {
@@ -303,6 +355,12 @@ extension AppDelegate {
                             await MainActor.run {
                                 if self.pendingClaudeWebRecovery == request { self.pendingClaudeWebRecovery = nil }
                             }
+                            return
+                        }
+                        if addingWebLogin {
+                            try await self.addWebLogin(
+                                key, displayName: displayName, source: source, sourceDetail: sourceDetail,
+                                browserSource: browserSource)
                             return
                         }
                         let initial = ClaudeAccountStore.shared.activeAccount()
@@ -331,6 +389,7 @@ extension AppDelegate {
                         Logger.info("로그인 저장 완료, credential refresh transaction 요청")
                     } catch {
                         await MainActor.run {
+                            guard !addingWebLogin else { return }
                             self.isLoading = false
                             self.loadingStartedAt = nil
                             self.updateMenuBar()
@@ -350,10 +409,10 @@ extension AppDelegate {
                     return await self.loadClaudeCodeCLIPreview()
                 },
                 onOpenAdvancedSettings: { [weak self] in
-                    AppSettings.shared.settingsLastTab = ServiceSelectionHelper.settingsRootTab(for: .claude)
+                    AppSettings.shared.settingsLastTab = SettingsProviderPanel.accounts.rawValue
                     AppSettings.shared.shouldRevealClaudeAdvancedAuth = true
                     self?.loginWindowCoordinator.close()
-                    self?.showSettingsWindow()
+                    self?.showSettingsWindow(destination: SettingsDestination(panel: .claude, section: .connection))
                 },
                 onCancel: { [weak self] in
                     self?.claudeWebRecovery.cancel()

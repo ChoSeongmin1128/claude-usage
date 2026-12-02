@@ -106,7 +106,15 @@ nonisolated extension UsageAccountPreferences {
                 from: previous, into: destination, service: .claude,
                 inheritVisibility: false, keepVisible: true)
         }
-        if oldReference != newReference { updated.knownIdentities[oldReference] = nil }
+        if oldReference != newReference {
+            updated.knownIdentities[oldReference] = nil
+            if let tracked = updated.trackedClaudeOrganizations.removeValue(forKey: oldReference) {
+                var destination = updated.trackedClaudeOrganizations[newReference] ?? [:]
+                destination.merge(tracked.filter { $0.value.accountID == identity.accountID }) { existing, _ in existing
+                }
+                if !destination.isEmpty { updated.trackedClaudeOrganizations[newReference] = destination }
+            }
+        }
         updated.knownIdentities[newReference] = identity
         return updated
     }

@@ -2,6 +2,15 @@ import XCTest
 @testable import ClaudeUsage
 
 final class ClaudeCredentialRefreshRequestTests: XCTestCase {
+    func testInFlightRefreshCannotSatisfyAnotherOrganizationOfTheSameWebLogin() {
+        let active = ClaudeCredentialRefreshRequest(
+            accountID: "same", organizationID: "personal",
+            refreshOAuthCredentialInventory: false, requireUsageValidation: true)
+        var next = active
+        next.organizationID = "work"
+        XCTAssertFalse(active.satisfies(next))
+    }
+
     func testStrongerSameAccountRequestSatisfiesWeakerObserverRequest() {
         let active = ClaudeCredentialRefreshRequest(
             accountID: "claude-code-cli",

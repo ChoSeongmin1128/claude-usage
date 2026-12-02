@@ -13,6 +13,8 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
 
     private let store: ClaudeAccountStore
     private let keychain: ClaudeCodeKeychain
+    private let loadSessionKey: @Sendable (String) -> String?
+    private let readStoredSessionKey: @Sendable (String) -> String?
     private let session: URLSession
     private let cliRefresher: ClaudeCodeCredentialReader.CLIRefresher
     private let tokenOwner: ClaudeCodeFolderKeychain.TokenOwner
@@ -23,11 +25,14 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
         cliRefresher: @escaping ClaudeCodeCredentialReader.CLIRefresher = {
             await ClaudeCodeCLI.refreshLogin(configDirectoryValue: $0)
         },
-        tokenOwner: ClaudeCodeFolderKeychain.TokenOwner? = nil
+        tokenOwner: ClaudeCodeFolderKeychain.TokenOwner? = nil,
+        loadSessionKey: (@Sendable (String) -> String?)? = nil
     ) {
         self.store = store
         self.keychain = keychain
         self.session = session
+        self.loadSessionKey = loadSessionKey ?? { KeychainManager.shared.load(for: $0) }
+        self.readStoredSessionKey = loadSessionKey ?? { KeychainManager.shared.load(for: $0, bypassCache: true) }
         self.cliRefresher = cliRefresher
         self.tokenOwner = tokenOwner ?? ClaudeWebUsageFetcher.cachedOAuthOwner(session: session)
     }
@@ -44,6 +49,8 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
             directory, excluding: others, keychain: keychain, tokenOwner: tokenOwner)
     }
 
+    var storedWebLogins: [ClaudeAccount] { store.accounts().filter(\.isWebSession) }
+
     func discoveryInput(directories: [String], knownIdentities: [String: UsageAccountIdentity])
         -> UsageAccountDiscoveryInput
     {
@@ -51,7 +58,8 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
         let webLogins = stored.filter { $0.kind == .webSession }.map { account in
             UsageAccountWebLogin(
                 id: account.id,
-                identity: knownIdentities[account.id]
+                identity: store.trackedOrganization(account.userSelectedPreferredOrganizationID, for: account.id)
+                    ?? knownIdentities[account.id]
                     ?? UsageAccountIdentity(
                         email: account.identity.email, organizationName: account.identity.organizationName))
         }
@@ -73,14 +81,31 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
                         identity: identity))
             }
         }
-        for login in input.webLogins {
-            result.append(.init(source: .init(role: .web, reference: login.id), identity: login.identity))
-        }
+        result += Self.webCandidates(input)
         let folders = Self.siblingConfigDirectories().map(\.path) + input.directories
         var seen: Set<String> = []
         for path in folders where seen.insert(path).inserted {
             guard let identity = ClaudeCodeLoginSlot.folderSlot(URL(fileURLWithPath: path)).identity() else { continue }
             result.append(.init(source: .init(role: .directory, reference: path), identity: identity))
+        }
+        return result
+    }
+
+    nonisolated static func webCandidates(_ input: UsageAccountDiscoveryInput) -> [UsageAccountCandidate] {
+        var result: [UsageAccountCandidate] = []
+        for login in input.webLogins {
+            result.append(.init(source: .init(role: .web, reference: login.id), identity: login.identity))
+            let tracked = input.trackedClaudeOrganizations[login.id] ?? [:]
+            for organization in tracked.keys.sorted() {
+                guard let identity = tracked[organization], identity.mergeKey != nil,
+                    identity.organizationID == organization,
+                    login.identity.accountID == nil || login.identity.accountID == identity.accountID
+                else { continue }
+                result.append(
+                    .init(
+                        source: .init(role: .web, reference: login.id, organizationID: organization), identity: identity
+                    ))
+            }
         }
         return result
     }
@@ -107,8 +132,13 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
     }
 
     func isRuntime(_ account: UsageAccount) -> Bool {
-        guard let current = currentTarget else { return false }
-        return targets(of: account).contains(current)
+        guard let current = store.activeAccount() else { return false }
+        if current.kind == .claudeCodeExternal { return account.isDefaultLogin }
+        guard account.sources.contains(where: { $0.role == .web && $0.reference == current.id }) else { return false }
+        if let selected = store.trackedOrganization(current.userSelectedPreferredOrganizationID, for: current.id) {
+            return account.identity.mergeKey == selected.mergeKey
+        }
+        return account.sources.contains(.init(role: .web, reference: current.id))
     }
 
     nonisolated static func webRecoveryReference(in account: UsageAccount, activeAccountID: String?) -> String? {
@@ -149,24 +179,62 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
         snapshot.claudeUsage.map(UsageAccountUsage.init(claude:))
     }
 
+    func availableOrganizations(for reference: String) async throws -> [UsageAccountIdentity] {
+        guard store.accounts().contains(where: { $0.id == reference && $0.isWebSession }) else {
+            throw UsageAccountFetchError.accountChanged
+        }
+        let readKey = readStoredSessionKey
+        let storedKey = await Task.detached(priority: .userInitiated) { readKey(reference) }.value
+        try Task.checkCancellation()
+        guard let key = storedKey, !key.isEmpty,
+            ClaudeAccountStore.webSessionAccountID(fingerprint: ClaudeAccountStore.fingerprint(for: key)) == reference
+        else {
+            Logger.warning("Claude web organizations: stored credential unavailable")
+            throw ClaudeOrganizationListIssue.credentialUnavailable
+        }
+        let snapshot = try await ClaudeWebAccountClient.membershipSnapshot(
+            sessionKey: key, verifiedOwner: store.verifiedWebIdentity(for: reference, sessionKey: key),
+            runner: { [session] in try await session.data(for: $0) })
+        let currentKey = await Task.detached(priority: .userInitiated) { readKey(reference) }.value
+        try Task.checkCancellation()
+        guard store.accounts().contains(where: { $0.id == reference && $0.isWebSession }),
+            currentKey == key
+        else { throw UsageAccountFetchError.accountChanged }
+        guard snapshot.accountID != nil else {
+            Logger.warning("Claude web organizations: account identifier unavailable")
+            throw ClaudeOrganizationListIssue.ownerUnavailable
+        }
+        var seen: Set<String> = []
+        return snapshot.organizations.compactMap { org in
+            seen.insert(org.id).inserted ? snapshot.identity(organizationID: org.id) : nil
+        }
+    }
+
     func fetchUsage(for account: UsageAccount, interactive: Bool) async throws -> UsageAccountFetchResult {
         if let web = account.source(.web) {
-            guard let sessionKey = KeychainManager.shared.load(for: web.reference) else {
+            guard let sessionKey = loadSessionKey(web.reference) else {
                 throw UsageAccountFetchError.loginExpired
             }
             let stored = store.accounts().first { $0.id == web.reference }
             // 메뉴바 계정일 때 고른 조직(직접 고르지 않았으면 마지막으로 쓴 조직)을 그대로 쓴다.
-            let organization = stored?.userSelectedPreferredOrganizationID ?? stored?.identity.organizationID
+            let organization =
+                web.organizationID ?? stored?.userSelectedPreferredOrganizationID ?? stored?.identity.organizationID
+            let requiredOwner =
+                web.organizationID == nil
+                ? store.trackedOrganization(stored?.userSelectedPreferredOrganizationID, for: web.reference)
+                : account.identity
             let result = try await ClaudeWebUsageFetcher.fetch(
-                sessionKey: sessionKey, organizationID: organization, session: session)
+                sessionKey: sessionKey, organizationID: organization, requiredOwner: requiredOwner,
+                verifiedSessionOwner: store.verifiedWebIdentity(for: web.reference, sessionKey: sessionKey),
+                session: session)
             let binding = UsageAccountFetchBinding(
                 account: .init(source: web, identity: result.identity),
                 credentialRevision: try UsageAccountCredentialRevision.web(
                     sessionKey: sessionKey, organizationID: organization))
             try await validateFetchBinding(binding)
             return UsageAccountFetchResult(
-                usage: UsageAccountUsage(claude: result.usage), binding: binding,
-                learnedIdentity: (web.reference, result.identity))
+                usage: UsageAccountUsage(claude: result.usage), binding: binding, displayPayload: .claude(result.usage),
+                learnedIdentity: web.organizationID == nil ? (web.reference, result.identity) : nil)
         }
         let source: UsageAccountSource
         let folder: String?
@@ -204,7 +272,7 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
             usage: UsageAccountUsage(claude: result.usage),
             binding: .init(
                 account: .init(source: source, identity: result.identity),
-                credentialRevision: result.credentialRevision))
+                credentialRevision: result.credentialRevision), displayPayload: .claude(result.usage))
     }
 
     func validateFetchBinding(_ binding: UsageAccountFetchBinding) async throws {
@@ -213,11 +281,12 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
         let revision: String
         if source.role == .web {
             guard let stored = store.accounts().first(where: { $0.id == source.reference }),
-                let sessionKey = KeychainManager.shared.load(for: source.reference)
+                let sessionKey = loadSessionKey(source.reference)
             else { throw UsageAccountFetchError.accountChanged }
             revision = try UsageAccountCredentialRevision.web(
                 sessionKey: sessionKey,
-                organizationID: stored.userSelectedPreferredOrganizationID ?? stored.identity.organizationID)
+                organizationID: source.organizationID ?? stored.userSelectedPreferredOrganizationID
+                    ?? stored.identity.organizationID)
         } else {
             let keychain = self.keychain
             let tokenOwner = self.tokenOwner
@@ -232,6 +301,10 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
                     case .credential(let credential) = await slot.currentCredential(
                         interactive: false, keychain: keychain)
                 else { throw UsageAccountFetchError.accountChanged }
+                guard !credential.isExpired else { throw UsageAccountFetchError.loginExpired }
+                if binding.credentialRevision?.hasPrefix("oauth-access:") == true {
+                    return "oauth-access:" + ClaudeAccountStore.fingerprint(for: credential.accessToken)
+                }
                 return try UsageAccountCredentialRevision.claude(credential)
             }.value
         }
@@ -322,7 +395,12 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
     }
 
     func show(_ target: String) {
-        store.setActiveAccountID(target)
+        if let separator = target.firstIndex(of: "#") {
+            store.activateTrackedOrganization(
+                String(target[target.index(after: separator)...]), for: String(target[..<separator]))
+        } else {
+            store.setActiveAccountID(target)
+        }
     }
 
     /// Claude 앱 로그인을 먼저 메뉴바에 두고, 기본 Claude Code 로그인이 다른 계정이면 한 번 묻는다.
@@ -348,7 +426,20 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
         account.sources.compactMap { source in
             switch source.role {
             case .defaultLogin: return ClaudeAccountStore.claudeCodeExternalAccountID
-            case .web: return source.reference
+            case .web:
+                // Runtime routing only. Stored session references are the existing web-<fingerprint> IDs.
+                if let organization = source.organizationID { return source.reference + "#" + organization }
+                if let organization = account.identity.organizationID,
+                    let stored = store.accounts().first(where: { $0.id == source.reference }),
+                    let preferred = stored.userSelectedPreferredOrganizationID, preferred != organization,
+                    store.trackedOrganization(organization, for: source.reference)?.mergeKey
+                        == account.identity.mergeKey,
+                    account.identity.mergeKey != nil
+                {
+                    // The store has switched, but discovery may still have the former representative row.
+                    return source.reference + "#" + organization
+                }
+                return source.reference
             case .directory: return nil
             }
         }

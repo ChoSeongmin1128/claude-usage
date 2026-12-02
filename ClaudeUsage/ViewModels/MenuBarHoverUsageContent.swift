@@ -15,6 +15,7 @@ struct MenuBarHoverUsageContent: Equatable {
         let kind: AppProviderKind
         let basis: UsageValueBasis
         let items: [Item]
+        var accountLabel: String? = nil
         var stateText: String? = nil
         var quotaNotice: String? = nil
         var serviceTone: ServiceStatusPanelContent.Tone? = nil
@@ -120,7 +121,8 @@ struct MenuBarHoverUsageContent: Equatable {
         }
         if items.isEmpty, !(settings.hover.selection == nil && presentation == nil) { return nil }
         return Provider(
-            kind: .antigravity, basis: valueBasis, items: items, stateText: state,
+            kind: .antigravity, basis: valueBasis, items: items,
+            accountLabel: presentation?.identityRail.accountLabel, stateText: state,
             quotaNotice: QuotaAvailability.detail(
                 for: lanes.compactMap { $0.quota?.status }, timeFormat: settings.display.menuBar.timeFormat))
     }
@@ -147,7 +149,7 @@ struct MenuBarHoverUsageContent: Equatable {
                 id: section.id, title: data.title, compactTitle: data.title,
                 value: data.statusText ?? (data.error?.isDefinitiveAuthFailure == true ? "확인 못 함" : "확인 전"),
                 isUnknown: true)
-        case .account, .accountPicker, .accountRow, .accountSummary: return nil
+        case .account, .accountQuotaGroup: return nil
         }
     }
 

@@ -44,6 +44,12 @@ extension APIError: LocalizedError {
             return "로그인이 만료됐거나 올바르지 않습니다"
 
         case .codexReauthRequired(let reason):
+            if reason == "selected_account_unavailable" {
+                return "메뉴바에 선택한 Codex 계정을 찾지 못했습니다. Codex 계정 설정에서 연결을 확인하거나 다른 계정을 선택하세요."
+            }
+            if reason == "selected_account_expired" {
+                return "선택한 Codex 계정의 로그인이 만료됐습니다. Codex 계정 설정에서 사용 중인 로그인 폴더를 확인하세요."
+            }
             if reason == "owner_cli_unavailable" {
                 return "Codex CLI를 찾지 못했습니다. CLI 설치와 로그인 상태를 확인하세요."
             }

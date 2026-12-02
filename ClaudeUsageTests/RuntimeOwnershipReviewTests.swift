@@ -150,14 +150,13 @@ extension RuntimeOwnershipReviewTests {
             XCTAssertEqual(snapshot.accountRowStatus(hasUsage: true), .stale)
             XCTAssertEqual(snapshot.claudeUsage?.fiveHour?.utilization, 20)
             let row = PopoverAccountRowData(
-                id: "runtime", service: .claude, name: "fixture", badges: [],
+                id: "runtime", service: .claude, name: "fixture",
                 status: snapshot.accountRowStatus(hasUsage: true),
                 usage: .init(fiveHour: .init(usedPercent: 20, resetsAt: nil)), fetchedAt: snapshot.lastUpdated,
                 isRuntime: true, basis: .used)
-            XCTAssertNotEqual(
-                MultiAccountPresentation(
-                    service: .claude, mode: .summaryRows, rows: [row], selectedIDs: []
-                ).summary.text, "모든 계정 여유 있음")
+            XCTAssertEqual(
+                OtherAccountStatusPresentation(status: row.status, fetchedAt: row.fetchedAt).stateLabel,
+                UsageStatusLabel.previousValue)
         }
     }
 }

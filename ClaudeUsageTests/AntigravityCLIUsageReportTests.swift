@@ -47,6 +47,21 @@ final class AntigravityCLIUsageReportTests: XCTestCase {
         XCTAssertTrue(summary.decodeIssues.isEmpty)
     }
 
+    func testGeminiOnlyOfficialReportShowsExactlyItsWeeklyQuota() throws {
+        let summary = try AntigravityCLIUsageReportDecoder.decode(fixture("agy-1.5.22-gemini-only.json"))
+        XCTAssertTrue(summary.decodeIssues.isEmpty)
+        XCTAssertEqual(summary.lanes.map(\.id), [.geminiWeekly])
+        let snapshot = AntigravityQuotaSnapshot(
+            identity: nil, plan: nil, lanes: summary.lanes, decodeIssues: summary.decodeIssues,
+            provenance: .init(transport: .cliUsageReport, accountIdentity: nil), fetchedAt: Date())
+        let presentation = AntigravityQuotaPresentationMapper.map(
+            snapshot: snapshot, settings: .default, now: snapshot.fetchedAt, timeZone: .current)
+        XCTAssertEqual(presentation.groups.map(\.title), ["Gemini"])
+        let lane = try XCTUnwrap(presentation.groups.first?.lanes.first)
+        XCTAssertEqual(lane.cadenceTitle, "주간")
+        XCTAssertEqual(lane.value.remainingPercentage, 62.5)
+    }
+
     // MARK: - Envelope contract
 
     func testNonSuccessStatusIsReportFailure() {

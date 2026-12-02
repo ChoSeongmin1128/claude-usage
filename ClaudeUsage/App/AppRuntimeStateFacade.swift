@@ -119,7 +119,7 @@ final class AppRuntimeStateFacade {
                     ? (currentOverage ?? state.claudeUsage?.extraUsage) : nil,
                 claudeOverageUpdatedAt: lastOverageFetchAt,
                 claudeOverageIsStale: scopedSupplementalUsage?.lastRefreshFailed ?? false,
-                consecutiveFailures: state.consecutiveFailures
+                consecutiveFailures: state.consecutiveFailures, cachedAccountObservation: state.cachedAccountObservation
             )
         case .codex:
             return RuntimeProviderSnapshot(
@@ -136,7 +136,7 @@ final class AppRuntimeStateFacade {
                 lastAttemptState: state.lastAttemptState,
                 lastSuccessfulMetadata: state.lastSuccessfulMetadata,
                 lastAttemptMetadata: state.lastAttemptMetadata,
-                consecutiveFailures: state.consecutiveFailures
+                consecutiveFailures: state.consecutiveFailures, cachedAccountObservation: state.cachedAccountObservation
             )
         case .antigravity:
             let snapshot = antigravityRuntimeSnapshot

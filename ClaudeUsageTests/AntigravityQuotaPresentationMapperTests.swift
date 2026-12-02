@@ -448,6 +448,7 @@ final class AntigravityQuotaPresentationMapperTests: XCTestCase {
         )
     }
 
+    @MainActor
     func testRuntimeStateOverloadPreservesStaleAndFailureStates() throws {
         let snapshot = makeSnapshot(
             lanes: [
@@ -495,6 +496,22 @@ final class AntigravityQuotaPresentationMapperTests: XCTestCase {
                 "조회에 실패해"
             )
         )
+
+        let runtime = AntigravityRuntimeSnapshot(
+            readiness: .ready, settings: .init(connection: .default, display: .default),
+            presentationState: staleState, quotaPresentation: staleResult, managedRuntimeAvailability: .notChecked,
+            lastAttemptAt: now, lastSuccessfulAt: snapshot.fetchedAt)
+        let model = PopoverViewModel()
+        model.antigravityRuntimeSnapshot = runtime
+        let rail = stalePresentation.identityRail
+        XCTAssertEqual(rail.accountLabel, "조회 당시 CLI 계정")
+        XCTAssertTrue(rail.accessibilityValue.contains("당시 로그인 이메일은 보고서에 포함되지 않았습니다"))
+        let compact = try XCTUnwrap(model.compactHeaderContext(for: .antigravity, settings: .shared))
+        XCTAssertEqual(compact.accountLabel, rail.accountLabel)
+        XCTAssertEqual(compact.status, .refreshFailed)
+        let hover = try XCTUnwrap(MenuBarHoverUsageContent.antigravityProvider(snapshot: runtime, basis: .remaining))
+        XCTAssertEqual(hover.accountLabel, rail.accountLabel)
+        XCTAssertEqual(hover.stateText, "이전 값")
 
         let failedState = AntigravityPresentationState.failed(
             .cliReportFailed
@@ -971,6 +988,7 @@ final class AntigravityQuotaPresentationMapperTests: XCTestCase {
             quotaPresentation: .content(presentation), managedRuntimeAvailability: .notChecked,
             lastAttemptAt: now, lastSuccessfulAt: now)
         let provider = try XCTUnwrap(MenuBarHoverUsageContent.antigravityProvider(snapshot: runtime, basis: .remaining))
+        XCTAssertEqual(provider.accountLabel, presentation.identityRail.accountLabel)
         XCTAssertEqual(provider.items.map(\.id), presentation.compact.metrics.map { $0.laneID.rawValue })
         XCTAssertEqual(provider.items.count, 1)
         let projected = AntigravityDisplayAdapter.hoverEditorSettings(

@@ -85,6 +85,11 @@ nonisolated enum WhatsNewCatalog {
         WhatsNewPage(
             version: "2.10.11", symbol: "arrow.counterclockwise.circle", title: "종류별 초기화권",
             body: "Claude와 Codex 초기화권을 종류별로 나누어 개수와 다음 만료일을 보여줍니다. 행에 마우스를 올리면 복구 범위를 확인할 수 있습니다."),
+        WhatsNewPage(
+            version: "2.11.0", symbol: "person.2", title: "조직별 사용량과 계정 설정",
+            body:
+                "Claude 조직과 Codex 워크스페이스의 사용량을 팝오버에서 한도별로 비교할 수 있습니다. 설정의 계정 화면에서 로그인을 추가하고 메뉴바에 표시할 계정을 선택하세요.",
+            action: .openSettings(.claude, section: .connection), actionTitle: "Claude 계정 설정 열기"),
     ]
 
     static func notesText(_ note: UpdateNotesQueue.Note) -> (version: String, title: String, text: String) {

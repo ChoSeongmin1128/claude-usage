@@ -186,6 +186,8 @@ nonisolated enum CatalogPopoverPresentationAdapter {
             )
         case .claudeCodeExecutableNotFound:
             return claudeExecutableNotFoundSummary()
+        case .codexReauthRequired(let reason) where reason.hasPrefix("selected_account_"):
+            return settingsFailure(title: "선택한 Codex 계정 확인 필요", message: error.localizedDescription)
         case .codexReauthRequired:
             return settingsFailure(
                 title:

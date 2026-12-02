@@ -358,6 +358,8 @@ extension SettingsView {
             notificationThresholdSection
             Divider()
             appDataResetSection
+        case .accounts:
+            accountSettingsPage
         case .display:
             commonDisplaySection
             Divider()
@@ -375,27 +377,60 @@ extension SettingsView {
         }
     }
 
-    private func serviceSettingsPage(for provider: AppProviderKind) -> some View {
+    private var accountSettingsPage: some View {
         VStack(alignment: .leading, spacing: AppDesign.Space.section) {
-            VStack(alignment: .leading, spacing: AppDesign.Space.content) {
-                switch provider {
-                case .claude: authSection
-                case .codex: codexAuthSection
-                case .antigravity: antigravityConnectionSection
+            Text("계정").font(.title2.bold())
+            ForEach(AppProviderKind.allCases, id: \.self) { provider in
+                VStack(alignment: .leading, spacing: AppDesign.Space.content) {
+                    if provider != AppProviderKind.allCases.first { Divider() }
+                    let enabled = settings.isProviderEnabled(provider)
+                    ProviderSettingsSectionHeader(provider: provider, title: provider.displayName)
+                    if !enabled {
+                        providerEnabledToggle(provider)
+                    } else {
+                        if let usageAccounts, let service = provider.runtimeService,
+                            usageAccounts.supportsMultipleAccounts(service)
+                        {
+                            UsageAccountsSection(
+                                controller: usageAccounts, service: service, onAdd: startAddingAccount,
+                                onDeleteWebLogin: { id in
+                                    if let login = claudeAccountStore.accounts().first(where: { $0.id == id }) {
+                                        deleteClaudeWebAccount(login)
+                                    }
+                                }, claudeAccounts: claudeAccounts,
+                                menuBarVisible: settings.isProviderVisibleInMenuBar(provider),
+                                onReconnectDefaultClaude: onReconnectClaudeCode,
+                                refreshMenuBarUsage: { onVerifyService?(service) })
+                        }
+                        switch provider {
+                        case .claude: claudeConnectionTools
+                        case .codex: codexConnectionTools
+                        case .antigravity: antigravityConnectionSection
+                        }
+                    }
                 }
-                if let usageAccounts, let service = provider.runtimeService,
-                    usageAccounts.supportsMultipleAccounts(service), settings.isProviderEnabled(provider)
-                {
-                    UsageAccountsSection(
-                        controller: usageAccounts, service: service, onAdd: startAddingAccount,
-                        onDeleteWebLogin: { webID in
-                            if let account = claudeAccountStore.accounts().first(where: { $0.id == webID }) {
-                                deleteClaudeWebAccount(account)
-                            }
-                        })
+                .id(SettingsSection.accounts(for: provider))
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("settings-accounts-" + provider.rawValue)
+                .task(id: settings.isProviderEnabled(provider)) {
+                    if settings.isProviderEnabled(provider) { await prepareSettingsData(for: provider) }
                 }
             }
-            .id(SettingsSection.connection)
+        }
+        .scrollTargetLayout()
+    }
+
+    private func providerEnabledToggle(_ provider: AppProviderKind) -> some View {
+        settingsToggleRow(
+            "\(provider.displayName) 사용",
+            isOn: Binding(
+                get: { settings.isProviderEnabled(provider) }, set: { settings.setProviderEnabled($0, for: provider) }))
+    }
+
+    private func serviceSettingsPage(for provider: AppProviderKind) -> some View {
+        VStack(alignment: .leading, spacing: AppDesign.Space.section) {
+            ProviderSettingsSectionHeader(provider: provider, title: provider.displayName)
+            providerEnabledToggle(provider)
             if settings.isProviderEnabled(provider) {
                 Divider()
                 providerMenuBarDisplaySection(for: provider)
@@ -422,8 +457,8 @@ extension SettingsView {
 
     private func startAddingAccount(_ method: UsageAccountAddMethod) {
         switch method {
-        case .browserImport: onImportClaudeFromBrowser?(nil)
-        case .inAppLogin: onOpenLogin?()
+        case .browserLogin, .browserImport, .inAppLogin:
+            onAddClaudeWebLogin?(method)
         case .sessionKey:
             onBeginAddingClaudeSession?()
             withAnimation(settings.motion.animation(for: .disclosure, reduceMotion: reduceMotion)) {

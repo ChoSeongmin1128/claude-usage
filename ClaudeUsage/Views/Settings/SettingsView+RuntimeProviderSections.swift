@@ -8,32 +8,18 @@ extension SettingsView {
         let managedRuntime =
             state.managedRuntimePresentation
         VStack(alignment: .leading, spacing: AppDesign.Space.content) {
-            ProviderSettingsSectionHeader(provider: .antigravity, title: "Antigravity")
             VStack(
                 alignment: .leading,
                 spacing: AppDesign.Space.content
             ) {
-                settingsToggleRow(
-                    "Antigravity 사용",
-                    isOn: Binding(
-                        get: {
-                            settings.isProviderEnabled(
-                                .antigravity
-                            )
-                        },
-                        set: {
-                            settings.setProviderEnabled(
-                                $0,
-                                for: .antigravity
-                            )
-                        }
-                    )
-                )
-
                 let badge = antigravityStatusBadge(state)
                 RuntimeProviderBadgeView(title: badge.title, tone: badge.tone)
 
                 antigravityIdentitySummary(state)
+                if state.display?.menuBar.isVisible == true {
+                    Label("메뉴바에 표시 중", systemImage: "menubar.rectangle")
+                        .font(AppDesign.Typography.caption).foregroundStyle(AppDesign.Text.secondary)
+                }
 
                 if let notice = state.notice {
                     antigravityNoticeView(notice)
@@ -52,7 +38,10 @@ extension SettingsView {
                 .controlSize(.small)
                 .disabled(state.activity.isBusy)
 
-                Text("Antigravity IDE는 아직 지원하지 않습니다.")
+                Text(
+                    "AGY CLI에 로그인한 계정 하나의 사용량을 조회합니다. 다른 계정을 보려면 터미널에서 AGY 로그인을 바꾼 뒤 새로고침하세요. Antigravity IDE는 아직 지원하지 않습니다."
+                )
+                .fixedSize(horizontal: false, vertical: true)
                     .font(AppDesign.Typography.caption)
                     .foregroundStyle(AppDesign.Text.secondary)
 

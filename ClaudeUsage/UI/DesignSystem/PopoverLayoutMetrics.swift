@@ -64,9 +64,6 @@ enum PopoverLayoutMetrics {
     static let standardSecondaryUsageRowHeight: CGFloat = 38
     static let standardCreditsRowHeight: CGFloat = 42
     static let standardAccountRowHeight: CGFloat = 58
-    static let standardOtherAccountRowHeight: CGFloat = 40
-    static let standardAccountPickerHeight: CGFloat = 26
-    static let standardAccountSummaryHeight: CGFloat = 20
     static let standardStatusRowHeight: CGFloat = 54
     static let standardGroupHeaderHeight: CGFloat = 18
     static let standardGroupHeaderSpacing: CGFloat = 5
@@ -80,6 +77,15 @@ enum PopoverLayoutMetrics {
     /// rich 패널이라 일반 status panel(88pt)에 들어가지 않는다. 88pt를 그대로
     /// 쓰면 본문이 뷰포트를 넘쳐 푸터와 겹쳐 그려진다(실측 재현).
     static let standardRichAuthPanelHeight: CGFloat = 192
+
+    static func groupHeight(_ group: AccountQuotaGroup, density: PopoverDensity) -> CGFloat {
+        let n = CGFloat(group.entries.count)
+        if density.isCompact {
+            let extras = CGFloat(group.entries.filter { $0.row.status != .current && $0.window != nil }.count)
+            return standardGroupHeaderHeight + n * compactSectionSpacing + (n + extras) * compactUsageRowHeight
+        }
+        return standardGroupHeaderHeight + n * (standardLaneSpacing + standardUsageRowHeight)
+    }
 
     static func preferredPopoverWidth(compact: Bool) -> CGFloat {
         compact ? compactPopoverWidth : standardPopoverWidth
@@ -107,18 +113,33 @@ enum PopoverLayoutMetrics {
         sections: [PopoverDisplaySection],
         rowCount: Int,
         preferredStandardBodyHeight: CGFloat? = nil,
-        richAuthPanel: Bool = false
+        richAuthPanel: Bool = false,
+        showsCompactIdentity: Bool = false
     ) -> PopoverLayoutSpec {
         let bodyInsets = density.isCompact ? compactBodyInsets : standardBodyInsets
         let sectionSpacing = density.isCompact ? compactSectionSpacing : standardSectionSpacing
         let contentBottomSpacing = density.isCompact ? compactContentBottomSpacing : 0
 
         if density.isCompact {
-            let bodyContentHeight = compactBodyContentHeight(phase: phase, rowCount: rowCount)
-            let bodyViewportHeight = compactBodyViewportHeight(phase: phase, rowCount: rowCount)
+            let identityHeight: CGFloat = showsCompactIdentity ? compactStatusRowHeight : 0
+            let bodyContentHeight: CGFloat
+            let bodyViewportHeight: CGFloat
+            if phase == .content, sections.contains(where: { $0.kind == .accountQuotaGroup }) {
+                bodyContentHeight =
+                    sections.reduce(0) { height, section in
+                        if case .accountQuotaGroup(let group) = section.payload {
+                            return height + groupHeight(group, density: .compact)
+                        }
+                        return height + compactContentHeight(rowCount: section.displayRowCount)
+                    } + CGFloat(max(0, sections.count - 1)) * compactSectionSpacing
+                bodyViewportHeight = min(bodyContentHeight, 220)
+            } else {
+                bodyContentHeight = compactBodyContentHeight(phase: phase, rowCount: rowCount)
+                bodyViewportHeight = compactBodyViewportHeight(phase: phase, rowCount: rowCount)
+            }
             let totalHeight = max(
                 compactMinimumPopoverHeight,
-                compactHeaderHeight
+                compactHeaderHeight + identityHeight
                     + bodyInsets.top
                     + bodyViewportHeight
                     + bodyInsets.bottom
@@ -133,7 +154,7 @@ enum PopoverLayoutMetrics {
                 scrollsBody: phase == .content && bodyContentHeight > bodyViewportHeight,
                 bodyInsets: bodyInsets,
                 contentBottomSpacing: contentBottomSpacing,
-                sectionSpacing: sectionSpacing
+                sectionSpacing: sectionSpacing, compactIdentityHeight: identityHeight
             )
         }
 
@@ -236,6 +257,9 @@ enum PopoverLayoutMetrics {
             )
         } else {
             heights = sections.map {
+                if case .accountQuotaGroup(let data) = $0.payload {
+                    return groupHeight(data, density: .standard)
+                }
                 let count = $0.displayRowCount
                 return CGFloat(count) * standardSectionHeight(for: $0.kind)
                     + CGFloat(count - 1) * standardLaneSpacing
@@ -314,12 +338,8 @@ enum PopoverLayoutMetrics {
             return standardAccountRowHeight
         case .status:
             return standardStatusRowHeight
-        case .accountPicker:
-            return standardAccountPickerHeight
-        case .accountRow:
-            return standardOtherAccountRowHeight
-        case .accountSummary:
-            return standardAccountSummaryHeight
+        case .accountQuotaGroup:
+            return standardGroupHeaderHeight
         }
     }
 
@@ -329,7 +349,7 @@ extension PopoverLayoutSpec {
     var bodyRegionHeight: CGFloat {
         let fixed =
             isCompact
-            ? PopoverLayoutMetrics.compactHeaderHeight
+            ? PopoverLayoutMetrics.compactHeaderHeight + compactIdentityHeight
             : PopoverLayoutMetrics.standardHeaderContainerHeight + PopoverLayoutMetrics.standardFooterContainerHeight
                 + PopoverLayoutMetrics.dividerHeight
         return max(0, size.height - fixed - designIntroductionHeight)
@@ -346,7 +366,7 @@ extension PopoverLayoutSpec {
             bodyViewportHeight: max(0, viewport.height - chromeHeight + designIntroductionHeight - visibleIntroduction),
             scrollsBody: scrollsBody,
             bodyInsets: bodyInsets, contentBottomSpacing: contentBottomSpacing, sectionSpacing: sectionSpacing,
-            designIntroductionHeight: visibleIntroduction)
+            compactIdentityHeight: compactIdentityHeight, designIntroductionHeight: visibleIntroduction)
     }
 
     func includingDesignIntroduction() -> PopoverLayoutSpec {
@@ -356,6 +376,6 @@ extension PopoverLayoutSpec {
             bodyContentHeight: bodyContentHeight, bodyViewportHeight: bodyViewportHeight,
             scrollsBody: scrollsBody, bodyInsets: bodyInsets,
             contentBottomSpacing: contentBottomSpacing, sectionSpacing: sectionSpacing,
-            designIntroductionHeight: extra)
+            compactIdentityHeight: compactIdentityHeight, designIntroductionHeight: extra)
     }
 }

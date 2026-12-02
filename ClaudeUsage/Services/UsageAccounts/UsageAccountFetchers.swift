@@ -1,8 +1,7 @@
 import CryptoKit
 import Foundation
 
-/// 메뉴바 계정이 아닌 계정의 사용량 조회. 메뉴바 계정 조회(ClaudeAPIService, CodexAPIService)의 상태와
-/// 캐시를 건드리지 않도록 따로 둔다. 토큰 갱신은 각 제품의 공식 CLI에 맡긴다.
+/// 계정별 로그인 출처를 지정해 사용량을 읽는다. 토큰 갱신은 각 제품의 공식 CLI에 맡긴다.
 
 // MARK: - Claude
 
@@ -12,17 +11,26 @@ nonisolated enum ClaudeWebUsageFetcher {
         let usage: ClaudeUsageResponse
     }
 
-    static func fetch(sessionKey: String, organizationID: String?, session: URLSession = .shared) async throws
+    static func fetch(
+        sessionKey: String, organizationID: String?, requiredOwner: UsageAccountIdentity? = nil,
+        verifiedSessionOwner: UsageAccountIdentity? = nil, session: URLSession = .shared
+    ) async throws
         -> Result
     {
         let account: ClaudeWebAccountSnapshot
         do {
-            account = try await ClaudeWebAccountClient.fetch(
-                sessionKey: sessionKey, runner: { try await session.data(for: $0) })
+            account = try await ClaudeWebAccountClient.membershipSnapshot(
+                sessionKey: sessionKey, verifiedOwner: verifiedSessionOwner, runner: { try await session.data(for: $0) }
+            )
         } catch APIError.invalidSessionKey { throw UsageAccountFetchError.loginExpired } catch APIError.rateLimited(
             let retryAfter), APIError.cloudflareBlocked(let retryAfter)
         {
             throw UsageAccountFetchError.rateLimited(retryAfter: retryAfter)
+        }
+        if let requiredOwner {
+            guard let organizationID, let identity = account.identity(organizationID: organizationID),
+                requiredOwner.mergeKey != nil, requiredOwner.mergeKey == identity.mergeKey
+            else { throw UsageAccountFetchError.unavailable }
         }
         let organizations = account.organizations
         let chosen =
@@ -158,13 +166,8 @@ nonisolated enum CodexHomeAccount {
     /// 표시용으로만 id_token의 이메일을 읽는다. 서명 확인은 하지 않는다.
     /// 같은 이메일이 여러 워크스페이스에 있으므로 워크스페이스(account_id)까지 합쳐 계정을 가린다.
     static func identity(home: URL) -> UsageAccountIdentity? {
-        guard let data = try? Data(contentsOf: authFile(in: home)),
-            let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let tokens = object["tokens"] as? [String: Any]
-        else { return nil }
-        let workspace = tokens["account_id"] as? String
-        let email = (tokens["id_token"] as? String).flatMap(JWTClaims.decode)?["email"] as? String
-        return UsageAccountIdentity(accountID: email, organizationID: workspace, email: email)
+        guard let data = try? Data(contentsOf: authFile(in: home)) else { return nil }
+        return CodexAuthJSONStore(data)?.discoveryIdentity
     }
 
     /// 폴더마다 공식 app-server로 사용량을 읽는다. 토큰 갱신도 app-server가 한다.
@@ -232,6 +235,7 @@ nonisolated enum CodexHomeAccount {
             CodexAuthManager(authJsonPath: authFile(in: home).path)
         }.value
         let snapshot = try await manager.loadSnapshot()
+        guard !snapshot.token.isExpired else { throw UsageAccountFetchError.loginExpired }
         return try UsageAccountCredentialRevision.codex(snapshot)
     }
 
@@ -243,8 +247,8 @@ nonisolated enum CodexHomeAccount {
     /// app-server 응답을 웹 사용량 응답 모양으로 옮겨 기존 해석을 그대로 쓴다.
     static func usageResponse(fromAppServer quota: [String: Any]) throws -> CodexUsageResponse {
         let limits = CodexOwnerCLI.codexRateLimits(in: quota) ?? [:]
-        func window(_ key: String) -> Any {
-            guard let value = limits[key] as? [String: Any], let used = value["usedPercent"] else { return NSNull() }
+        func window(_ raw: Any?) -> Any {
+            guard let value = raw as? [String: Any], let used = value["usedPercent"] else { return NSNull() }
             var result: [String: Any] = ["used_percent": used]
             if let duration = value["windowDurationMins"], !(duration is NSNull) {
                 guard let seconds = CodexWindowDuration.seconds(fromMinutes: duration) else {
@@ -258,8 +262,37 @@ nonisolated enum CodexHomeAccount {
         }
         var body: [String: Any] = [
             "account_id": quota["accountId"] ?? NSNull(),
-            "rate_limit": ["primary_window": window("primary"), "secondary_window": window("secondary")],
+            "rate_limit": [
+                "primary_window": window(limits["primary"]), "secondary_window": window(limits["secondary"]),
+            ]
         ]
+        if let buckets = quota["rateLimitsByLimitId"] as? [String: [String: Any]] {
+            body["additional_rate_limits"] = buckets.keys.sorted().compactMap { id -> [String: Any]? in
+                guard id != "codex", id != limits["limitId"] as? String, let bucket = buckets[id] else { return nil }
+                return [
+                    "limit_name": bucket["limitName"] as? String ?? id, "metered_feature": id,
+                    "rate_limit": [
+                        "primary_window": window(bucket["primary"]), "secondary_window": window(bucket["secondary"]),
+                    ],
+                ]
+            }
+        }
+        if let reason = limits["rateLimitReachedType"] as? String { body["rate_limit_reached_type"] = ["type": reason] }
+        var spend: [String: Any] = [:]
+        if let reached = limits["spendControlReached"] as? NSNumber, CFGetTypeID(reached) == CFBooleanGetTypeID() {
+            spend["reached"] = reached.boolValue
+        }
+        if let seat = limits["individualLimit"] as? [String: Any] {
+            var individual: [String: Any] = [:]
+            individual["limit"] = seat["limit"]
+            individual["used"] = seat["used"]
+            individual["reset_at"] = seat["resetsAt"]
+            if let remaining = CodexOwnerCLI.number(seat["remainingPercent"]), (0...100).contains(remaining) {
+                individual["used_percent"] = 100 - remaining
+            }
+            spend["individual_limit"] = individual
+        }
+        if !spend.isEmpty { body["spend_control"] = spend }
         if let plan = limits["planType"] { body["plan_type"] = plan }
         if let credits = limits["credits"] as? [String: Any] {
             body["credits"] = [

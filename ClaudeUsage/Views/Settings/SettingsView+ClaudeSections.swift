@@ -4,126 +4,41 @@ import SwiftUI
 extension SettingsView {
     // MARK: - 인증 섹션
 
-    var authSection: some View {
-        ClaudeSetupSectionShell {
-            settingsToggleRow(
-                "Claude 사용",
-                isOn: Binding(
-                    get: { settings.isProviderEnabled(.claude) },
-                    set: { settings.setProviderEnabled($0, for: .claude) }
-                )
-            )
-
-            if settings.isProviderEnabled(.claude) {
-                if shouldShowClaudeOAuthMigrationCard {
-                    ClaudeOAuthMigrationCard(
-                        state: claudeOAuthMigrationState,
-                        onMigrate: migrateLegacyClaudeOAuthCredential,
-                        onDefer: deferClaudeOAuthMigration,
-                        onReconnectClaudeCode: { onReconnectClaudeCode?() }
-                    )
+    var claudeConnectionTools: some View {
+        VStack(alignment: .leading, spacing: AppDesign.Space.row) {
+            if shouldShowClaudeOAuthMigrationCard {
+                ClaudeOAuthMigrationCard(
+                    state: claudeOAuthMigrationState,
+                    onMigrate: migrateLegacyClaudeOAuthCredential,
+                    onDefer: deferClaudeOAuthMigration,
+                    onReconnectClaudeCode: { onReconnectClaudeCode?() })
+            }
+            HStack(spacing: AppDesign.Space.row) {
+                if !claudeAccounts.contains(where: { $0.kind == .claudeCodeExternal }),
+                    !claudeOAuthMigrationState.replacesStandardClaudeCodeReconnectAction
+                {
+                    Button("Claude Code 연결") { onReconnectClaudeCode?() }
                 }
-                claudeAccountSection
-                // 계정 목록과 추가는 패널 위쪽 계정 목록 하나로 합쳤다. 여기는 사용 중 계정의 상세만 둔다.
-                if shouldShowOrganizationSection {
+                if activeClaudeAccount() != nil {
+                    Button("새로고침") { refreshClaudeUsageFromSettings() }
+                }
+            }.controlSize(.small)
+            accountMessageView
+            claudeConnectionStatusLine
+            if !claudeAccounts.isEmpty { advancedClaudeDiagnosticsSection }
+            if activeClaudeWebAccount() != nil {
+                DisclosureGroup("대표 조직 설정", isExpanded: $isOrganizationAdvancedExpanded) {
                     organizationSection
                 }
-                claudeConnectionStatusLine
-                if !claudeAccounts.isEmpty {
-                    advancedClaudeDiagnosticsSection
-                }
-                if shouldShowManualInputSection {
-                    manualSessionKeySection
-                }
+                .font(AppDesign.Typography.subheadline)
             }
+            if shouldShowManualInputSection { manualSessionKeySection }
         }
-        // 행동 결과 메시지를 toast 처럼 자동 dismiss. 사용자가 X 로 닫으면 task 가 다시 시작되며
-        // nil 상태에서는 조기 종료. 다른 메시지로 바뀌면 새 6초 카운트가 시작된다.
         .task(id: claudeAccountMessage) {
             guard claudeAccountMessage != nil else { return }
-            try? await Task.sleep(nanoseconds: 6_000_000_000)
-            if !Task.isCancelled {
-                claudeAccountMessage = nil
-            }
+            try? await Task.sleep(for: .seconds(6))
+            if !Task.isCancelled { claudeAccountMessage = nil }
         }
-    }
-
-    private var claudeAccountSection: some View {
-        claudeConnectionSummaryCard
-    }
-
-    private var claudeConnectionSummaryCard: some View {
-        VStack(alignment: .leading, spacing: AppDesign.Space.label) {
-            if let account = activeClaudeAccount() {
-                let presentation = ClaudeAccountSettingsPresentation.resolve(
-                    account: account,
-                    isActive: true,
-                    organizations: organizations,
-                    claudeCodeCredentialIssue: usageHealthSnapshot?.runtime.claudeCodeCredentialIssue
-                )
-
-                HStack(spacing: AppDesign.Space.row) {
-                    Image(systemName: presentation.systemImage)
-                        .foregroundStyle(Color.accentColor)
-                    VStack(alignment: .leading, spacing: AppDesign.Space.tight) {
-                        Text(presentation.primaryTitle)
-                            .font(AppDesign.Typography.subheadline.weight(.semibold))
-                            .lineLimit(1).truncationMode(.middle)
-                            .help(presentation.primaryTitle)
-                        Text(
-                            [presentation.sourceLabel, presentation.secondaryLine].compactMap { $0 }.joined(
-                                separator: " · ")
-                        )
-                        .font(AppDesign.Typography.caption).foregroundStyle(AppDesign.Text.secondary)
-                        .lineLimit(1)
-                    }
-                    Spacer(minLength: AppDesign.Space.row)
-                    Text(presentation.statusText)
-                        .font(AppDesign.Typography.caption)
-                        .foregroundStyle(presentation.statusTone.color)
-                    Button("새로고침") { refreshClaudeUsageFromSettings() }
-                        .buttonStyle(.bordered).controlSize(.small)
-                }
-
-                if account.kind == .webSession {
-                    Button("조직 선택") { revealOrganizationControls() }
-                        .controlSize(.small)
-                } else if !claudeOAuthMigrationState.replacesStandardClaudeCodeReconnectAction {
-                    Button("Claude Code 다시 연결") { onReconnectClaudeCode?() }
-                        .controlSize(.small)
-                        .help("터미널에서 바꾼 Claude Code 로그인을 다시 가져옵니다")
-                }
-
-                accountMessageView
-            } else {
-                sectionCardHeader(title: "Claude 계정 연결")
-
-                HStack(spacing: AppDesign.Space.row) {
-                    Button(action: { onImportClaudeFromChrome?() }) {
-                        Label("브라우저에서 가져오기", systemImage: "globe")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-
-                    Button(action: { onOpenLogin?() }) {
-                        Label("앱에서 로그인", systemImage: "person.crop.circle")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-
-                    Button("세션 키 직접 입력") {
-                        withAnimation(settings.motion.animation(for: .disclosure, reduceMotion: reduceMotion)) {
-                            isAdvancedAuthExpanded.toggle()
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                }
-
-                accountMessageView
-            }
-        }
-        .padding(AppDesign.Space.content)
-        .appPanelStyle(role: .editable)
     }
 
     private var shouldShowClaudeOAuthMigrationCard: Bool {
@@ -185,11 +100,6 @@ extension SettingsView {
         }
     }
 
-
-    private var shouldShowOrganizationSection: Bool {
-        (activeClaudeWebAccount() != nil && isOrganizationAdvancedExpanded)
-            || hasPendingOrganizationChange
-    }
 
     private var manualSessionKeySection: some View {
         DisclosureGroup(isExpanded: $isAdvancedAuthExpanded) {
@@ -400,16 +310,6 @@ extension SettingsView {
                 organizationPickerInline
             }
             organizationMessages
-        }
-    }
-
-    /// 조직 변경 섹션을 펼치고 필요 시 lazy 로드. 계정 카드 「조직 변경」 버튼에서 호출.
-    private func revealOrganizationControls() {
-        withAnimation(settings.motion.animation(for: .disclosure, reduceMotion: reduceMotion)) {
-            isOrganizationAdvancedExpanded = true
-        }
-        if organizations.isEmpty && !isLoadingOrganizations {
-            loadOrganizations(forceRefresh: false)
         }
     }
 

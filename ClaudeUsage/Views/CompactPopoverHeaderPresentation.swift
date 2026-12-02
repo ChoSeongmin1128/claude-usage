@@ -46,10 +46,10 @@ enum CompactPopoverHeaderPresentationPolicy {
     /// freshness는 숨기고, 계정 혼동을 막는 실제 식별자와 행동 가능한 상태만
     /// 상단 한 줄에 노출한다.
     static func resolve(
-        accountCount: Int, accountLabel: String?, isLoading: Bool, isAuthenticationRequired: Bool,
+        showsAccount: Bool, accountLabel: String?, isLoading: Bool, isAuthenticationRequired: Bool,
         hasRefreshError: Bool, claudeCodeCredentialIssue: ClaudeCodeCredentialIssue? = nil
     ) -> CompactPopoverHeaderContext? {
-        let accountLabel = accountCount > 1 ? accountLabel : nil
+        let accountLabel = showsAccount ? accountLabel : nil
         let status: CompactPopoverHeaderContext.Status?
         if isAuthenticationRequired {
             switch claudeCodeCredentialIssue {

@@ -36,6 +36,7 @@ nonisolated struct UsageAccountDiscoveryInput: Equatable, Sendable {
     /// 사용자가 추가한 CLI 폴더
     var directories: [String]
     var webLogins: [UsageAccountWebLogin] = []
+    var trackedClaudeOrganizations: [String: [String: UsageAccountIdentity]] = [:]
     /// 앱이 기본 로그인을 연결해 둔 적이 있는지
     var hasRegisteredDefaultLogin = false
 }
@@ -71,6 +72,7 @@ nonisolated struct UsageAccountFetchBinding: Sendable {
 nonisolated struct UsageAccountFetchResult: Sendable {
     let usage: UsageAccountUsage
     let binding: UsageAccountFetchBinding
+    var displayPayload: RuntimeProviderPayload? = nil
     /// 조회하면서 확인한 웹 로그인의 계정. 다음 발견 때 같은 계정끼리 합치는 데 쓴다.
     var learnedIdentity: (reference: String, identity: UsageAccountIdentity)?
 }
@@ -94,7 +96,7 @@ nonisolated struct UsageAccountSwitchPlan: Equatable, Sendable {
 }
 
 nonisolated enum UsageAccountAddMethod: Hashable, Sendable {
-    case browserImport, inAppLogin, sessionKey, deviceLogin, folder
+    case browserImport, browserLogin(ClaudeBrowserFamily), inAppLogin, sessionKey, deviceLogin, folder
 }
 
 /// 메뉴바에 다른 계정을 올릴 수 있는 서비스의 규칙
@@ -133,9 +135,11 @@ nonisolated extension UsageAccountUsage {
     init(codex usage: CodexUsageResponse) {
         func window(_ value: CodexUsageWindow?) -> Window? {
             value.map {
-                Window(usedPercent: $0.utilization, resetsAt: $0.resetAt.map(Date.init(timeIntervalSince1970:)))
+                Window(
+                    usedPercent: $0.utilization, resetsAt: $0.resetAt.map(Date.init(timeIntervalSince1970:)),
+                    lengthSeconds: $0.limitWindowSeconds)
             }
         }
-        self.init(fiveHour: window(usage.sessionWindow), weekly: window(usage.weeklyWindow))
+        self.init(fiveHour: window(usage.sessionWindow), weekly: window(usage.weeklyWindow), planLabel: usage.planType)
     }
 }
