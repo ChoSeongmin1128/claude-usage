@@ -247,6 +247,7 @@ struct RuntimeProviderState {
     var isLoading: Bool
     var loadingStartedAt: Date?
     var nextRefreshAllowedAt: Date?
+    var serverRetryNotBefore: Date?
     var hasAuthError: Bool
     var consecutiveFailures = 0
     var cachedAccountObservation: AccountObservationAge?
@@ -555,27 +556,35 @@ struct RuntimeProviderActivationState: Sendable {
 
 extension RuntimeProviderSnapshot {
     func quotaAvailability(now: Date = Date()) -> QuotaAvailability {
-        let isPreviousReading = StaleDataPolicy.showsPreviousValue(afterConsecutiveFailures: consecutiveFailures)
+        let isPreviousReading =
+            freshness == .stale
+            || StaleDataPolicy.showsPreviousValue(afterConsecutiveFailures: consecutiveFailures)
         let current = !isPreviousReading && !hasAuthError && hasCredential && error?.isDefinitiveAuthFailure != true
-        switch displayPayload {
+        let paid =
+            !claudeOverageIsStale
+            && claudeOverage.map { overage in
+                overage.isEnabled && !overage.outOfCredits
+                    && overage.monthlyCreditLimitCents.map { $0 > overage.usedCreditsCents } == true
+            } == true
+        return displayPayload?.quotaAvailability(isCurrent: current, claudePaidCoverage: paid, now: now) ?? .empty
+    }
+}
+
+extension RuntimeProviderPayload {
+    nonisolated func quotaAvailability(
+        isCurrent: Bool, claudePaidCoverage: Bool = false, now: Date
+    ) -> QuotaAvailability {
+        switch self {
         case .claude(let usage):
-            let paid =
-                !claudeOverageIsStale
-                && claudeOverage.map { overage in
-                    overage.isEnabled && !overage.outOfCredits
-                        && overage.monthlyCreditLimitCents.map { $0 > overage.usedCreditsCents } == true
-                } == true
             return QuotaAvailability(
-                limits: UsageLimitCatalog.claude(usage), isCurrent: current,
-                paidCoverage: paid ? .shared : nil, now: now)
+                limits: UsageLimitCatalog.claude(usage), isCurrent: isCurrent,
+                paidCoverage: claudePaidCoverage ? .shared : nil, now: now)
         case .codex(let usage):
             let paid = usage.credits.map { $0.unlimited || ($0.hasCredits && ($0.balance ?? 0) > 0) } == true
             return QuotaAvailability(
-                limits: UsageLimitCatalog.codex(usage), isCurrent: current,
+                limits: UsageLimitCatalog.codex(usage), isCurrent: isCurrent,
                 accountRestriction: usage.workspaceLimitNotice,
                 paidCoverage: paid ? .baseGroup : nil, now: now)
-        case nil:
-            return .empty
         }
     }
 }

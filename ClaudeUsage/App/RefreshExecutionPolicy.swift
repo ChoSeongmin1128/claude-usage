@@ -7,6 +7,16 @@ enum InFlightRefreshDecision {
 }
 
 enum RefreshExecutionPolicy {
+    static let inFlightStaleAfter: TimeInterval = 90
+    nonisolated static func serverRetryAfterSeconds(for error: APIError) -> Int? {
+        switch error {
+        case .rateLimited(let retryAfter), .cloudflareBlocked(let retryAfter):
+            return retryAfter
+        default:
+            return nil
+        }
+    }
+
     static func remainingBackoffSeconds(until allowedAt: Date?) -> Int? {
         guard let allowedAt else { return nil }
         let remaining = Int(ceil(allowedAt.timeIntervalSinceNow))
@@ -16,7 +26,7 @@ enum RefreshExecutionPolicy {
     static func inFlightDecision(
         isLoading: Bool,
         startedAt: Date?,
-        staleAfter: TimeInterval = 90
+        staleAfter: TimeInterval = inFlightStaleAfter
     ) -> InFlightRefreshDecision {
         guard isLoading else { return .start }
         guard let startedAt else { return .skip }
@@ -63,5 +73,60 @@ enum RefreshExecutionPolicy {
         }
 
         return (candidate, backoffSeconds)
+    }
+}
+
+nonisolated struct ServerRetryScope: Hashable, Sendable {
+    let service: PopoverService
+    let owner: String
+    let source: String
+
+    var claudeWebLoginFallback: Self? {
+        guard service == .claude, source.hasPrefix("web:") else { return nil }
+        return Self(service: .claude, owner: "", source: source)
+    }
+
+    static func claudeWeb(reference: String, organization: String?) -> Self {
+        Self(service: .claude, owner: organization ?? "", source: "web:" + reference)
+    }
+
+    static func claudeCode(source: String, identity: UsageAccountIdentity) -> Self? {
+        guard let owner = identity.mergeKey else { return nil }
+        return Self(
+            service: .claude, owner: owner, source: URL(fileURLWithPath: source).standardizedFileURL.path)
+    }
+
+    static func codex(credential: CodexCredentialSnapshot) -> Self? {
+        let email = credential.token.idToken.flatMap(JWTClaims.decode)?["email"] as? String
+        return .codex(
+            account: .init(
+                source: .init(role: .defaultLogin, reference: credential.sourceURL.deletingLastPathComponent().path),
+                identity: .init(accountID: email, organizationID: credential.token.accountID, email: email)))
+    }
+
+    static func codex(account: UsageAccountCandidate) -> Self? {
+        guard account.source.role != .web,
+            let workspace = account.identity.organizationID, !workspace.isEmpty,
+            let email = account.identity.email ?? account.identity.accountID, !email.isEmpty
+        else { return nil }
+        return .init(
+            service: .codex, owner: workspace + "|" + email.lowercased(),
+            source: URL(fileURLWithPath: account.source.reference).standardizedFileURL.path)
+    }
+}
+
+nonisolated struct ServerRetryDeadlines {
+    private var deadlines: [ServerRetryScope: Date] = [:]
+
+    mutating func record(_ seconds: Int, for scope: ServerRetryScope, now: Date = Date()) {
+        guard seconds > 0 else { return }
+        deadlines = deadlines.filter { $0.value > now }
+        let deadline = now.addingTimeInterval(TimeInterval(seconds))
+        deadlines[scope] = max(deadlines[scope] ?? deadline, deadline)
+    }
+
+    func deadline(for scope: ServerRetryScope, now: Date = Date()) -> Date? {
+        guard let deadline = deadlines[scope], deadline > now else { return nil }
+        return deadline
     }
 }

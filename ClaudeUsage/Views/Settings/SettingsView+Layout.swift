@@ -326,9 +326,12 @@ extension SettingsView {
             preparingDataReset = true
             Task {
                 defer { preparingDataReset = false }
-                guard AppDataReset.production.canPerform(),
-                    await CredentialRecoveryCoordinator.shared.prepareForReset()
-                else {
+                let reset = AppDataReset.production
+                if let target = await Task.detached(priority: .userInitiated, operation: { reset.preflight() }).value {
+                    destructiveActionError = target.preflightMessage
+                    return
+                }
+                guard await CredentialRecoveryCoordinator.shared.prepareForReset() else {
                     destructiveActionError = "로그인 보호 상태를 확인하지 못해 데이터를 보존했습니다. 잠시 후 다시 시도하세요."
                     return
                 }

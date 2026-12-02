@@ -481,16 +481,18 @@ nonisolated enum AntigravityQuotaPresentationMapper {
             selectedLanes.compactMap { lane
                 -> AntigravityCompactQuotaMetricPresentation?
                 in
-            guard let usedPercentage = lane.value.usedPercentage,
-                  let percentageText = lane.percentageText
-            else {
-                return nil
+                let unavailableReason: AntigravityQuotaUnavailableReason?
+                switch lane.value {
+                case .available: unavailableReason = nil
+                case .unavailable(.disabled): unavailableReason = .disabled
+                case .unavailable(.notReported): return nil
             }
             return AntigravityCompactQuotaMetricPresentation(
                 laneID: lane.id,
                     label: singleWeeklyIDs.contains(lane.id) ? lane.compactScopeTitle : lane.compactLabel,
-                usedPercentage: usedPercentage,
-                percentageText: percentageText,
+                    usedPercentage: lane.value.usedPercentage,
+                    percentageText: lane.percentageText,
+                    unavailableReason: unavailableReason,
                 tone: lane.tone,
                 tooltip: lane.tooltip,
                 accessibilityLabel: lane.accessibilityLabel,

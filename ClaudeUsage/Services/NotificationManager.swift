@@ -8,14 +8,40 @@ final class NotificationManager: ObservableObject {
     private var owners: [PopoverService: String] = [:]
     private var trackers: [String: Tracker] = [:]
     private let settings: AppSettings
+    @Published private(set) var permissionDenied = false
+    private var settingsObservers = Set<AnyCancellable>()
     private let deliverer: NotificationDelivering
 
     init(deliverer: NotificationDelivering = UserNotificationDeliverer(), settings: AppSettings = .shared) {
         self.deliverer = deliverer
         self.settings = settings
+        settings.$notificationsEnabled.filter { !$0 }.sink { [weak self] _ in
+            self?.trackers.removeAll()
+        }.store(in: &settingsObservers)
+        for (service, changes) in [
+            (PopoverService.claude, settings.$claudeAlertEnabled), (.codex, settings.$codexAlertEnabled),
+        ] {
+            changes.filter { !$0 }.sink { [weak self] _ in self?.clearThresholds(for: service) }
+                .store(in: &settingsObservers)
+        }
+        settings.$storedNotificationTargets.sink { [weak self] selection in
+            guard let self else { return }
+            trackers = trackers.filter { selection.isSelected($0.key, provider: $0.value.provider) }
+        }.store(in: &settingsObservers)
     }
 
-    func requestPermission() { deliverer.requestPermission() }
+    func requestPermission() async {
+        await deliverer.requestPermission()
+        await refreshPermissionStatus()
+    }
+
+    func refreshPermissionStatus() async {
+        permissionDenied = await deliverer.isPermissionDenied()
+    }
+
+    private func clearThresholds(for provider: PopoverService) {
+        trackers = trackers.filter { $0.value.provider != provider }
+    }
 
     func hasIdentifiedAccount(for provider: PopoverService) -> Bool { owners[provider] != nil }
 
@@ -52,7 +78,14 @@ final class NotificationManager: ObservableObject {
         ) { $0.legacyKey == "base" }
     }
 
+    func observeAntigravityAlertPreference(_ enabled: Bool) {
+        if !enabled { clearThresholds(for: .antigravity) }
+    }
+
     func checkAntigravityThresholds(snapshot: AntigravityRuntimeSnapshot) {
+        if let enabled = snapshot.settings?.display.notifications.isEnabled {
+            observeAntigravityAlertPreference(enabled)
+        }
         let quota: AntigravityQuotaSnapshot
         // Display-only, stale or in-flight snapshots must not emit new alerts.
         switch snapshot.presentationState {
@@ -60,7 +93,9 @@ final class NotificationManager: ObservableObject {
         case .refreshing(let previous):
             if previous == nil { updateAccountBoundary(.antigravity, accountID: nil) }
             return
-        case .stale: return
+        case .stale:
+            clearThresholds(for: .antigravity)
+            return
         default:
             updateAccountBoundary(.antigravity, accountID: nil)
             return

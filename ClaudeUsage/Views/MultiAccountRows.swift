@@ -102,7 +102,8 @@ struct AccountQuotaGroupView: View {
     @ViewBuilder
     private func meter(_ entry: AccountQuotaGroup.Entry) -> some View {
         let row = entry.row
-        let metric = row.isRuntime ? group.runtimeMetric : nil
+        let pace = row.isRuntime ? group.runtimeMetric?.pace : nil
+        let quota = group.quota(for: entry)
         let reset = entry.window?.resetsAt.flatMap(TimeFormatter.validatedResetDate)?.ISO8601Format()
         let status = OtherAccountStatusPresentation(status: row.status, fetchedAt: row.fetchedAt)
         let state = row.status == .current ? nil : (status.compactText ?? status.stateLabel)
@@ -130,7 +131,7 @@ struct AccountQuotaGroupView: View {
                         timeFormatStyle: group.timeStyle, showsResetDetail: false,
                         tooltip: [a11y, detail].joined(separator: " / "), accessibilityLabel: a11y,
                         accessibilityValue: spoken,
-                        basis: row.basis, pace: metric?.pace, quota: metric?.quota)
+                        basis: row.basis, pace: pace, quota: quota)
                 } else {
                     HStack {
                         Text(title).lineLimit(1); Spacer(); Text(absent)
@@ -147,7 +148,7 @@ struct AccountQuotaGroupView: View {
             StandardUsageRow(
                 title: title, percentage: entry.window?.usedPercent, detailText: detail.isEmpty ? nil : detail,
                 unavailableText: absent, accessibilityLabel: a11y, accessibilityValue: spoken, basis: row.basis,
-                pace: metric?.pace, quota: metric?.quota, timeFormatStyle: group.timeStyle)
+                pace: pace, quota: quota, timeFormatStyle: group.timeStyle)
         }
     }
 }

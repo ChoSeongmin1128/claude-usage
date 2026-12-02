@@ -286,14 +286,18 @@ final class MultiAccountPresentationTests: XCTestCase {
 /// 서비스 종류와 관계없는 컨트롤러 규칙을 가짜 서비스로 확인한다.
 @MainActor
 final class UsageAccountsControllerTests: XCTestCase {
-    private func controller(_ providers: [FakeAccountProvider], enabled: Set<PopoverService> = [.claude, .codex])
+    private func controller(
+        _ providers: [FakeAccountProvider], enabled: Set<PopoverService> = [.claude, .codex],
+        automatic: @escaping () -> Bool = { true }
+    )
         -> UsageAccountsController
     {
         let suiteName = "UsageAccountsControllerTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         addTeardownBlock { UserDefaults().removePersistentDomain(forName: suiteName) }
         return UsageAccountsController(
-            providers: providers, defaults: defaults, isServiceEnabled: { enabled.contains($0) })
+            providers: providers, defaults: defaults, isAutomaticRefreshEnabled: automatic,
+            isServiceEnabled: { enabled.contains($0) })
     }
 
     func testCodexMenuBarSelectionUsesWorkspaceAndDoesNotFollowAReusedDirectory() async throws {
@@ -477,6 +481,81 @@ final class UsageAccountsControllerTests: XCTestCase {
         XCTAssertFalse(sut.recordSelectedCodexFailure(failure, account: b))
     }
 
+    func testComparisonQuotasUseOwnWorkspaceBlockersAndDropThemWhenCacheExpires() async throws {
+        let provider = FakeAccountProvider(
+            service: .codex, accounts: [("live", .defaultLogin), ("blocked", .directory), ("healthy", .directory)])
+        provider.identities = [
+            "live": .init(accountID: "me", organizationID: "live"),
+            "blocked": .init(accountID: "me", organizationID: "blocked"),
+            "healthy": .init(accountID: "me", organizationID: "healthy"),
+        ]
+        let sut = controller([provider])
+        await sut.discoverAndWait()
+        let accounts = try XCTUnwrap(sut.accounts[.codex])
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let reset = now.addingTimeInterval(240)
+        let weeklyReset = now.addingTimeInterval(600)
+        for name in ["blocked", "healthy"] {
+            let account = try XCTUnwrap(accounts.first { $0.identity.organizationID == name })
+            let source = try XCTUnwrap(account.source(.directory))
+            let isBlocked = name == "blocked"
+            let usage = try JSONDecoder().decode(
+                CodexUsageResponse.self,
+                from: Data(
+                    """
+                    {
+                      "account_id": "\(name)",
+                      "plan_type": "business",
+                      "rate_limit": {
+                        "primary_window": {"used_percent": \(isBlocked ? 100 : 45), "limit_window_seconds": 604800,
+                                    "reset_at": \(Int(weeklyReset.timeIntervalSince1970))},
+                        "secondary_window": {"used_percent": 18, "limit_window_seconds": 18000,
+                                      "reset_at": \(Int(reset.timeIntervalSince1970))}
+                      },
+                      "rate_limit_reached_type": {"type": "\(isBlocked ? "workspace_member_credits_depleted" : "")"}
+                    }
+                    """.utf8))
+            sut.rememberRuntimeUsage(
+                .init(codex: usage), account: .init(source: source, identity: account.identity), for: .codex,
+                now: now, payload: .codex(usage))
+        }
+
+        let runtime = RuntimeProviderSnapshot(
+            service: .codex, credentialState: .usable, isDetected: true, canAttemptRefresh: true, hasAuthError: false)
+        func comparison(at date: Date) -> MultiAccountPresentation {
+            sut.comparisonPresentation(provider: provider, runtime: runtime, basis: .remaining, now: date)
+        }
+        let active = comparison(at: now)
+        XCTAssertEqual(active.rows.compactMap(\.comparisonExpiresAt), [reset, reset])
+        for itemID in ["codexPrimary", "codexSecondary"] {
+            let section = try XCTUnwrap(active.sections(for: itemID, runtimeSections: [], timeStyle: .h24).first)
+            guard case .accountQuotaGroup(let group) = section.payload else { return XCTFail("Expected quota group") }
+            let blocked = try XCTUnwrap(group.entries.first { $0.row.quotaAvailability.accountRestriction != nil })
+            XCTAssertFalse(blocked.row.isRuntime)
+            XCTAssertEqual(blocked.window?.usedPercent, group.weekly ? 100 : 18)
+            let quota = try XCTUnwrap(group.quota(for: blocked))
+            XCTAssertEqual(quota.isExhausted, group.weekly)
+            XCTAssertTrue(quota.status.blockers.contains { $0.limitID == nil })
+            XCTAssertTrue(quota.status.blockers.contains { $0.periodSeconds == UsageWindowLength.weekly })
+            for other in group.entries where other.id != blocked.id {
+                XCTAssertNil(group.quota(for: other))
+            }
+        }
+
+        let expired = comparison(at: reset)
+        XCTAssertEqual(expired.rows.filter { $0.status == .stale }.count, 2)
+        XCTAssertTrue(expired.rows.filter { $0.status == .stale }.allSatisfy { $0.usage != nil })
+        XCTAssertTrue(expired.rows.allSatisfy { $0.quota(weekly: true) == nil && $0.quota(weekly: false) == nil })
+    }
+
+    func testAccountObservationAgeExpiresWithoutAResetTimestamp() {
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let state = UsageAccountState(
+            usage: .init(fiveHour: .init(usedPercent: 10, resetsAt: nil)), fetchedAt: now)
+        XCTAssertFalse(state.isExpired(at: now.addingTimeInterval(299), maxAge: 300))
+        XCTAssertTrue(state.isExpired(at: now.addingTimeInterval(300), maxAge: 300))
+    }
+
     func testGroupedQuotasKeepTwoLoginsAndThreeWorkspacesInPlaceAcrossDisplaySelections() async throws {
         let provider = FakeAccountProvider(
             service: .codex,
@@ -575,6 +654,113 @@ final class UsageAccountsControllerTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(200))
 
         XCTAssertEqual(codex.fetches.count, 1)
+    }
+
+    func testAutomaticRefreshOffStillAllowsSingleExplicitAccountRecheck() async throws {
+        let codex = FakeAccountProvider(
+            service: .codex, accounts: [("live", .defaultLogin), ("first", .directory), ("second", .directory)])
+        var automatic = true
+        let sut = controller([codex], automatic: { automatic })
+        await sut.discoverAndWait()
+        sut.setMultiAccountEnabled(true, for: .codex)
+        try await waitUntil { codex.fetches.count == 2 }
+        codex.fetches.removeAll()
+        automatic = false
+        codex.accountRoles.append(("third", .directory))
+        await sut.discoverAndWait()
+        let first = try XCTUnwrap(sut.accounts[.codex]?.first { $0.sources.contains { $0.reference == "first" } })
+        sut.refreshIfNeeded()
+        sut.refresh(soon: first)
+        try await waitUntil { !codex.fetches.isEmpty }
+        XCTAssertEqual(codex.fetches, ["first"])
+
+        automatic = true
+        sut.refreshIfNeeded()
+        try await waitUntil { codex.fetches.count == 2 }
+        XCTAssertEqual(codex.fetches, ["first", "third"])
+    }
+
+    func testClaudeWebRetryAfterFollowsAnOrganizationBetweenComparisonAndMenuBar() async throws {
+        let claude = FakeAccountProvider(
+            service: .claude, accounts: [("live", .defaultLogin), ("web-a", .web), ("web-b", .web)])
+        claude.identities = [
+            "web-a": .init(accountID: "owner", organizationID: "A"),
+            "web-b": .init(accountID: "owner", organizationID: "B"),
+        ]
+        claude.failure = ClaudeWebUsageRateLimit(retryAfter: 120, organizationID: "A")
+        let sut = controller([claude])
+        await sut.discoverAndWait()
+        let a = try XCTUnwrap(sut.accounts[.claude]?.first { $0.identity.organizationID == "A" })
+        let b = try XCTUnwrap(sut.accounts[.claude]?.first { $0.identity.organizationID == "B" })
+        let scopeA = ServerRetryScope.claudeWeb(reference: "web-a", organization: "A")
+        let scopeB = ServerRetryScope.claudeWeb(reference: "web-b", organization: "B")
+
+        // A comparison response can delay the same binding on the menu bar.
+        sut.setArchived(true, b)
+        sut.setMultiAccountEnabled(true, for: .claude)
+        try await waitUntil { sut.states[a.id]?.consecutiveFailures == 1 }
+        XCTAssertNotNil(sut.serverRetryDeadline(for: scopeA))
+        XCTAssertNil(sut.serverRetryDeadline(for: .claudeWeb(reference: "web-a", organization: "B")))
+        XCTAssertNil(sut.serverRetryDeadline(for: scopeB))
+
+        // A menu bar response can delay the same binding once it becomes a comparison row.
+        sut.recordServerRetry(120, for: scopeB)
+        sut.setArchived(false, b)
+        sut.refreshIfNeeded(force: true)
+        let wait = ContinuousClock.now.advanced(by: .milliseconds(50))
+        try await Task.sleep(until: wait, clock: .continuous)
+        XCTAssertEqual(claude.fetches, ["web-a"])
+
+        sut.recordServerRetry(180, for: .claudeWeb(reference: "web-a", organization: nil))
+        XCTAssertNotNil(sut.serverRetryDeadline(for: .claudeWeb(reference: "web-a", organization: "B")))
+        XCTAssertNil(sut.serverRetryDeadline(for: .claudeWeb(reference: "another-login", organization: "A")))
+    }
+
+    func testRetryAfterBlocksBulkPermissionAndSingleAccountRecheck() async throws {
+        let codex = FakeAccountProvider(service: .codex, accounts: [("live", .defaultLogin), ("first", .directory)])
+        codex.failure = UsageAccountFetchError.rateLimited(retryAfter: 300)
+        let sut = controller([codex])
+        await sut.discoverAndWait()
+        let first = try XCTUnwrap(sut.accounts[.codex]?.first { !$0.isDefaultLogin })
+        sut.setMultiAccountEnabled(true, for: .codex)
+        try await waitUntil { sut.states[first.id]?.consecutiveFailures == 1 }
+
+        sut.refreshIfNeeded(force: true)
+        sut.grantPermission(for: first)
+        sut.refresh(soon: first)
+
+        codex.failure = nil
+        codex.accountRoles.append(("second", .directory))
+        await sut.discoverAndWait()
+        let second = try XCTUnwrap(sut.accounts[.codex]?.first { $0.sources.contains { $0.reference == "second" } })
+        sut.refresh(soon: second)
+        try await waitUntil { sut.states[second.id]?.fetchedAt != nil }
+        XCTAssertEqual(codex.fetches, ["first", "second"])
+    }
+
+    func testStopCancelsTheRunningBatchAndAllQueuedRefreshes() async throws {
+        let codex = FakeAccountProvider(
+            service: .codex, accounts: [("live", .defaultLogin), ("first", .directory), ("second", .directory)])
+        let gate = ReplacementFetchGate()
+        var cancelled = false
+        codex.beforeFetch = { _ in
+            await gate.wait()
+            cancelled = Task.isCancelled
+        }
+        let sut = controller([codex])
+        await sut.discoverAndWait()
+        sut.setMultiAccountEnabled(true, for: .codex)
+        try await waitUntil { codex.fetches.count == 1 }
+        codex.accountRoles.append(("third", .directory))
+        await sut.discoverAndWait()
+        let third = try XCTUnwrap(sut.accounts[.codex]?.first { $0.sources.contains { $0.reference == "third" } })
+        sut.refresh(soon: third)
+        sut.stop()
+        await gate.release()
+        try await waitUntil { cancelled }
+
+        XCTAssertEqual(codex.fetches.count, 1)
+        XCTAssertTrue(sut.states.values.allSatisfy { $0.fetchedAt == nil })
     }
 
     func testNonRuntimeWebReplacementRefreshesNewReferenceWithoutWaitingForTimer() async throws {

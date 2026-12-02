@@ -3,6 +3,32 @@ import XCTest
 
 @MainActor
 final class LimitSettingsTableTests: XCTestCase {
+    func testMissingSelectedNotificationRemainsRemovableAcrossRelaunchWithoutDuplicateMenuBarRows() throws {
+        let usage = ClaudeUsageResponse(
+            fiveHour: nil, sevenDay: nil,
+            scopedLimits: [.init(kind: "weekly_scoped", percent: 5, modelID: "fable", modelName: "Fable")])
+        let limit = try XCTUnwrap(UsageLimitCatalog.claude(usage).first)
+        var prefs = NotificationTargetPreferences()
+        prefs.setSelected(true, limit: limit)
+        for inventory in [[limit], []] {
+            let selection = try XCTUnwrap(prefs.providers["claude"]?.selectedIDs)
+            let missing = LimitSettingsTable.includingMissingNotificationTargets(
+                [], service: .claude, selectedIDs: selection, inventory: inventory)
+            XCTAssertEqual(missing.count, 1)
+            let target = try XCTUnwrap(missing.first?.notificationLimit)
+            XCTAssertFalse(target.canNotify)
+            XCTAssertEqual(target.id, limit.id)
+            let existing = LimitSettingsRow(id: limit.id, title: "Fable", quotaID: limit.id)
+            let merged = LimitSettingsTable.includingMissingNotificationTargets(
+                [existing], service: .claude, selectedIDs: selection, inventory: inventory)
+            XCTAssertEqual(merged.count, 1)
+            XCTAssertEqual(merged.first?.notificationLimit, target)
+            var edited = prefs
+            edited.setSelected(false, limit: target)
+            XCTAssertFalse(edited.isSelected(limit.id, provider: .claude))
+        }
+    }
+
     func testClaudeRowsJoinPopoverItemsAndNotificationLimits() {
         let usage = ClaudeUsageResponse(
             fiveHour: .init(utilization: 10, resetsAt: nil),

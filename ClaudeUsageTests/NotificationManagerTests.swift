@@ -26,6 +26,35 @@ final class NotificationManagerTests: XCTestCase {
         try await super.tearDown()
     }
 
+    func testReenabledSettingsAndTargetsStartFromNextMeasuredValue() throws {
+        let settings = AppSettings.shared
+        checkClaude(percentage: 89, resetAt: nil)
+        let limit = try XCTUnwrap(manager.inventories[.claude]?.first)
+        for toggle in [
+            { settings.notificationsEnabled = $0 },
+            { settings.claudeAlertEnabled = $0 },
+            { _ = settings.setNotificationSelected($0, limit: limit) },
+        ] as [(Bool) -> Void] {
+            checkClaude(percentage: 89, resetAt: nil)
+            toggle(false)
+            toggle(true)
+            checkClaude(percentage: 91, resetAt: nil)
+            XCTAssertTrue(deliverer.delivered.isEmpty)
+        }
+        checkClaude(percentage: 96, resetAt: nil)
+        XCTAssertEqual(deliverer.delivered.count, 1)
+    }
+
+    func testSystemPermissionDenialAndLaterApprovalAreReflectedSeparatelyFromPreference() async {
+        deliverer.denied = true
+        await manager.requestPermission()
+        XCTAssertTrue(manager.permissionDenied)
+        XCTAssertTrue(AppSettings.shared.notificationsEnabled)
+        deliverer.denied = false
+        await manager.refreshPermissionStatus()
+        XCTAssertFalse(manager.permissionDenied)
+    }
+
     func testChangingDisplayBasisDoesNotMoveThresholdsOrResendAlerts() {
         checkClaude(percentage: 89, resetAt: nil)
         checkClaude(percentage: 91, resetAt: nil)
@@ -151,6 +180,22 @@ final class NotificationManagerTests: XCTestCase {
         setCodexAccount(nil)
         setCodexAccount("account-b")
         checkCodex(percentage: 96, resetAt: nil)
+        XCTAssertEqual(deliverer.delivered.count, 1)
+    }
+
+    func testAntigravityMutingBetweenReportsResetsOnlyItsThresholds() {
+        func sample(_ used: Double) {
+            manager.checkAntigravityThresholds(
+                snapshot: makeAntigravitySnapshot(lanes: [
+                    makeAntigravityLane(id: .geminiFiveHour, scope: .gemini, cadence: .fiveHour, usedPercentage: used)
+                ]))
+        }
+        sample(89)
+        manager.observeAntigravityAlertPreference(false)
+        manager.observeAntigravityAlertPreference(true)
+        sample(91)
+        XCTAssertTrue(deliverer.delivered.isEmpty)
+        sample(96)
         XCTAssertEqual(deliverer.delivered.count, 1)
     }
 
@@ -714,7 +759,9 @@ final class NotificationManagerTests: XCTestCase {
 private final class MockNotificationDeliverer: NotificationDelivering {
     private(set) var delivered: [(title: String, body: String)] = []
 
-    func requestPermission() {}
+    var denied = false
+    func requestPermission() async {}
+    func isPermissionDenied() async -> Bool { denied }
 
     func deliver(title: String, body: String) {
         delivered.append((title: title, body: body))

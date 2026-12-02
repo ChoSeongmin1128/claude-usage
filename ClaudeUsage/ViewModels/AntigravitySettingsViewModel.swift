@@ -173,15 +173,18 @@ final class AntigravitySettingsViewModel:
 
     private let runtimeController:
         any AntigravitySettingsRuntimeControlling
+    private let requestRefresh: (() async -> AntigravityRuntimeSnapshot?)?
     private let displayCommands:
         AntigravityDisplaySettingsCommandAdapter
     private var observationTask:
         Task<Void, Never>?
     init(
         runtimeController:
-            any AntigravitySettingsRuntimeControlling
+            any AntigravitySettingsRuntimeControlling,
+        requestRefresh: (() async -> AntigravityRuntimeSnapshot?)? = nil
     ) {
         self.runtimeController = runtimeController
+        self.requestRefresh = requestRefresh
         self.displayCommands =
             AntigravityDisplaySettingsCommandAdapter(
                 runtime: runtimeController
@@ -192,7 +195,7 @@ final class AntigravitySettingsViewModel:
         guard begin(.loading) else { return }
         startObservationIfNeeded()
         let snapshot = await runtimeController.bootstrap(
-            performInitialRefresh: true
+            performInitialRefresh: requestRefresh == nil
         )
         if apply(snapshot) {
             state.notice = AntigravitySettingsNoticePresenter.notice(for: snapshot)
@@ -208,14 +211,17 @@ final class AntigravitySettingsViewModel:
     @discardableResult
     func refresh() async -> Bool {
         guard begin(.loading) else { return false }
-        let snapshot = await runtimeController.refresh(
-            trigger: .manual
-        )
-        if apply(snapshot) {
+        let snapshot: AntigravityRuntimeSnapshot?
+        if let requestRefresh {
+            snapshot = await requestRefresh()
+        } else {
+            snapshot = await runtimeController.refresh(trigger: .manual)
+        }
+        if let snapshot, apply(snapshot) {
             state.notice = AntigravitySettingsNoticePresenter.notice(for: snapshot)
         }
         state.activity = .idle
-        return true
+        return snapshot != nil
     }
 
     @discardableResult

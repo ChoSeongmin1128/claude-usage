@@ -9,6 +9,7 @@ nonisolated struct CodexUsageSnapshot: Sendable {
 nonisolated struct CodexUsageFailure: Error, Sendable, CustomStringConvertible {
     let error: APIError
     let generation: UUID
+    var serverRetryScope: ServerRetryScope? = nil
     var description: String { "Codex usage request failed" }
 }
 
@@ -264,8 +265,13 @@ actor CodexAPIService {
         } catch let error as CodexCredentialError {
             throw error
         } catch {
-            try await authManager.validate(credential)
             let apiError = (error as? APIError) ?? .networkError("codex_request_failed")
+            if let seconds = RefreshExecutionPolicy.serverRetryAfterSeconds(for: apiError), seconds > 0 {
+                throw CodexUsageFailure(
+                    error: apiError, generation: credential.generation, serverRetryScope: .codex(credential: credential)
+                )
+            }
+            try await authManager.validate(credential)
             throw CodexUsageFailure(error: apiError, generation: credential.generation)
         }
     }

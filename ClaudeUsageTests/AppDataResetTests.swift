@@ -32,7 +32,7 @@ final class AppDataResetTests: XCTestCase {
         ].map { library.appendingPathComponent($0, isDirectory: true) }
         try createAll(untouched)
 
-        reset.perform(AppDataResetPlan(keepsClaudeCodeTokenCopy: false))
+        XCTAssertEqual(reset.perform(AppDataResetPlan(keepsClaudeCodeTokenCopy: false)), .completed)
 
         for location in reset.storageLocations {
             if location == reset.applicationSupportDirectory {
@@ -47,7 +47,7 @@ final class AppDataResetTests: XCTestCase {
         }
         XCTAssertEqual(Set(keychain.deleted.map(\.account)), Set(keychain.accounts))
         XCTAssertEqual(Set(keychain.deleted.map(\.service)), [Self.bundleIdentifier])
-        XCTAssertEqual(recorder.events, ["login-item", "notifications", "defaults:\(Self.bundleIdentifier)"])
+        XCTAssertEqual(recorder.events, ["login-item", "defaults:\(Self.bundleIdentifier)", "notifications"])
     }
 
     func testResetKeepsTheClaudeCodeTokenCopyWhenThePlanSaysSo() {
@@ -56,7 +56,7 @@ final class AppDataResetTests: XCTestCase {
         ])
         let reset = makeReset(keychain: keychain, recorder: SystemRecorder())
 
-        reset.perform(AppDataResetPlan(keepsClaudeCodeTokenCopy: true))
+        XCTAssertEqual(reset.perform(AppDataResetPlan(keepsClaudeCodeTokenCopy: true)), .completed)
 
         XCTAssertEqual(keychain.deleted.map(\.account), ["claude-session-key.account"])
     }
@@ -98,7 +98,7 @@ final class AppDataResetTests: XCTestCase {
         let lockURL = reset.applicationSupportDirectory.appendingPathComponent(AppSingleInstanceGuard.lockFileName)
         let before = try FileManager.default.attributesOfItem(atPath: lockURL.path)[.systemFileNumber] as? NSNumber
 
-        XCTAssertTrue(reset.perform(AppDataResetPlan(keepsClaudeCodeTokenCopy: false)))
+        XCTAssertEqual(reset.perform(AppDataResetPlan(keepsClaudeCodeTokenCopy: false)), .completed)
 
         let after = try FileManager.default.attributesOfItem(atPath: lockURL.path)[.systemFileNumber] as? NSNumber
         XCTAssertNotNil(before)
@@ -127,21 +127,142 @@ final class AppDataResetTests: XCTestCase {
             withIntermediateDirectories: true)
         try FileManager.default.createSymbolicLink(at: reset.applicationSupportDirectory, withDestinationURL: foreign)
 
-        XCTAssertFalse(reset.canPerform())
-        XCTAssertFalse(reset.perform(AppDataResetPlan(keepsClaudeCodeTokenCopy: false)))
+        XCTAssertEqual(reset.preflight(), .files)
+        XCTAssertEqual(reset.perform(AppDataResetPlan(keepsClaudeCodeTokenCopy: false)), .blocked(.files))
         XCTAssertEqual(try String(contentsOf: preserved, encoding: .utf8), "keep")
         XCTAssertEqual(keychain.deleted, [])
         XCTAssertEqual(recorder.events, [])
     }
 
-    private func makeReset(keychain: KeychainStub, recorder: SystemRecorder) -> AppDataReset {
+    func testDiagnosticsLogDrainsAndCannotRecreateFilesAfterReset() async throws {
+        let keychain = KeychainStub(accounts: [])
+        let reset = makeReset(keychain: keychain, recorder: SystemRecorder())
+        let logDirectory = reset.storageLocations[1]
+        let writer = StatusItemDiagnosticsLog.Writer(directory: logDirectory)
+        writer.record("before reset\n")
+        await writer.sealWrites()
+        XCTAssertEqual(try String(contentsOf: writer.fileURL, encoding: .utf8), "before reset\n")
+
+        XCTAssertEqual(reset.perform(AppDataResetPlan(keepsClaudeCodeTokenCopy: false)), .completed)
+        writer.record("late callback\n")
+        await writer.sealWrites()
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: logDirectory.path))
+    }
+
+    func testReadOnlyDirectoryBlocksResetBeforeAnyMutation() throws {
+        let keychain = KeychainStub(accounts: ["fixture"])
+        let recorder = SystemRecorder()
+        let reset = makeReset(keychain: keychain, recorder: recorder)
+        try createAll(reset.storageLocations)
+        let folder = reset.applicationSupportDirectory.appendingPathComponent("restricted", isDirectory: true)
+        try createAll([folder])
+        let manager = FileManager.default
+        try manager.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        defer { try? manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+
+        XCTAssertEqual(reset.preflight(), .files)
+        XCTAssertEqual(reset.perform(AppDataResetPlan(keepsClaudeCodeTokenCopy: false)), .blocked(.files))
+        XCTAssertTrue(manager.fileExists(atPath: folder.appendingPathComponent("item").path))
+        XCTAssertTrue(manager.fileExists(atPath: reset.storageLocations[1].path))
+        XCTAssertEqual(keychain.deleted, [])
+        XCTAssertEqual(recorder.events, [])
+    }
+
+    func testKeychainInventoryFailurePreservesTheOtherStores() throws {
+        let recorder = SystemRecorder()
+        let reset = makeReset(
+            keychain: KeychainStub(accounts: ["fixture"]), recorder: recorder,
+            accountsError: .keychain)
+        try createAll(reset.storageLocations)
+
+        XCTAssertEqual(reset.preflight(), .keychain)
+        XCTAssertEqual(reset.perform(AppDataResetPlan(keepsClaudeCodeTokenCopy: false)), .blocked(.keychain))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: reset.storageLocations[1].path))
+        XCTAssertEqual(recorder.events, [])
+    }
+
+    func testLoginItemFailureStopsBeforeDeletingFilesOrCredentials() throws {
+        let keychain = KeychainStub(accounts: ["fixture"])
+        let recorder = SystemRecorder()
+        let reset = makeReset(keychain: keychain, recorder: recorder, loginItemError: .loginItem)
+        try createAll(reset.storageLocations)
+
+        XCTAssertEqual(reset.preflight(), nil)
+        XCTAssertEqual(
+            reset.perform(AppDataResetPlan(keepsClaudeCodeTokenCopy: false)),
+            .incomplete(completed: [], failed: .loginItem))
+        XCTAssertEqual(keychain.deleted, [])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: reset.storageLocations[1].path))
+        XCTAssertEqual(recorder.events, ["login-item"])
+    }
+
+    func testKeychainDeletionFailureReportsPartialProgressAndCanRetry() throws {
+        let keychain = KeychainStub(accounts: ["first", "second"])
+        let recorder = SystemRecorder()
+        let plan = AppDataResetPlan(keepsClaudeCodeTokenCopy: false)
+        let reset = makeReset(keychain: keychain, recorder: recorder, failingAccount: "second")
+        try createAll(reset.storageLocations)
+
+        XCTAssertEqual(reset.perform(plan), .incomplete(completed: [.loginItem], failed: .keychain))
+        XCTAssertEqual(keychain.deleted.map(\.account), ["first"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: reset.storageLocations[1].path))
+        XCTAssertEqual(recorder.events, ["login-item"])
+
+        let retry = makeReset(keychain: keychain, recorder: recorder, loginItemStatus: .notRegistered)
+        XCTAssertEqual(retry.perform(plan), .completed)
+        XCTAssertEqual(keychain.deleted.map(\.account), ["first", "second"])
+        XCTAssertEqual(recorder.events, ["login-item", "defaults:\(Self.bundleIdentifier)", "notifications"])
+    }
+
+    func testFileRemovalFailurePreservesSettingsAndCanRetry() throws {
+        let keychain = KeychainStub(accounts: ["fixture"])
+        let recorder = SystemRecorder()
+        let plan = AppDataResetPlan(keepsClaudeCodeTokenCopy: false)
+        var reset = makeReset(keychain: keychain, recorder: recorder)
+        try createAll(reset.storageLocations)
+        let failedLocation = reset.storageLocations[1]
+        reset.removeFile = { location in
+            guard location != failedLocation else { throw CocoaError(.fileWriteNoPermission) }
+            try FileManager.default.removeItem(at: location)
+        }
+
+        let result = reset.perform(plan)
+        XCTAssertEqual(result, .incomplete(completed: [.loginItem, .keychain], failed: .files))
+        XCTAssertTrue(try XCTUnwrap(result.failureMessage).contains(AppDataResetTarget.files.rawValue))
+        XCTAssertTrue(try XCTUnwrap(result.failureMessage).contains(AppDataResetTarget.keychain.rawValue))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: failedLocation.path))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: reset.applicationSupportDirectory.path), [])
+        XCTAssertEqual(recorder.events, ["login-item"])
+
+        let retry = makeReset(keychain: keychain, recorder: recorder, loginItemStatus: .notRegistered)
+        XCTAssertEqual(retry.perform(plan), .completed)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: failedLocation.path))
+        XCTAssertEqual(recorder.events, ["login-item", "defaults:\(Self.bundleIdentifier)", "notifications"])
+    }
+
+    private func makeReset(
+        keychain: KeychainStub, recorder: SystemRecorder,
+        accountsError: AppDataResetTarget? = nil, failingAccount: String? = nil,
+        loginItemStatus: LoginItemStatus = .enabled, loginItemError: AppDataResetTarget? = nil
+    ) -> AppDataReset {
         AppDataReset(
             bundleIdentifier: Self.bundleIdentifier,
             directoryName: Self.directoryName,
             libraryDirectory: library,
-            keychainAccounts: { service in service == Self.bundleIdentifier ? keychain.accounts : [] },
-            deleteKeychainItem: { service, account in keychain.delete(service: service, account: account) },
-            unregisterLoginItem: { recorder.record("login-item") },
+            keychainAccounts: { service in
+                if let accountsError { throw accountsError }
+                return service == Self.bundleIdentifier ? keychain.remainingAccounts : []
+            },
+            deleteKeychainItem: { service, account in
+                guard account != failingAccount else { throw AppDataResetTarget.keychain }
+                keychain.delete(service: service, account: account)
+            },
+            loginItemStatus: { loginItemStatus },
+            unregisterLoginItem: {
+                recorder.record("login-item")
+                if let loginItemError { throw loginItemError }
+            },
             removeNotifications: { recorder.record("notifications") },
             removeDefaults: { domain in recorder.record("defaults:\(domain)") }
         )
@@ -197,6 +318,10 @@ private final class KeychainStub: @unchecked Sendable {
     }
 
     var deleted: [Item] { lock.withLock { deletedItems } }
+
+    var remainingAccounts: [String] {
+        lock.withLock { accounts.filter { account in !deletedItems.contains { $0.account == account } } }
+    }
 
     func delete(service: String, account: String) {
         lock.withLock { deletedItems.append(Item(service: service, account: account)) }

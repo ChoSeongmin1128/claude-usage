@@ -468,6 +468,26 @@ extension UpdateServiceTests {
 
 @MainActor
 final class UpdatePanelAutomaticCheckTests: XCTestCase {
+    func testTimeoutWithoutDelegateCallbackAllowsRetryAndPreservesNewerDownloadState() async throws {
+        let engine = SuspendedCheckUpdateEngine()
+        engine.result = .error("확인 시간 초과")
+        let state = try makeState(engine: engine)
+        let first = try XCTUnwrap(state.checkWhenPanelShown())
+        try await waitForChecks(engine) { engine.checkCount == 1 }
+        state.beginChecking()
+        engine.resumeChecks()
+        await first.value
+        XCTAssertEqual(state.phase, .error(message: "확인 시간 초과"))
+        XCTAssertTrue(state.canCheckNow)
+
+        let retry = try XCTUnwrap(state.checkWhenPanelShown())
+        try await waitForChecks(engine) { engine.checkCount == 2 }
+        state.markDownloading(.init(version: "2", downloadURL: URL(fileURLWithPath: "/fixture"), releaseNotes: ""))
+        engine.resumeChecks()
+        await retry.value
+        XCTAssertEqual(state.phase, .downloading(version: "2"))
+    }
+
     func testShowingPanelStartsOneQuietCheckAndSkipsWhileItRuns() async throws {
         let engine = SuspendedCheckUpdateEngine()
         let state = try makeState(engine: engine)
@@ -533,6 +553,7 @@ final class UpdatePanelAutomaticCheckTests: XCTestCase {
 
 /// 대화형 확인을 지원하는 엔진이라 자동 확인이 대화형 경로로 새면 interactiveCheckCount에 남는다.
 private final class SuspendedCheckUpdateEngine: AppUpdateEngine {
+    var result: UpdateCheckResult = .upToDate(message: nil)
     private(set) var checkCount = 0
     private(set) var interactiveCheckCount = 0
     private var pending: [CheckedContinuation<Void, Never>] = []
@@ -548,7 +569,7 @@ private final class SuspendedCheckUpdateEngine: AppUpdateEngine {
     func checkForUpdates() async -> UpdateCheckResult {
         checkCount += 1
         await withCheckedContinuation { pending.append($0) }
-        return .upToDate(message: nil)
+        return result
     }
 
     func latestDownloadURL() async -> URL { URL(string: "https://example.com/ClaudeUsage.zip")! }

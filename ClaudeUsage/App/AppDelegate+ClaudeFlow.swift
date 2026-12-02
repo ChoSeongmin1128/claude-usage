@@ -61,7 +61,17 @@ extension AppDelegate {
     ) -> SettingsView {
         SettingsView(
             claudeAPIService: apiService,
-            antigravitySettings: AntigravitySettingsViewModel(runtimeController: antigravityRuntimeController),
+            antigravitySettings: AntigravitySettingsViewModel(
+                runtimeController: antigravityRuntimeController,
+                requestRefresh: { [weak self] in
+                    guard let self, !Task.isCancelled, !self.isTerminating,
+                        AppSettings.shared.isProviderEnabled(.antigravity)
+                    else { return nil }
+                    self.refreshAntigravityUsage(force: true)
+                    await self.antigravityRefreshTask?.value
+                    guard !Task.isCancelled, AppSettings.shared.isProviderEnabled(.antigravity) else { return nil }
+                    return await antigravityRuntimeController.snapshot()
+                }),
             onOpenLogin: { [weak self] in
                 if AppSettings.shared.settingsLastTab != SettingsProviderPanel.welcome.rawValue {
                     self?.settingsWindowCoordinator.close()

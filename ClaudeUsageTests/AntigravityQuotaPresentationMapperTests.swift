@@ -594,7 +594,11 @@ final class AntigravityQuotaPresentationMapperTests: XCTestCase {
             lanes.first(where: { $0.id.rawValue == "gemini.unknown" })?.value,
             .unavailable(.notReported)
         )
-        XCTAssertNil(map([disabled, unknown, missing]).compact.metric)
+        let compact = map([disabled, unknown, missing]).compact.metrics
+        XCTAssertEqual(compact.map(\.laneID.rawValue), ["gemini.disabled"])
+        XCTAssertEqual(compact.first?.unavailableReason, .disabled)
+        XCTAssertNil(compact.first?.usedPercentage)
+        XCTAssertNil(compact.first?.percentageText)
     }
 
     func testFullyUsedAvailableLaneIsCriticalInsteadOfNeutral() throws {
@@ -653,7 +657,7 @@ final class AntigravityQuotaPresentationMapperTests: XCTestCase {
             presentation.compact.metrics.first
         )
         XCTAssertEqual(compactMetric.label, "Claude·GPT 주간")
-        XCTAssertEqual(compactMetric.usedPercentage, 68, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(compactMetric.usedPercentage), 68, accuracy: 0.0001)
         XCTAssertEqual(compactMetric.percentageText, "68%")
         XCTAssertEqual(presentation.menuBar.selectedLaneID, .thirdPartyWeekly)
         XCTAssertEqual(presentation.menuBar.regularText, "C/G·주 68%")
@@ -973,6 +977,37 @@ final class AntigravityQuotaPresentationMapperTests: XCTestCase {
         XCTAssertEqual(reportRail.accountLabel, "AGY CLI 로그인 계정")
         XCTAssertEqual(reportRail.sourceLabel, "AGY CLI")
         XCTAssertTrue(reportRail.tooltip.contains("조회 계정: AGY CLI 로그인 계정"))
+    }
+
+    @MainActor
+    func testDisabledLaneStaysVisibleInCompactAndHoverWithoutPercentage() throws {
+        let id = AntigravityQuotaLaneID.geminiFiveHour
+        let lane = makeLane(id: id.rawValue, scope: .gemini, cadence: .fiveHour, remaining: 1, availability: .disabled)
+        let source = makeSnapshot(lanes: [lane], fetchedAt: now)
+        func hover(_ display: AntigravityDisplaySettings, selection: AntigravityHoverDisplayPreferences = .inherited)
+            -> MenuBarHoverUsageContent.Provider?
+        {
+            let presentation = AntigravityQuotaPresentationMapper.map(snapshot: source, settings: display, now: now)
+            let runtime = AntigravityRuntimeSnapshot(
+                readiness: .ready, settings: .init(connection: .default, display: display, hover: selection),
+                presentationState: .ready(source), quotaPresentation: .content(presentation),
+                managedRuntimeAvailability: .notChecked, lastAttemptAt: now, lastSuccessfulAt: now)
+            return MenuBarHoverUsageContent.antigravityProvider(snapshot: runtime, basis: .remaining)
+        }
+        var display = AntigravityDisplaySettings.default
+        let inherited = try XCTUnwrap(hover(display)?.items.first)
+        XCTAssertEqual(inherited.id, id.rawValue)
+        XCTAssertEqual(inherited.value, AntigravityQuotaUnavailableReason.disabled.displayText)
+        XCTAssertFalse(inherited.isUnknown)
+
+        let chosen = AntigravityDisplayAdapter.hoverEditorSettings(
+            display, hover: .inherited,
+            presentation: AntigravityQuotaPresentationMapper.map(snapshot: source, settings: display, now: now))
+        let explicit = AntigravityHoverDisplayPreferences(
+            stored: .data(try AntigravityHoverDisplayPreferences.inherited.encoding(chosen.compact)))
+        display.compact.hiddenLaneIDs.insert(id)
+        XCTAssertNil(hover(display))
+        XCTAssertEqual(hover(display, selection: explicit)?.items, [inherited])
     }
 
     @MainActor

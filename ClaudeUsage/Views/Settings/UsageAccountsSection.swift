@@ -199,7 +199,7 @@ struct UsageAccountsSection: View {
                         if controller.isMenuBarSelected(account) {
                             refreshMenuBarUsage?()
                         } else {
-                            controller.refreshIfNeeded(force: true)
+                            controller.refresh(soon: account)
                         }
                     }.controlSize(.small)
                 }

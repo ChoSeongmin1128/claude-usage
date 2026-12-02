@@ -23,6 +23,7 @@ extension SettingsView {
             }
             .buttonStyle(.bordered)
         }
+        .disabled(preparingDataReset)
     }
 
     var commonAlertSection: some View {
@@ -33,8 +34,16 @@ extension SettingsView {
                     get: { settings.notificationsEnabled },
                     set: { enabled in
                         settings.notificationsEnabled = enabled
-                        if enabled { NotificationManager.shared.requestPermission() }
+                        if enabled { Task { await notificationManager.requestPermission() } }
                     }))
+            if settings.notificationsEnabled && notificationManager.permissionDenied {
+                Text("macOS에서 알림이 꺼져 있습니다. 시스템 설정의 알림에서 이 앱을 허용하세요.")
+                    .font(AppDesign.Typography.caption).foregroundStyle(AppDesign.Text.secondary)
+            }
+        }
+        .task { await notificationManager.refreshPermissionStatus() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task { await notificationManager.refreshPermissionStatus() }
         }
     }
 

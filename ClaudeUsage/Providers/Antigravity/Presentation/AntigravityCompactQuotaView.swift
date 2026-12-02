@@ -32,24 +32,44 @@ struct AntigravityCompactQuotaView: View {
                     presentation.metrics,
                     id: \.laneID
                 ) { metric in
-                    CompactUsageRow(
-                        label: metric.label,
-                        percentage:
-                            metric.usedPercentage,
-                        resetAt: metric.resetAt,
-                        isWeekly: metric.isWeekly,
-                        timeFormatStyle: metric.timeFormatStyle,
-                        color: metric.tone.color,
-                        percentageText:
-                            metric.percentageText,
-                        tooltip: metric.tooltip,
-                        accessibilityLabel:
-                            metric.accessibilityLabel,
-                        accessibilityValue:
-                            metric.accessibilityValue,
-                        basis: metric.basis,
-                        pace: metric.pace, quota: metric.quota
-                    )
+                    if let percentage = metric.usedPercentage {
+                        CompactUsageRow(
+                            label: metric.label,
+                            percentage: percentage,
+                            resetAt: metric.resetAt,
+                            isWeekly: metric.isWeekly,
+                            timeFormatStyle: metric.timeFormatStyle,
+                            color: metric.tone.color,
+                            percentageText:
+                                metric.percentageText,
+                            tooltip: metric.tooltip,
+                            accessibilityLabel:
+                                metric.accessibilityLabel,
+                            accessibilityValue:
+                                metric.accessibilityValue,
+                            basis: metric.basis,
+                            pace: metric.pace, quota: metric.quota
+                        )
+                    } else if let reason = metric.unavailableReason {
+                        PopoverMetricRow(density: .compact, valueSpansMiddle: true) {
+                            Text(metric.label)
+                                .font(AppDesign.Typography.caption.weight(.medium))
+                                .foregroundStyle(AppDesign.Text.label)
+                                .lineLimit(1)
+                        } middle: {
+                            EmptyView()
+                        } value: {
+                            Text(reason.displayText)
+                                .font(AppDesign.Typography.caption)
+                                .foregroundStyle(AppDesign.Text.secondary)
+                        } detail: {
+                            EmptyView()
+                        }
+                        .help(metric.tooltip)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(metric.accessibilityLabel)
+                        .accessibilityValue(metric.accessibilityValue)
+                    }
                 }
             }
         }

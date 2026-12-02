@@ -80,6 +80,83 @@ final class RefreshOrchestrationTests: XCTestCase {
         XCTAssertFalse(state.isLoading)
     }
 
+    func testServerRetryAfterBlocksForceAndTheFirstFetchWithoutPayload() throws {
+        var state = RuntimeProviderState()
+        _ = RuntimeProviderRefreshCoordinator.applyFailure(
+            state: &state, error: .rateLimited(retryAfter: 300), minimumInterval: 120)
+        let deadline = try XCTUnwrap(state.serverRetryNotBefore)
+
+        for force in [false, true] {
+            let preparation = RuntimeProviderRefreshCoordinator.prepareForRefresh(
+                state: &state, force: force, respectBackoffWithoutPayload: false)
+            guard case .skip(.backoff(_, let until)) = preparation else {
+                return XCTFail("Retry-After must block the request")
+            }
+            XCTAssertGreaterThanOrEqual(until, deadline)
+            XCTAssertFalse(state.isLoading)
+        }
+
+        state.serverRetryNotBefore = Date(timeIntervalSinceNow: -1)
+        XCTAssertEqual(RuntimeProviderRefreshCoordinator.prepareForRefresh(state: &state, force: true), .start)
+    }
+
+    func testCodexRetryAfterIsScopedToTheVerifiedOwnerAndLoginDirectory() throws {
+        let now = Date(timeIntervalSince1970: 100)
+        func scope(_ path: String, _ role: UsageAccountSource.Role, email: String, workspace: String) throws
+            -> ServerRetryScope
+        {
+            try XCTUnwrap(
+                ServerRetryScope.codex(
+                    account: .init(
+                        source: .init(role: role, reference: path),
+                        identity: .init(accountID: email, organizationID: workspace, email: email))))
+        }
+        let accountA = try scope("/codex/a", .directory, email: "user@example.com", workspace: "A")
+        let accountB = try scope("/codex/a", .directory, email: "user@example.com", workspace: "B")
+        let defaultB = try scope("/codex/default", .defaultLogin, email: "user@example.com", workspace: "B")
+        let defaultA = try scope("/codex/default", .defaultLogin, email: "user@example.com", workspace: "A")
+        let nativeA = try scope("/codex/a", .defaultLogin, email: "USER@example.com", workspace: "A")
+        var retries = ServerRetryDeadlines()
+        retries.record(120, for: accountA, now: now)
+        XCTAssertNil(retries.deadline(for: accountB, now: now))
+        XCTAssertNil(retries.deadline(for: defaultB, now: now))
+        XCTAssertNil(retries.deadline(for: defaultA, now: now))
+        XCTAssertEqual(retries.deadline(for: nativeA, now: now), now.addingTimeInterval(120))
+        XCTAssertEqual(retries.deadline(for: accountA, now: now), now.addingTimeInterval(120))
+        XCTAssertNil(retries.deadline(for: accountA, now: now.addingTimeInterval(120)))
+
+        retries.record(80, for: defaultA, now: now)
+        XCTAssertEqual(retries.deadline(for: defaultA, now: now), now.addingTimeInterval(80))
+        XCTAssertEqual(retries.deadline(for: accountA, now: now), now.addingTimeInterval(120))
+    }
+
+    func testResetFollowUpSurvivesBackoffUntilARequestActuallyStarts() {
+        let app = AppDelegate()
+        let now = Date()
+        let due = now.addingTimeInterval(-1)
+        app.resetFollowUpDueDates[.codex] = due
+        var state = RuntimeProviderState()
+        state.serverRetryNotBefore = now.addingTimeInterval(300)
+        if RuntimeProviderRefreshCoordinator.prepareForRefresh(state: &state, force: false) == .start {
+            app.consumeResetFollowUp(for: .codex, now: now)
+        }
+        XCTAssertEqual(app.resetFollowUpDueDates[.codex], due)
+        state.serverRetryNotBefore = nil
+        if RuntimeProviderRefreshCoordinator.prepareForRefresh(state: &state, force: false) == .start {
+            app.consumeResetFollowUp(for: .codex, now: now)
+        }
+        XCTAssertNil(app.resetFollowUpDueDates[.codex])
+    }
+
+    func testLocalNetworkBackoffStillAllowsExplicitRefresh() {
+        var state = RuntimeProviderState()
+        _ = RuntimeProviderRefreshCoordinator.applyFailure(
+            state: &state, error: .networkError("Temporary"), minimumInterval: 120)
+
+        XCTAssertNil(state.serverRetryNotBefore)
+        XCTAssertEqual(RuntimeProviderRefreshCoordinator.prepareForRefresh(state: &state, force: true), .start)
+    }
+
     func testSuccessAfterStartedRefreshEndsIdleSoReopeningDoesNotRefetch() {
         var state = RuntimeProviderState()
         _ = RuntimeProviderRefreshCoordinator.prepareForRefresh(state: &state, force: true)

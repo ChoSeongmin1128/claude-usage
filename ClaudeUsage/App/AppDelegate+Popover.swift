@@ -4,6 +4,11 @@ extension AppDelegate {
     // MARK: - Popover
 
     func setupPopovers() {
+        popoverViewModel.onComparisonExpiration = { [weak self] in
+            guard let self, self.popover?.isShown == true else { return }
+            self.popoverViewModel.multiAccount = self.multiAccountPresentations()
+            self.refreshVisiblePopoverSizeForCurrentState()
+        }
         popoverViewModel.onResetCreditVisible = { [weak self] receipt in self?.recordVisibleResetCredits(receipt) }
         popoverCoordinator.configure(
             initialService: resolvedPopoverService(),

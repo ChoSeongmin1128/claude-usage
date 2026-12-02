@@ -73,7 +73,9 @@ struct MenuBarHoverUsageContent: Equatable {
         if snapshot.hasAuthError || snapshot.error?.isDefinitiveAuthFailure == true || !snapshot.hasCredential {
             state = "로그인 필요"
         } else if snapshot.error != nil {
-            state = snapshot.hasContent ? "조회 실패 / 이전 값" : "조회 실패"
+            state = snapshot.hasContent ? "조회 실패 / \(UsageStatusLabel.previousValue)" : "조회 실패"
+        } else if snapshot.freshness == .stale {
+            state = snapshot.isLoading ? "갱신 중 / \(UsageStatusLabel.previousValue)" : UsageStatusLabel.previousValue
         } else if snapshot.isLoading {
             state = snapshot.hasContent ? "갱신 중" : "확인 중"
         } else {
@@ -105,10 +107,13 @@ struct MenuBarHoverUsageContent: Equatable {
         let valueBasis = basis ?? UsageValueBasis.antigravity(settings.display.menuBar)
         let items = candidates.filter { !intent.hiddenLaneIDs.contains($0.id) }.map { candidate in
             let lane = byID[candidate.id]
+            let usedPercentage = lane?.value.usedPercentage
+            let isDisabled = lane?.value == .unavailable(.disabled)
             return Item(
                 id: candidate.id.rawValue, title: candidate.title, compactTitle: candidate.title,
-                value: lane?.value.usedPercentage.map { valueBasis.text(fromUsed: $0) } ?? "미확인",
-                isUnknown: lane?.value.usedPercentage == nil)
+                value: usedPercentage.map { valueBasis.text(fromUsed: $0) }
+                    ?? (isDisabled ? AntigravityQuotaUnavailableReason.disabled.displayText : "미확인"),
+                isUnknown: usedPercentage == nil && !isDisabled)
         }
         let state: String?
         switch snapshot.presentationState {

@@ -2,19 +2,22 @@ import Foundation
 import UserNotifications
 
 protocol NotificationDelivering {
-    func requestPermission()
+    func requestPermission() async
+    func isPermissionDenied() async -> Bool
     func deliver(title: String, body: String)
 }
 
 final class UserNotificationDeliverer: NotificationDelivering {
-    func requestPermission() {
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, error in
-            if granted {
-                Logger.info("알림 권한 허용됨")
-            } else {
-                Logger.warning("알림 권한 거부됨: \(error?.localizedDescription ?? "")")
-            }
+    func requestPermission() async {
+        do {
+            _ = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+        } catch {
+            Logger.warning("알림 권한 확인 실패: \(error.localizedDescription)")
         }
+    }
+
+    func isPermissionDenied() async -> Bool {
+        await UNUserNotificationCenter.current().notificationSettings().authorizationStatus == .denied
     }
 
     func deliver(title: String, body: String) {

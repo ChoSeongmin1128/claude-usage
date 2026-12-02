@@ -31,7 +31,7 @@ extension PopoverViewModel {
             }
         } else {
             rowCount = phase == .content
-                ? sections.reduce(0) { $0 + $1.displayRowCount }
+                ? sections.reduce(0) { $0 + Self.rowCount(for: $1, density: density) }
                 : 0
         }
         let spec = PopoverLayoutMetrics.layoutSpec(
@@ -55,6 +55,11 @@ extension PopoverViewModel {
             phase == .content && isDesignIntroductionPresented
             && settings.menuBarDesign == .classic
         return LayoutResult(spec: showsIntroduction ? spec.includingDesignIntroduction() : spec, sections: sections)
+    }
+
+    private static func rowCount(for section: PopoverDisplaySection, density: PopoverDensity) -> Int {
+        if density.isCompact, case .accountQuotaGroup(let group) = section.payload { return group.compactRowCount }
+        return section.displayRowCount
     }
 
     private func standardBodyHeight(
@@ -108,6 +113,7 @@ extension PopoverViewModel {
             }
             return CompactPopoverHeaderContext(
                 accountLabel: presentation.identityRail.accountLabel, status: status,
+                showsPreviousValue: status == .refreshFailed,
                 lastSuccessLabel: presentation.identityRail.freshnessLabel)
         }
         let state = runtimeServiceState(
@@ -130,10 +136,11 @@ extension PopoverViewModel {
                     state.isAuthRequired,
                 hasRefreshError:
                     state.error != nil,
+                showsPreviousValue: state.freshness == .stale,
                 claudeCodeCredentialIssue:
                     service == .claude ? claudeCodeCredentialIssue : nil
             )
-        if state.error != nil, let lastUpdated = state.lastUpdated {
+        if (state.error != nil || state.freshness == .stale), let lastUpdated = state.lastUpdated {
             context?.lastSuccessLabel = Self.relativeTimestamp(for: lastUpdated)
         }
         return context
@@ -162,7 +169,7 @@ extension PopoverViewModel {
                 antigravityRuntimeSnapshot
                     .quotaPresentation
         else {
-            return catalogSections.reduce(0) { $0 + $1.displayRowCount }
+            return catalogSections.reduce(0) { $0 + Self.rowCount(for: $1, density: .compact) }
         }
         return presentation.compact.metrics.count
     }

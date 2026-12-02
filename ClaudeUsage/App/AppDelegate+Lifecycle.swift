@@ -119,6 +119,14 @@ extension AppDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if AppDataResetRequest.pending == nil || !hasRepliedToTermination {
+            finishRuntimeShutdown()
+        }
+        AppDataResetRequest.pending = nil
+        AppSingleInstanceGuard.shared.release()
+    }
+
+    private func finishRuntimeShutdown() {
         Logger.info(
             "\(AppDistribution.current.appName) 앱 종료"
         )
@@ -135,6 +143,7 @@ extension AppDelegate {
         loginWindowCoordinator.invalidate()
         runtimeObservationCoordinator.cancelAll()
         codexRefreshController.cancel()
+        cancelAntigravityRefresh()
         antigravityRuntimeObservationTask?.cancel()
         antigravityRuntimeBootstrapTask?.cancel()
         antigravityTerminationTimeoutTask?.cancel()
@@ -145,12 +154,6 @@ extension AppDelegate {
         }
         stopGlobalClickMonitor()
         stopAdaptiveRefresh()
-        if let plan = AppDataResetRequest.pending {
-            if !AppDataReset.production.perform(plan) {
-                Logger.error("초기화 대상 경로를 확인하지 못해 데이터를 보존했습니다.")
-            }
-        }
-        AppSingleInstanceGuard.shared.release()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -176,7 +179,10 @@ extension AppDelegate {
             async let antigravity: Void = self.antigravityRuntimeTask.value.runtimeController.shutdown()
             async let credentials: Void = self.apiService.drainCredentialRecovery()
             _ = await (codex, antigravity, credentials)
-            await recheckPendingDataReset()
+            if AppDataResetRequest.pending != nil, !hasRepliedToTermination {
+                await StatusItemDiagnosticsLog.sealWritesForReset()
+                await recheckPendingDataReset()
+            }
             finishDeferredTermination(
                 timedOut: false
             )
@@ -190,11 +196,6 @@ extension AppDelegate {
                 } catch {
                     return
                 }
-                // Do not put a filesystem/Keychain read in front of the
-                // shutdown deadline. Keep the owned copy if it is uncertain.
-                if AppDataResetRequest.pending != nil {
-                    AppDataResetRequest.pending = AppDataResetPlan(keepsClaudeCodeTokenCopy: true)
-                }
                 self?.finishDeferredTermination(
                     timedOut: true
                 )
@@ -207,7 +208,7 @@ extension AppDelegate {
         hasVisibleWindows flag: Bool
     ) -> Bool {
         guard ownsSingleInstanceLease,
-              didFinishRuntimeLaunch
+            didFinishRuntimeLaunch, !isTerminating
         else {
             return false
         }
@@ -260,6 +261,19 @@ extension AppDelegate {
             Logger.info("외부 프로세스 정리 완료")
         }
         StatusItemDiagnosticsLog.record("termination reply timedOut=\(timedOut)")
+        if let plan = AppDataResetRequest.pending {
+            finishRuntimeShutdown()
+            let result = timedOut ? AppDataResetResult.blocked(.shutdown) : AppDataReset.production.perform(plan)
+            if let message = result.failureMessage {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "모든 데이터 초기화를 완료하지 못했습니다"
+                alert.informativeText = message + "\n\n앱을 다시 열고 설정에서 초기화를 다시 시도할 수 있습니다."
+                alert.addButton(withTitle: "앱 종료")
+                NSApplication.shared.activate()
+                alert.runModal()
+            }
+        }
         NSApplication.shared.reply(
             toApplicationShouldTerminate: true
         )
@@ -313,15 +327,14 @@ extension AppDelegate {
         _ snapshot: AntigravityRuntimeSnapshot
     ) {
         guard snapshot.publicationRevision >= currentAntigravityRuntimeSnapshot.publicationRevision else { return }
+        if let enabled = snapshot.settings?.display.notifications.isEnabled {
+            NotificationManager.shared.observeAntigravityAlertPreference(enabled)
+        }
         currentAntigravityRuntimeSnapshot =
             snapshot
         popoverViewModel
             .antigravityRuntimeSnapshot =
             snapshot
-        NotificationManager.shared
-            .checkAntigravityThresholds(
-                snapshot: snapshot
-            )
         syncRuntimePresentation()
         syncRefreshTimerState()
     }

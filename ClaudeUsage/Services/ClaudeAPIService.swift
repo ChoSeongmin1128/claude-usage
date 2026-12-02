@@ -993,6 +993,14 @@ actor ClaudeAPIService {
             throw CancellationError()
         }
         let organizationName = lastResolvedSessionOrganization.flatMap { $0.id == orgID ? $0.name : nil }
+        if let accountID, let metadata = lastFetchMetadata {
+            lastFetchMetadata = RuntimeProviderFetchMetadata(
+                sourceLabel: metadata.sourceLabel, accountID: accountID,
+                attemptedSourceLabels: metadata.attemptedSourceLabels,
+                account: .init(
+                    source: .init(role: .web, reference: accountID, organizationID: orgID),
+                    identity: .init(organizationID: orgID)))
+        }
         let usage = try await fetchUsageWithSessionKey(sessionKey, organizationID: orgID)
         guard isCurrentRequest(accountID: accountID, sessionKey: sessionKey, revision: revision) else {
             throw CancellationError()

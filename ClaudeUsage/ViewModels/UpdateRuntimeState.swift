@@ -217,7 +217,8 @@ final class UpdateRuntimeState: ObservableObject {
         guard panelCheckTask == nil, canCheckNow else { return nil }
         let task = Task {
             // 엔진이 대화형 확인을 지원해도 확인 창을 띄우지 않고 결과를 패널 상태로만 남긴다.
-            _ = await self.updateService.checkForUpdates()
+            let result = await self.updateService.checkForUpdates()
+            if self.isChecking { self.applyCheckResult(result) }
             self.panelCheckTask = nil
         }
         panelCheckTask = task
@@ -245,6 +246,15 @@ final class UpdateRuntimeState: ObservableObject {
 
     func applyEngineStatus(_ engineStatus: UpdateEngineStatus) {
         self.engineStatus = engineStatus
+    }
+
+    func applyCheckResult(_ result: UpdateCheckResult) {
+        switch result {
+        case .alreadyChecking: break
+        case .available(let update): markUpdateAvailable(update)
+        case .upToDate(let message): markUpToDate(message: message ?? "최신 버전입니다")
+        case .error(let message): markFailed(message: message)
+        }
     }
 
     func beginChecking(message: String? = nil) {

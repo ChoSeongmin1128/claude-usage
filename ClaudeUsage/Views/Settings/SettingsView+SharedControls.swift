@@ -184,11 +184,9 @@ extension SettingsView {
         var display = currentDisplay
         update(&display)
         Task {
-            _ = await antigravitySettings
-                .updateDisplay(
-                    display,
-                    replacing: currentDisplay
-                )
+            if await antigravitySettings.updateDisplay(display, replacing: currentDisplay) {
+                notificationManager.observeAntigravityAlertPreference(display.notifications.isEnabled)
+            }
         }
     }
 

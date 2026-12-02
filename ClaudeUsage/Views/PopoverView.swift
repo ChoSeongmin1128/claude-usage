@@ -272,9 +272,18 @@ struct PopoverView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
-            if context.accountLabel != nil, context.status != nil {
+            if context.accountLabel != nil, context.showsPreviousValue || context.status != nil {
                 Text("·")
                     .foregroundStyle(.tertiary)
+            }
+            if context.showsPreviousValue {
+                Text(UsageStatusLabel.previousValue)
+                    .foregroundStyle(.orange)
+                    .fixedSize()
+                    .layoutPriority(1)
+                if context.status != nil {
+                    Text("·").foregroundStyle(.tertiary)
+                }
             }
             if let status = context.status {
                 // 마지막 성공 시각은 도움말과 VoiceOver에 둔다. 시각만 보이면 갱신 중이거나 실패한 것을 알 수 없다.

@@ -102,12 +102,15 @@ final class UsageAccountsController: ObservableObject {
     private let isServiceEnabled: (PopoverService) -> Bool
     private let notifyAccountChange: @MainActor (String, String) -> Void
     private var refreshTask: Task<Void, Never>?
+    private var refreshTasks: [UUID: Task<Void, Never>] = [:]
+    private let isAutomaticRefreshEnabled: () -> Bool
     private var isStopped = false
     /// 조회를 기다리거나 조회 중인 계정. 같은 계정을 겹쳐 조회하지 않는다.
     private var queued: Set<String> = []
     private var lastAttempts: [String: Date] = [:]
     /// 서버가 기다리라고 한 계정은 이 시각 전에는 다시 조회하지 않는다.
     private var retryNotBefore: [String: Date] = [:]
+    private var scopedRetryDeadlines = ServerRetryDeadlines()
     /// 사용자가 "허용"을 누른 계정. 다음 조회 한 번만 macOS 확인 창을 띄운다.
     private var interactiveOnce: Set<String> = []
     private var discoveryTask: Task<Void, Never>?
@@ -137,12 +140,14 @@ final class UsageAccountsController: ObservableObject {
         notifyAccountChange: @escaping @MainActor (String, String) -> Void = { title, body in
             NotificationManager.shared.deliverAccountNotice(title: title, body: body)
         },
+        isAutomaticRefreshEnabled: @escaping () -> Bool = { true },
         isServiceEnabled: @escaping (PopoverService) -> Bool
     ) {
         self.providers = providers
         self.defaults = defaults
         self.recoveryCoordinator = recoveryCoordinator
         self.isServiceEnabled = isServiceEnabled
+        self.isAutomaticRefreshEnabled = isAutomaticRefreshEnabled
         self.notifyAccountChange = notifyAccountChange
         self.adoptsCurrentMenuBarAccount = adoptsCurrentMenuBarAccount
         storedPreferences = UsageAccountPreferences.load(from: defaults)
@@ -285,12 +290,9 @@ final class UsageAccountsController: ObservableObject {
         var result = RuntimeProviderState(
             payload: observation.payload, lastUpdated: observation.fetchedAt,
             lastSuccessfulMetadata: metadata)
-        let resetElapsed = [state.usage?.fiveHour?.resetsAt, state.usage?.weekly?.resetsAt].compactMap { $0 }.contains {
-            $0 <= now
-        }
         result.cachedAccountObservation =
-            now.timeIntervalSince(observation.fetchedAt) >= Self.refreshInterval
-                || resetElapsed || state.consecutiveFailures > 0 ? .stale : .recent
+            state.isExpired(at: now, maxAge: Self.refreshInterval)
+                || state.consecutiveFailures > 0 ? .stale : .recent
         return result
     }
 
@@ -378,6 +380,9 @@ final class UsageAccountsController: ObservableObject {
             let key = selected.identity.mergeKey, account.identity.mergeKey == key,
             let row = accounts[.codex]?.first(where: { $0.matches(account) })
         else { return false }
+        if let retryAfter = RefreshExecutionPolicy.serverRetryAfterSeconds(for: error), retryAfter > 0 {
+            recordServerRetry(retryAfter, for: ServerRetryScope.codex(account: account), now: now)
+        }
         var state = states[row.id] ?? UsageAccountState()
         state.attemptedAt = now
         state.consecutiveFailures += 1
@@ -404,24 +409,21 @@ final class UsageAccountsController: ObservableObject {
             ).first
         }
         await rediscover().value
-        let previous = refreshTask
-        let next = Task { [weak self] in
-            guard !Task.isCancelled else { return }
-            await previous?.value
-            guard let self, !Task.isCancelled, let provider = provider(for: .claude) else { return }
-            let affected = (accounts[.claude] ?? []).filter { account in
+        guard
+            let next = enqueueRefresh({ controller in
+                guard let provider = controller.provider(for: .claude) else { return }
+                let affected = (controller.accounts[.claude] ?? []).filter { account in
                 account.sources.contains { $0.role == .web && $0.reference == newReference }
-                    && canRefresh(account, provider: provider)
+                        && controller.canRefresh(account, provider: provider)
             }
             for account in affected {
                 guard !Task.isCancelled else { return }
-                lastAttempts[account.id] = nil
-                retryNotBefore[account.id] = nil
-                queued.insert(account.id)
-                await refresh(account, preferredWebReference: newReference)
+                    controller.lastAttempts[account.id] = nil
+                    guard controller.queued.insert(account.id).inserted else { continue }
+                    await controller.refresh(account, preferredWebReference: newReference)
             }
-        }
-        refreshTask = next
+            })
+        else { return }
         await withTaskCancellationHandler {
             await next.value
         } onCancel: {
@@ -516,6 +518,7 @@ final class UsageAccountsController: ObservableObject {
     /// 늦게 끝난 결과가 새 결과를 덮지 않는다.
     @discardableResult
     func rediscover() -> Task<Void, Never> {
+        if isStopped { return Task {} }
         if let discoveryTask {
             needsAnotherDiscovery = true
             return discoveryTask
@@ -524,7 +527,7 @@ final class UsageAccountsController: ObservableObject {
             repeat {
                 self?.needsAnotherDiscovery = false
                 await self?.discover()
-            } while self?.needsAnotherDiscovery == true
+            } while !Task.isCancelled && self?.needsAnotherDiscovery == true
             self?.discoveryTask = nil
         }
         discoveryTask = task
@@ -542,11 +545,18 @@ final class UsageAccountsController: ObservableObject {
         var found: [PopoverService: [UsageAccount]] = [:]
         var discovered: [PopoverService: [UsageAccount]] = [:]
         for provider in activeProviders {
+            guard !Task.isCancelled, !isStopped else { return }
             let service = provider.service
             var input = provider.discoveryInput(
                 directories: preferences[service].directories, knownIdentities: preferences.knownIdentities)
             input.trackedClaudeOrganizations = preferences.trackedClaudeOrganizations
-            let candidates = await Task.detached(priority: .utility) { await provider.candidates(input) }.value
+            let discovery = Task.detached(priority: .utility) { await provider.candidates(input) }
+            let candidates = await withTaskCancellationHandler {
+                await discovery.value
+            } onCancel: {
+                discovery.cancel()
+            }
+            guard !Task.isCancelled, !isStopped else { return }
             discovered[service] = UsageAccount.merge(candidates, service: service)
             found[service] = UsageAccount.merge(
                 candidatesWithRuntimeAccount(
@@ -772,71 +782,142 @@ final class UsageAccountsController: ObservableObject {
     /// 앱 종료 중에는 다른 계정 조회(CLI 실행 포함)를 새로 시작하지 않는다.
     func stop() {
         isStopped = true
-        refreshTask?.cancel()
+        refreshTasks.values.forEach { $0.cancel() }
+        discoveryTask?.cancel()
+        queued.removeAll()
     }
 
     func refreshIfNeeded(force: Bool = false) {
-        guard !isStopped else { return }
+        guard !isStopped, force || isAutomaticRefreshEnabled() else { return }
         let now = Date()
         let due = activeProviders.filter { preferences[$0.service].isMultiAccountEnabled }.flatMap { provider in
             (accounts[provider.service] ?? []).filter { account in
-                !preferences.hidden.contains(account.id) && !preferences.archived.contains(account.id)
-                    && !isRuntime(account) && !queued.contains(account.id)
-                    && (force || isDue(account.id, now: now))
+                canRefresh(account, provider: provider) && !queued.contains(account.id)
+                    && isRetryAllowed(account, now: now) && (force || isDue(account.id, now: now))
             }
         }
         guard !due.isEmpty else { return }
         queued.formUnion(due.map(\.id))
-        let previous = refreshTask
-        refreshTask = Task { [weak self] in
-            await previous?.value
+        enqueueRefresh { controller in
             for account in due {
-                guard let self, !Task.isCancelled else { return }
-                await self.refresh(account)
+                guard !Task.isCancelled else { return }
+                guard force || controller.isAutomaticRefreshEnabled() else {
+                    controller.queued.remove(account.id)
+                    continue
+                }
+                await controller.refresh(account)
             }
         }
     }
 
+    func serverRetryDeadline(for scope: ServerRetryScope?) -> Date? {
+        guard let scope else { return nil }
+        return [scope, scope.claudeWebLoginFallback].compactMap { $0 }
+            .compactMap { scopedRetryDeadlines.deadline(for: $0) }.max()
+    }
+
+    func recordServerRetry(_ seconds: Int, for scope: ServerRetryScope?, now: Date = Date()) {
+        guard let scope else { return }
+        scopedRetryDeadlines.record(seconds, for: scope, now: now)
+    }
+
+    private func retryScope(for account: UsageAccount) -> ServerRetryScope? {
+        switch account.service {
+        case .codex:
+            guard let source = account.source(.defaultLogin) ?? account.source(.directory) else { return nil }
+            return .codex(account: .init(source: source, identity: account.identity))
+        case .claude:
+            if let web = account.source(.web) {
+                let organization: String?
+                if let provider = provider(for: .claude) as? ClaudeUsageAccountProvider {
+                    organization = provider.usageOrganization(for: web)
+                } else {
+                    organization = web.organizationID ?? account.identity.organizationID
+                }
+                return .claudeWeb(reference: web.reference, organization: organization)
+            }
+            guard let source = account.source(.directory) ?? account.source(.defaultLogin) else { return nil }
+            return .claudeCode(source: source.reference, identity: account.identity)
+        case .antigravity:
+            return nil
+        }
+    }
+
+    private func recordRetryAfter(_ seconds: Int, for account: UsageAccount, now: Date = Date()) {
+        guard seconds > 0 else { return }
+        if let scope = retryScope(for: account) {
+            recordServerRetry(seconds, for: scope, now: now)
+        } else {
+            let deadline = now.addingTimeInterval(TimeInterval(seconds))
+            retryNotBefore[account.id] = max(retryNotBefore[account.id] ?? deadline, deadline)
+        }
+    }
+
+    private func isRetryAllowed(_ account: UsageAccount, now: Date) -> Bool {
+        if let scope = retryScope(for: account) {
+            return [scope, scope.claudeWebLoginFallback].compactMap { $0 }
+                .allSatisfy { scopedRetryDeadlines.deadline(for: $0, now: now) == nil }
+        }
+        return retryNotBefore[account.id].map { now >= $0 } ?? true
+    }
+
     private func isDue(_ id: String, now: Date) -> Bool {
-        if let notBefore = retryNotBefore[id], now < notBefore { return false }
         guard let attempted = [states[id]?.attemptedAt, lastAttempts[id]].compactMap({ $0 }).max() else { return true }
         return now.timeIntervalSince(attempted) >= Self.refreshInterval - Self.refreshTolerance
     }
 
     func grantPermission(for account: UsageAccount) {
+        guard !isStopped, isRetryAllowed(account, now: Date()) else { return }
         interactiveOnce.insert(account.id)
         refresh(soon: account)
     }
 
-    private func refresh(soon account: UsageAccount) {
-        guard queued.insert(account.id).inserted else { return }
+    func refresh(soon account: UsageAccount) {
+        guard !isStopped, isRetryAllowed(account, now: Date()), queued.insert(account.id).inserted else { return }
+        enqueueRefresh { controller in await controller.refresh(account) }
+    }
+
+    @discardableResult
+    private func enqueueRefresh(
+        _ operation: @escaping @MainActor (UsageAccountsController) async -> Void
+    ) -> Task<Void, Never>? {
+        guard !isStopped else { return nil }
+        let id = UUID()
         let previous = refreshTask
-        refreshTask = Task { [weak self] in
+        let task = Task { [weak self] in
             await previous?.value
-            await self?.refresh(account)
+            guard let self else { return }
+            defer { self.refreshTasks[id] = nil }
+            guard !self.isStopped, !Task.isCancelled else { return }
+            await operation(self)
         }
+        refreshTask = task
+        refreshTasks[id] = task
+        return task
     }
 
     private func refresh(_ queuedAccount: UsageAccount, preferredWebReference: String? = nil) async {
         defer { queued.remove(queuedAccount.id) }
-        guard let provider = provider(for: queuedAccount.service),
+        guard !isStopped, !Task.isCancelled,
+            let provider = provider(for: queuedAccount.service),
             let account = accounts[queuedAccount.service]?.first(where: { $0.id == queuedAccount.id }),
             canRefresh(account, provider: provider)
         else { return }
+        var queryAccount = account
+        if let preferredWebReference,
+            let preferred = account.sources.first(where: {
+                $0.role == .web && $0.reference == preferredWebReference
+            })
+        {
+            queryAccount.sources = [preferred] + account.sources.filter { $0 != preferred }
+        }
+        guard isRetryAllowed(queryAccount, now: Date()) else { return }
         let interactive = interactiveOnce.remove(account.id) != nil
         var state = states[account.id] ?? UsageAccountState()
         state.attemptedAt = Date()
         // 계정 불일치나 전환으로 끝나 상태를 남기지 않아도 다음 주기 전에는 다시 조회하지 않는다.
         lastAttempts[account.id] = state.attemptedAt
         do {
-            var queryAccount = account
-            if let preferredWebReference,
-                let preferred = account.sources.first(where: {
-                    $0.role == .web && $0.reference == preferredWebReference
-                })
-            {
-                queryAccount.sources = [preferred] + account.sources.filter { $0 != preferred }
-            }
             let result = try await provider.fetchUsage(for: queryAccount, interactive: interactive)
             try Task.checkCancellation()
             guard account.sources.contains(result.binding.account.source) else {
@@ -896,10 +977,17 @@ final class UsageAccountsController: ObservableObject {
         } catch UsageAccountFetchError.executableNotFound {
             state.consecutiveFailures += 1
             state.issue = .executableNotFound
+        } catch let rateLimit as ClaudeWebUsageRateLimit {
+            state.consecutiveFailures += 1
+            state.issue = nil
+            if let retryAfter = rateLimit.retryAfter, let source = queryAccount.source(.web), !Task.isCancelled {
+                recordServerRetry(
+                    retryAfter, for: .claudeWeb(reference: source.reference, organization: rateLimit.organizationID))
+            }
         } catch UsageAccountFetchError.rateLimited(let retryAfter) {
             state.consecutiveFailures += 1
             state.issue = nil
-            if let retryAfter { retryNotBefore[account.id] = Date().addingTimeInterval(TimeInterval(retryAfter)) }
+            if let retryAfter, !Task.isCancelled { recordRetryAfter(retryAfter, for: queryAccount) }
         } catch is CancellationError {
             return
         } catch {
