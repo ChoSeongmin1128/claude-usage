@@ -427,13 +427,21 @@ final class MultiAccountPresentationTests: XCTestCase {
         }
     }
 
-    func testAllUnknownCreditsLeaveTheDisplayEmptyWhenNoOtherItemIsVisible() {
+    func testAllUnknownCreditsKeepOneStatusPerOrganizationWhenOnlyCreditsAreVisible() {
         withSettings { settings in
             settings.setPopoverItems(
                 ClaudeItemCatalog().defaultItems.map { .init(id: $0.id, visible: $0.id == "claudeResetCredits") },
                 for: .claude)
             let rows = [row("first"), row("second")]
-            XCTAssertTrue(groups(for: rows, settings: settings).isEmpty)
+            let displayed = groups(for: rows, settings: settings)
+            XCTAssertEqual(displayed.map(\.row.id), rows.map(\.id))
+            for group in displayed {
+                XCTAssertEqual(group.sections.map(\.id), ["claudeResetCredits"])
+                guard case .status(let status) = group.sections.first?.payload else {
+                    return XCTFail("Unknown credits should retain their own organization row")
+                }
+                XCTAssertEqual(status.statusText, "미확인")
+            }
         }
     }
 
@@ -482,6 +490,97 @@ final class UsageAccountsControllerTests: XCTestCase {
         return UsageAccountsController(
             providers: providers, defaults: defaults, isAutomaticRefreshEnabled: automatic,
             isServiceEnabled: { enabled.contains($0) })
+    }
+
+    func testClaudeCreditsKeepTheirObservationTimeAcrossScopesAndMissingFields() async throws {
+        let provider = FakeAccountProvider(
+            service: .claude, accounts: [("cli", .defaultLogin), ("web", .web)], menuBarTarget: "cli")
+        let person = UsageAccountIdentity(accountID: "a", organizationID: "personal", email: "a@example.com")
+        var company = person
+        company.organizationID = "company"
+        provider.identities = ["cli": person, "web": company]
+        let sut = controller([provider], automatic: { false })
+        await sut.discoverAndWait()
+        let personalRow = try XCTUnwrap(sut.accounts[.claude]?.first { $0.identity == person })
+        let companyRow = try XCTUnwrap(sut.accounts[.claude]?.first { $0.identity == company })
+        let personal = UsageAccountCandidate(source: try XCTUnwrap(personalRow.source(.defaultLogin)), identity: person)
+        let team = UsageAccountCandidate(source: try XCTUnwrap(companyRow.source(.web)), identity: company)
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        func usage(_ count: Int?) -> RuntimeProviderPayload {
+            .claude(
+                .init(
+                    fiveHour: .init(utilization: 20, resetsAt: nil), sevenDay: .init(utilization: 24, resetsAt: nil),
+                    resetGrants: count.map { count in
+                        .init(
+                            eligible: true,
+                            grants: [
+                                .init(
+                                    id: "grant", label: nil, resetsLeft: count, startsAt: nil, endsAt: nil, clears: [],
+                                    paused: false)
+                            ])
+                    }))
+        }
+        XCTAssertNil(sut.claudeCreditReading(for: personalRow, now: now).current)
+        XCTAssertNil(sut.claudeCreditReading(for: companyRow, now: now).historical)
+
+        sut.recordClaudeCreditReading(personal, payload: usage(3), now: now)
+        sut.recordClaudeCreditReading(team, payload: usage(2), now: now)
+        sut.recordClaudeCreditReading(personal, payload: usage(nil), now: now.addingTimeInterval(20))
+        sut.recordClaudeCreditReading(team, payload: nil, now: now.addingTimeInterval(30))
+        sut.showInMenuBar(companyRow)
+        sut.recordClaudeCreditReading(team, payload: usage(1), now: now.addingTimeInterval(40))
+        sut.recordClaudeCreditReading(personal, payload: usage(4), now: now.addingTimeInterval(10))
+
+        let last = sut.claudeCreditReading(for: personalRow, now: now.addingTimeInterval(45))
+        XCTAssertNil(last.current)
+        XCTAssertEqual(last.historical?.count, 3)
+        XCTAssertEqual(last.historical?.observedAt, now)
+        XCTAssertEqual(
+            sut.claudeCreditReading(for: companyRow, now: now.addingTimeInterval(45)).current?.availableCount, 1)
+        XCTAssertFalse(sut.canDisplayFreshClaudeCredits(personal, fetchedAt: now))
+
+        sut.recordClaudeCreditReading(personal, payload: usage(0), now: now.addingTimeInterval(50))
+        let zero = sut.claudeCreditReading(for: personalRow, now: now.addingTimeInterval(52))
+        XCTAssertEqual(zero.current?.availableCount, 0)
+        XCTAssertNil(zero.historical)
+        XCTAssertNil(sut.claudeCreditReceipt(for: personalRow, summary: zero.current))
+    }
+
+    func testManagedClaudeSelectionKeepsLegacyLoginAndUsesIndependentRetryScope() async throws {
+        let suiteName = "managed-selection-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let path = AppStoragePaths.claudeAccountsDirectory().appendingPathComponent(UUID().uuidString).path
+        let user = UsageAccountIdentity(accountID: "a", organizationID: "personal", email: "a@example.com")
+        var team = user
+        team.organizationID = "company"
+        let provider = FakeAccountProvider(
+            service: .claude, accounts: [("cli", .defaultLogin), ("web", .web), (path, .directory)],
+            menuBarTarget: "cli")
+        provider.identities = ["cli": user, "web": team, path: team]
+        var prefs = UsageAccountPreferences()
+        prefs.managedClaudeLogins = [path: team]
+        XCTAssertTrue(prefs.save(to: defaults).accepted)
+        let controller = UsageAccountsController(
+            providers: [provider], defaults: defaults, isAutomaticRefreshEnabled: { false },
+            isServiceEnabled: { _ in true })
+        await controller.discoverAndWait()
+        let company = try XCTUnwrap(controller.accounts[.claude]?.first { $0.identity == team })
+        XCTAssertEqual(company.sources.count, 2)
+        controller.recordServerRetry(600, for: .claudeWeb(reference: "web", organization: nil))
+        controller.showInMenuBar(company)
+        try await waitUntil { controller.states[company.id]?.fetchedAt != nil }
+        XCTAssertEqual(provider.fetches, [path])
+        XCTAssertEqual(provider.menuBarTarget, "cli")
+        XCTAssertTrue(controller.isMenuBarSelected(company))
+
+        controller.recordServerRetry(500, for: .claudeCode(source: path, identity: team))
+        XCTAssertNotNil(controller.managedClaudeSnapshot()?.nextRefreshAllowedAt)
+        XCTAssertNil(controller.refreshManagedClaudeSelection(force: true))
+        let personal = try XCTUnwrap(controller.accounts[.claude]?.first { $0.isDefaultLogin })
+        controller.showInMenuBar(personal)
+        XCTAssertNil(controller.managedClaudeSnapshot())
+        XCTAssertTrue(controller.isMenuBarSelected(personal))
     }
 
     func testDisplayOrderPersistsAcrossRediscoveryAndMenuBarChanges() async throws {
@@ -650,6 +749,79 @@ final class UsageAccountsControllerTests: XCTestCase {
         sut.showDefaultCodexInMenuBar()
         XCTAssertEqual(sut.codexMenuBarTarget, .defaultLogin)
         XCTAssertEqual(sut.orderedAccounts(for: .codex).first?.identity.organizationID, "personal")
+    }
+
+    func testRejectedClaudeMenuBarSwitchKeepsCurrentUsageAndRediscoversAccounts() async throws {
+        let provider = FakeAccountProvider(
+            service: .claude, accounts: [("cli", .defaultLogin), ("web", .web)], menuBarTarget: "cli")
+        provider.identities = [
+            "cli": .init(accountID: "owner", organizationID: "personal", email: "owner@example.com"),
+            "web": .init(accountID: "owner", organizationID: "work", email: "owner@example.com"),
+        ]
+        let sut = controller([provider])
+        await sut.discoverAndWait()
+        let current = try XCTUnwrap(sut.accounts[.claude]?.first { $0.isDefaultLogin })
+        let destination = try XCTUnwrap(sut.accounts[.claude]?.first { $0.source(.web) != nil })
+        let source = try XCTUnwrap(current.source(.defaultLogin))
+        let owner = UsageAccountCandidate(source: source, identity: current.identity)
+        let observedAt = Date()
+        sut.bindRuntimeAccount(owner, for: .claude)
+        sut.rememberRuntimeUsage(.init(), account: owner, for: .claude, now: observedAt)
+        var reportedSelections: [String?] = []
+        sut.onClaudeDisplaySelection = { reportedSelections.append($0?.id) }
+        let discoveriesBeforeSwitch = provider.discoveries
+
+        provider.rejectMenuBarSwitch = true
+        sut.selectMenuBarAccount(destination.id, for: .claude)
+        XCTAssertTrue(sut.isMenuBarSelected(current))
+        XCTAssertEqual(sut.states[current.id]?.fetchedAt, observedAt)
+        XCTAssertTrue(reportedSelections.isEmpty)
+        XCTAssertNotNil(sut.preferenceSaveError)
+        try await waitUntil { provider.discoveries > discoveriesBeforeSwitch }
+
+        provider.rejectMenuBarSwitch = false
+        sut.selectMenuBarAccount(destination.id, for: .claude)
+        XCTAssertTrue(sut.isMenuBarSelected(destination))
+        XCTAssertEqual(reportedSelections, [destination.id])
+        XCTAssertNil(sut.preferenceSaveError)
+    }
+
+    func testConnectingClaudeWebLoginPublishesValidatedUsageWithoutAnotherFetch() async throws {
+        let provider = FakeAccountProvider(
+            service: .claude, accounts: [("cli", .defaultLogin), ("web", .web)], menuBarTarget: "cli")
+        let identity = UsageAccountIdentity(accountID: "web-user", organizationID: "work", email: "web@example.com")
+        provider.identities["web"] = identity
+        let sut = controller([provider], automatic: { false })
+        let usage = try JSONDecoder().decode(
+            ClaudeUsageResponse.self, from: Data(#"{"five_hour":{"utilization":42}}"#.utf8))
+        let validation = ClaudeValidatedWebSession(usage: usage, identity: identity)
+        let observedAt = Date()
+        let savedRevision = try UsageAccountCredentialRevision.web(sessionKey: "verified", organizationID: "work")
+        provider.validateBinding = { binding in
+            guard binding.credentialRevision == savedRevision else { throw UsageAccountFetchError.accountChanged }
+        }
+
+        await sut.adoptValidatedClaudeWebUsage(
+            reference: "web", validation: validation, sessionKey: "verified", observedAt: observedAt)
+
+        let row = try XCTUnwrap(sut.accounts[.claude]?.first { $0.source(.web) != nil })
+        XCTAssertEqual(sut.states[row.id]?.fetchedAt, observedAt)
+        guard case .claude(let cached) = sut.cachedComparisonPayload(for: row) else {
+            return XCTFail("Expected usage for the verified login")
+        }
+        XCTAssertEqual(cached.fiveHour?.utilization, 42)
+        XCTAssertEqual(provider.menuBarTarget, "cli")
+        XCTAssertFalse(sut.isMultiAccountEnabled(.claude))
+        XCTAssertTrue(provider.fetches.isEmpty)
+
+        await sut.adoptValidatedClaudeWebUsage(
+            reference: "web", validation: validation, sessionKey: "replaced",
+            observedAt: observedAt.addingTimeInterval(10))
+        await sut.adoptValidatedClaudeWebUsage(
+            reference: "web", validation: validation, sessionKey: "verified",
+            observedAt: observedAt.addingTimeInterval(-10))
+        XCTAssertEqual(sut.states[row.id]?.fetchedAt, observedAt)
+        XCTAssertTrue(provider.fetches.isEmpty)
     }
 
     func testVerifiedClaudeSelectionImmediatelyKeepsRawModelWindowsAndOriginalTimeDuringDetailRefresh() async throws {
@@ -1474,7 +1646,10 @@ final class FakeAccountProvider: UsageAccountProvider, UsageAccountMenuBarPolicy
 
     var currentTarget: String? { menuBarTarget }
     func target(for account: UsageAccount) -> String? { account.sources.first?.reference }
-    func show(_ target: String) { menuBarTarget = target }
+    var rejectMenuBarSwitch = false
+    func show(_ target: String) {
+        if !rejectMenuBarSwitch { menuBarTarget = target }
+    }
 
     func defaultChoice(among visible: [UsageAccount]) -> UsageAccountMenuBarDefault? {
         guard let preferredDefault, let account = visible.first(where: { target(for: $0) == preferredDefault }) else {

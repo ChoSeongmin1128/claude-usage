@@ -118,30 +118,36 @@ final class CompactAccountStatusTests: XCTestCase {
     func testAccountGroupsRenderQuotaModelAndResetCreditsTogetherAtBothPopoverWidths() throws {
         var available = gaugeRow(id: "team", name: "Atlas", five: 32, weekly: 58, state: .current)
         available.resetCreditSummary = .init(items: [], availableCount: 27)
+        available.menuBarSelection = .selected
         var empty = gaugeRow(id: "home", name: "Beacon", five: 7, weekly: 24, state: .stale)
         empty.resetCreditSummary = .init(items: [], availableCount: 0)
+        empty.menuBarSelection = .available
         let unconfirmed = gaugeRow(
             id: "other", name: "Cedar International Workspace for Account Layout and Verification",
             five: 72, weekly: 86, state: .failed)
-        let rows = [available, empty, unconfirmed]
-        let sections = accountSections(rows) { row in
-            let credits: PopoverDisplaySection
-            if let summary = row.resetCreditSummary {
-                credits = .init(
-                    id: "claudeResetCredits", kind: .resetCredits, importance: .primary,
-                    payload: .resetCredits(.init(summary: summary, isNew: false)))
-            } else {
-                credits = .init(
-                    id: "claudeResetCredits", kind: .status, importance: .primary,
-                    payload: .status(.init(title: "초기화권", error: nil, statusText: "미확인")))
-            }
-            return quotaSections(row) + [
-                usageSection(id: "opus", title: "Opus", used: 65, reset: nil, isWeekly: true),
-                credits,
-            ]
+        var previous = gaugeRow(id: "previous", name: "Delta", five: 24, weekly: 42, state: .stale)
+        previous.previousResetCreditText = "이전 8개 / 12:34"
+        let comparison = MultiAccountPresentation(service: .claude, rows: [available, empty, unconfirmed, previous])
+        let catalog = try XCTUnwrap(UsageItemCatalogRegistry.catalog(for: .claude))
+        let suite = "GroupedAccountCredits.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = AppSettings(defaults: defaults)
+        let items = ["currentSession", "weeklyLimit", "claudeResetCredits"].map {
+            PopoverItemConfig(id: $0, visible: true)
         }
 
         for density in [PopoverDensity.compact, .standard] {
+            let sections = PopoverViewModel.accountDisplaySections(
+                for: comparison, catalog: catalog, items: items, density: density, settings: settings
+            ).map { section -> PopoverDisplaySection in
+                guard case .accountGroup(let group) = section.payload else { return section }
+                let model = usageSection(id: "opus", title: "Opus", used: 65, reset: nil, isWeekly: true)
+                return .init(
+                    id: section.id, kind: .accountGroup, importance: .primary,
+                    payload: .accountGroup(
+                        .init(row: group.row, title: group.title, sections: group.sections + [model])))
+            }
             let spec = PopoverLayoutMetrics.layoutSpec(
                 density: density, phase: .content, sections: sections,
                 rowCount: sections.reduce(0) { $0 + $1.displayRowCount })
@@ -163,7 +169,7 @@ final class CompactAccountStatusTests: XCTestCase {
 
             let ocr = try recognize(pixels)
             let text = Self.normalized(ocr)
-            let accounts = [("atlas", "27개"), ("beacon", "0개"), ("cedar", "미확인")]
+            let accounts = [("atlas", "27개"), ("beacon", "0개"), ("cedar", "미확인"), ("delta", "12:34")]
             var remainingText = text[...]
             for (index, account) in accounts.enumerated() {
                 let (alias, resetStatus) = account
@@ -180,6 +186,44 @@ final class CompactAccountStatusTests: XCTestCase {
             }
             for marker in ["확인실패", "이전값"] {
                 XCTAssertTrue(text.contains(marker), "Missing \(marker) in \(name): \(ocr)")
+            }
+        }
+    }
+
+    func testClaudeCreditVisibilityUsesEachPopoverSettingEvenWhenEveryAccountIsUnconfirmed() throws {
+        let suite = "UnconfirmedAccountCredits.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = AppSettings(defaults: defaults)
+        let catalog = try XCTUnwrap(UsageItemCatalogRegistry.catalog(for: .claude))
+        let id = "claudeResetCredits"
+        let rows = [
+            gaugeRow(id: "team", name: "Atlas", five: 32, weekly: 58, state: .current),
+            gaugeRow(id: "home", name: "Beacon", five: 7, weekly: 24, state: .checking),
+        ]
+        let comparison = MultiAccountPresentation(service: .claude, rows: rows)
+        for density in [PopoverDensity.standard, .compact] {
+            XCTAssertTrue(
+                PopoverViewModel.comparisonDisplayItemIDs(for: comparison, density: density, settings: settings)
+                    .contains(id))
+            for visible in [true, false] {
+                let item = PopoverItemConfig(id: id, visible: visible)
+                if density.isCompact {
+                    settings.setCompactPopoverItems([item], for: .claude)
+                } else {
+                    settings.setPopoverItems([item], for: .claude)
+                }
+                let items = settings.effectivePopoverItems(for: .claude, density: density).filter(\.visible)
+                let sections = PopoverViewModel.accountDisplaySections(
+                    for: comparison, catalog: catalog, items: items, density: density, settings: settings)
+                let creditStatuses = sections.compactMap { section -> String? in
+                    guard case .accountGroup(let group) = section.payload,
+                        let credit = group.sections.first(where: { $0.id == id }),
+                        case .status(let status) = credit.payload
+                    else { return nil }
+                    return status.statusText
+                }
+                XCTAssertEqual(creditStatuses, visible ? ["미확인", "미확인"] : [])
             }
         }
     }
@@ -576,7 +620,7 @@ final class CompactAccountStatusTests: XCTestCase {
         XCTAssertTrue(ClaudeWebLoginOption.originals(for: account, logins: logins).isEmpty)
     }
 
-    func testClaudeAddSheetOffersExistingAndNewLoginBeforeSelectingOrganizations() async throws {
+    func testClaudeAlternateAddSheetLeavesOrganizationSelectionToAccountRows() async throws {
         let suite = "ClaudeAddSheet." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -627,10 +671,11 @@ final class CompactAccountStatusTests: XCTestCase {
         let image = try XCTUnwrap(bitmap.cgImage)
         attach(NSImage(cgImage: image, size: host.bounds.size), name: "Claude-account-add")
         let text = Self.normalized(try recognize(image))
-        XCTAssertFalse(text.contains("조직선택"))
-        for expected in ["기존로그인", "브라우저에서claude로그인", "다른연결방법"] {
+        XCTAssertFalse(text.contains("same@example.com"))
+        for expected in ["추가할계정이메일", "claude에로그인", "다른연결방법"] {
             XCTAssertTrue(text.contains(expected), "Expected \(expected) in \(text)")
         }
+        XCTAssertFalse(text.contains("표시할조직선택"))
         XCTAssertFalse(text.contains("폴더선택"))
         XCTAssertFalse(text.contains("세션키직접입력"))
     }

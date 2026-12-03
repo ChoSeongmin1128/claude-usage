@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 nonisolated enum ClaudeCodeCLI {
@@ -8,12 +9,41 @@ nonisolated enum ClaudeCodeCLI {
         case unavailable
     }
 
+    enum BrowserLoginOutcome: Equatable, Sendable {
+        case authenticated(AuthStatus)
+        case executableNotFound
+        case failed
+        case cancelled
+    }
+
     struct AuthStatus: Equatable, Sendable {
         let loggedIn: Bool
         let email: String?
+        let authMethod: String?
+        let configDirectory: String?
+
+        init?(data: Data) {
+            guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                let loggedIn = object["loggedIn"] as? Bool
+            else { return nil }
+            self.loggedIn = loggedIn
+            email = object["email"] as? String
+            authMethod = object["authMethod"] as? String
+            configDirectory = object["configDirectory"] as? String
+        }
+
+        func isEmpty(in directory: String) -> Bool {
+            configDirectory == directory && !loggedIn && authMethod == "none"
+        }
+
+        func isSubscriptionLogin(in directory: String) -> Bool {
+            configDirectory == directory && loggedIn && authMethod == "claude.ai"
+                && email?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        }
     }
 
     static let commandTimeout: TimeInterval = 30
+    private static let browserLoginTimeout: TimeInterval = 300
     static let refreshInterval: TimeInterval = 600
 
     static func executable(home: URL = FileManager.default.realHomeDirectory) -> URL? {
@@ -46,6 +76,51 @@ nonisolated enum ClaudeCodeCLI {
             let selection = executableResolver.cachedSelection()
         else { return nil }
         return await authStatus(selection: selection, configDirectoryValue: configDirectoryValue)
+    }
+
+    static func loginInBrowser(configDirectory: URL) async -> BrowserLoginOutcome {
+        guard AppRuntimeEnvironment.mayRunInstalledClaudeCode else { return .failed }
+        let selection = await executableResolver.resolve()
+        guard !Task.isCancelled else { return .cancelled }
+        guard let selection else { return .executableNotFound }
+        guard let directory = managedConfigValue(configDirectory), mkdir(directory, 0o700) == 0 else { return .failed }
+
+        let before = await authStatus(selection: selection, configDirectoryValue: directory)
+        guard !Task.isCancelled else { return .cancelled }
+        guard before?.isEmpty(in: directory) == true else { return .failed }
+
+        let result = await run(
+            selection: selection, arguments: ["auth", "login"], configDirectoryValue: directory,
+            timeout: browserLoginTimeout)
+        guard !Task.isCancelled else { return .cancelled }
+        guard result?.succeeded == true else { return .failed }
+
+        let after = await authStatus(selection: selection, configDirectoryValue: directory)
+        guard !Task.isCancelled else { return .cancelled }
+        guard let after, after.isSubscriptionLogin(in: directory) else { return .failed }
+        return .authenticated(after)
+    }
+
+    static func logoutManaged(configDirectory: URL) async -> Bool {
+        guard AppRuntimeEnvironment.mayRunInstalledClaudeCode,
+            let directory = managedConfigValue(configDirectory),
+            (try? configDirectory.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+            let selection = await executableResolver.resolve(),
+            !Task.isCancelled,
+            let status = await authStatus(selection: selection, configDirectoryValue: directory),
+            status.configDirectory == directory,
+            status.authMethod == "claude.ai" || status.authMethod == "none",
+            !Task.isCancelled
+        else { return false }
+        return await run(selection: selection, arguments: ["auth", "logout"], configDirectoryValue: directory)?
+            .succeeded == true
+    }
+
+    private static func managedConfigValue(_ directory: URL) -> String? {
+        guard directory.isFileURL, UUID(uuidString: directory.lastPathComponent) != nil,
+            directory.path == directory.standardizedFileURL.resolvingSymlinksInPath().path
+        else { return nil }
+        return directory.path
     }
 
     static func refreshLogin(configDirectoryValue: String?) async -> RefreshOutcome {
@@ -83,16 +158,15 @@ nonisolated enum ClaudeCodeCLI {
     ) async -> AuthStatus? {
         guard
             let output = await run(
-                selection: selection, arguments: ["auth", "status", "--json"],
-                configDirectoryValue: configDirectoryValue),
-            let object = try? JSONSerialization.jsonObject(with: output.data) as? [String: Any],
-            let loggedIn = object["loggedIn"] as? Bool
+                selection: selection, arguments: ["auth", "status"],
+                configDirectoryValue: configDirectoryValue)
         else { return nil }
-        return AuthStatus(loggedIn: loggedIn, email: object["email"] as? String)
+        return AuthStatus(data: output.data)
     }
 
     private static func run(
-        selection: ClaudeCodeExecutableSelection, arguments: [String], configDirectoryValue: String?
+        selection: ClaudeCodeExecutableSelection, arguments: [String], configDirectoryValue: String?,
+        timeout: TimeInterval = commandTimeout
     ) async -> ExternalCommand.Output? {
         guard AppRuntimeEnvironment.mayRunInstalledClaudeCode, selection.isCurrent else { return nil }
         let work = AppStoragePaths.claudeCLIWorkDirectory()
@@ -101,7 +175,7 @@ nonisolated enum ClaudeCodeCLI {
             selection.executableURL, arguments: arguments,
             environment: environment(
                 configDirectoryValue: configDirectoryValue, additionalSearchDirectories: selection.searchDirectories),
-            currentDirectory: work, timeout: commandTimeout)
+            currentDirectory: work, timeout: timeout)
     }
 }
 

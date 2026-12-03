@@ -185,8 +185,12 @@ extension AppDelegate {
             },
             onAddClaudeWebLogin: { [weak self] method in
                 switch method {
-                case .browserLogin(let family):
-                    self?.showLoginWindow(startChromeImportOnOpen: true, importFamily: family, addingWebLogin: true)
+                case .claudeCodeLogin:
+                    self?.usageAccountsController.beginManagedClaudeLogin()
+                case .browserLogin(let family, let email):
+                    self?.showLoginWindow(
+                        startChromeImportOnOpen: true, importFamily: family, addingWebLogin: true,
+                        expectedAccountEmail: email)
                 case .browserImport:
                     self?.showLoginWindow(startChromeImportOnOpen: true, addingWebLogin: true)
                 case .inAppLogin:
@@ -263,6 +267,10 @@ extension AppDelegate {
 
     /// 처음 설정과 같은 순서: Claude Code 로그인, 브라우저 로그인 가져오기, 없으면 로그인 방법 선택.
     func reconnectClaude() {
+        if let account = usageAccountsController.managedClaudeSelection {
+            usageAccountsController.requestReconnect(service: .claude, accountID: account.id)
+            return
+        }
         if ClaudeAccountStore.shared.activeWebAccount() != nil {
             retryClaudeUsageFromUser(reconnect: true)
             return
@@ -287,18 +295,28 @@ extension AppDelegate {
 
     private func addWebLogin(
         _ key: String, displayName: String?, source: ClaudeAccountSource?, sourceDetail: String?,
-        browserSource: ClaudeBrowserSource?
+        browserSource: ClaudeBrowserSource?, expectedAccountEmail: String? = nil
     ) async throws {
         let store = ClaudeAccountStore.shared
         let reference = ClaudeAccountStore.webSessionAccountID(fingerprint: ClaudeAccountStore.fingerprint(for: key))
         let preferred = userSelectedPreferredOrganizationID(forSessionKey: key)
         let validator = ClaudeAPIService(sessionKey: key, validationOwnerStore: .shared)
         await validator.updatePreferredOrganizationID(preferred)
-        let validated = try await validator.validateWebSession()
+        let validated = try await validator.validateWebSession(expectedEmail: expectedAccountEmail)
+        let observedAt = Date()
         try Task.checkCancellation()
         let identity = validated.identity
-        let alert = NSAlert()
         let exists = store.accounts().contains { $0.id == reference }
+        let otherRows = usageAccountsController.orderedAccounts(for: .claude)
+        if let expectedAccountEmail {
+            let alreadyConnected =
+                exists
+                || otherRows.contains {
+                    $0.identity.mergeKey == identity.mergeKey && $0.source(.web) != nil
+                }
+            if alreadyConnected { throw ClaudeAccountAdditionIssue.alreadyConnected(email: expectedAccountEmail) }
+        }
+        let alert = NSAlert()
         alert.messageText = exists ? "이미 연결된 Claude 로그인입니다" : "이 Claude 계정을 연결할까요?"
         alert.informativeText = [identity.email, identity.organizationName ?? identity.organizationID]
             .compactMap { $0 }.joined(separator: " / ")
@@ -306,14 +324,14 @@ extension AppDelegate {
         alert.addButton(withTitle: "취소")
         guard alert.runModal() == .alertFirstButtonReturn else { throw CancellationError() }
         try Task.checkCancellation()
-        let otherRows = usageAccountsController.orderedAccounts(for: .claude)
         try store.addVerifiedWebLogin(
             sessionKey: key, identity: identity,
             origin: .init(
                 source: source, sourceDetail: sourceDetail, browserSource: browserSource, displayName: displayName),
             showTogether: otherRows.contains { $0.identity.mergeKey != identity.mergeKey }
                 || store.accounts().contains { $0.id != reference && otherRows.isEmpty })
-        await usageAccountsController.discoverAndWait()
+        await usageAccountsController.adoptValidatedClaudeWebUsage(
+            reference: reference, validation: validated, sessionKey: key, observedAt: observedAt)
         usageAccountsController.refreshIfNeeded()
     }
 
@@ -324,6 +342,7 @@ extension AppDelegate {
         startEmbeddedWebOnOpen: Bool = false,
         importFamily: ClaudeBrowserFamily? = nil,
         addingWebLogin: Bool = false,
+        expectedAccountEmail: String? = nil,
         replacingWebConnection: ClaudeWebSessionRecoveryCoordinator.Request? = nil
     ) {
         pendingClaudeWebRecovery = replacingWebConnection
@@ -349,6 +368,7 @@ extension AppDelegate {
                 startCLIActivationOnOpen: startCLIActivationOnOpen,
                 startEmbeddedWebOnOpen: startEmbeddedWebOnOpen,
                 importFamily: importFamily,
+                expectedAccountEmail: expectedAccountEmail,
                 onSessionKeyFound: { [weak self] key, displayName, source, sourceDetail, browserSource in
                     guard let self else { return }
 
@@ -379,7 +399,7 @@ extension AppDelegate {
                         if addingWebLogin {
                             try await self.addWebLogin(
                                 key, displayName: displayName, source: source, sourceDetail: sourceDetail,
-                                browserSource: browserSource)
+                                browserSource: browserSource, expectedAccountEmail: expectedAccountEmail)
                             return
                         }
                         let initial = ClaudeAccountStore.shared.activeAccount()

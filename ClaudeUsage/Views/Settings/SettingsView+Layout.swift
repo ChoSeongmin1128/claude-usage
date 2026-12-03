@@ -70,6 +70,7 @@ extension SettingsView {
         settingsLayoutWithChanges
             .background(SettingsFocusDismissalMonitor())
             .environment(\.usagePaceMarkerVisible, settings.usagePaceMarkerVisible)
+            .modifier(OptionalClaudeManagedLoginPresenter(controller: usageAccounts))
     }
 
     var settingsLayout: some View {
@@ -456,7 +457,7 @@ extension SettingsView {
 
     private func startAddingAccount(_ method: UsageAccountAddMethod) {
         switch method {
-        case .browserLogin, .browserImport, .inAppLogin:
+        case .browserLogin, .browserImport, .inAppLogin, .claudeCodeLogin:
             onAddClaudeWebLogin?(method)
         case .sessionKey:
             onBeginAddingClaudeSession?()

@@ -16,6 +16,7 @@ struct LoginWindowView: View {
     var startCLIActivationOnOpen: Bool
     var startEmbeddedWebOnOpen: Bool
     var importFamily: ClaudeBrowserFamily?
+    var expectedAccountEmail: String?
     var onSessionKeyFound: (String, String?, ClaudeAccountSource?, String?, ClaudeBrowserSource?) async throws -> Void
     var onActivateCLI: () async throws -> ActivationSummary
     var onLoadCLIPreview: () async -> CLIPreview?
@@ -28,6 +29,7 @@ struct LoginWindowView: View {
         startCLIActivationOnOpen: Bool = false,
         startEmbeddedWebOnOpen: Bool = false,
         importFamily: ClaudeBrowserFamily? = nil,
+        expectedAccountEmail: String? = nil,
         onSessionKeyFound:
             @escaping (String, String?, ClaudeAccountSource?, String?, ClaudeBrowserSource?) async throws -> Void,
         onActivateCLI: @escaping () async throws -> ActivationSummary,
@@ -40,6 +42,7 @@ struct LoginWindowView: View {
         self.startCLIActivationOnOpen = startCLIActivationOnOpen
         self.startEmbeddedWebOnOpen = startEmbeddedWebOnOpen
         self.importFamily = importFamily
+        self.expectedAccountEmail = expectedAccountEmail
         self.onSessionKeyFound = onSessionKeyFound
         self.onActivateCLI = onActivateCLI
         self.onLoadCLIPreview = onLoadCLIPreview
@@ -179,6 +182,7 @@ struct LoginWindowView: View {
     }
 
     private var canGoBack: Bool {
+        guard expectedAccountEmail == nil else { return false }
         switch step {
         case .methodSelection: return false
         case .success: return false
@@ -187,6 +191,7 @@ struct LoginWindowView: View {
     }
 
     private var headerTitle: String {
+        if expectedAccountEmail != nil { return "Claude 계정 추가" }
         switch step {
         case .methodSelection: return "Claude 로그인"
         case .chromeImporting, .chromeCandidates, .chromeUnavailable, .fullDiskAccess, .chromeActivating:
@@ -207,11 +212,11 @@ struct LoginWindowView: View {
 
     private var footerBar: some View {
         HStack(spacing: AppDesign.Space.label) {
-            Button("직접 입력") {
-                onOpenAdvancedSettings()
+            if expectedAccountEmail == nil {
+                Button("직접 입력") { onOpenAdvancedSettings() }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(AppDesign.Text.secondary)
             }
-            .buttonStyle(.borderless)
-            .foregroundStyle(AppDesign.Text.secondary)
 
             Spacer()
 
@@ -393,7 +398,7 @@ struct LoginWindowView: View {
     private func chromeCandidatesView(_ candidates: [ClaudeBrowserImportedSession]) -> some View {
         ScrollView {
             VStack(spacing: AppDesign.Space.row) {
-                Text("가져올 프로필을 고르세요")
+                Text(expectedAccountEmail.map { "\($0)로 로그인한 프로필을 선택하세요" } ?? "가져올 프로필을 고르세요")
                     .font(AppDesign.Typography.callout)
                     .foregroundStyle(AppDesign.Text.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -452,8 +457,10 @@ struct LoginWindowView: View {
                         openBrowserForClaude()
                     }
                 }
-                Button("다른 방법으로 로그인") {
-                    step = .methodSelection
+                if expectedAccountEmail == nil {
+                    Button("다른 방법으로 로그인") { step = .methodSelection }
+                } else {
+                    Button("계정 확인") { startChromeImport(family: resolvedFamily ?? importFamily) }
                 }
             }
             .padding(.top, AppDesign.Space.row)
@@ -575,12 +582,14 @@ struct LoginWindowView: View {
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, AppDesign.Space.page)
             }
-            Text(summary.methodLabel)
-                .font(AppDesign.Typography.caption)
-                .padding(.horizontal, AppDesign.Space.label)
-                .padding(.vertical, AppDesign.Space.compact)
-                .background(Color.green.opacity(0.12), in: Capsule())
-                .foregroundStyle(.green)
+            if !summary.methodLabel.isEmpty {
+                Text(summary.methodLabel)
+                    .font(AppDesign.Typography.caption)
+                    .padding(.horizontal, AppDesign.Space.label)
+                    .padding(.vertical, AppDesign.Space.compact)
+                    .background(Color.green.opacity(0.12), in: Capsule())
+                    .foregroundStyle(.green)
+            }
             Button("완료") { onCancel() }
                 .controlSize(.large)
                 .padding(.top, AppDesign.Space.row)
@@ -603,14 +612,16 @@ struct LoginWindowView: View {
                 .padding(.horizontal, AppDesign.Space.page)
             HStack(spacing: AppDesign.Space.label) {
                 if let destination = context.retryDestination {
-                    Button("다시 시도") { retry(to: destination) }
+                    Button(expectedAccountEmail == nil ? "다시 시도" : "계정 확인") { retry(to: destination) }
                         .keyboardShortcut(.defaultAction)
                 }
-                Button("다른 방법으로 로그인") {
-                    step = .methodSelection
-                }
-                Button("직접 입력") {
-                    onOpenAdvancedSettings()
+                if expectedAccountEmail == nil {
+                    Button("다른 방법으로 로그인") { step = .methodSelection }
+                    Button("직접 입력") { onOpenAdvancedSettings() }
+                } else {
+                    Button("Claude에 로그인") {
+                        ClaudeBrowserLoginDetector.openLoginPage(in: resolvedFamily ?? importFamily)
+                    }
                 }
             }
             .padding(.top, AppDesign.Space.row)
@@ -718,6 +729,9 @@ struct LoginWindowView: View {
             try await onSessionKeyFound(
                 candidate.sessionKey, candidate.displayName, .chromeProfile, candidate.sourceDetail,
                 ClaudeBrowserSource(family: candidate.family, profileName: candidate.profileName))
+            if let expectedAccountEmail {
+                return ActivationSummary(title: "계정을 추가했습니다", detail: expectedAccountEmail, methodLabel: "")
+            }
             return ActivationSummary(
                 title: "\(methodLabel) 로그인을 연결했습니다",
                 detail: detail.isEmpty ? nil : detail, methodLabel: methodLabel)
@@ -758,7 +772,12 @@ struct LoginWindowView: View {
             isEmbeddedActivating = false
             switch result {
             case .success(let summary): step = .success(summary)
-            case .failure(is CancellationError): step = .methodSelection
+            case .failure(is CancellationError):
+                if expectedAccountEmail == nil {
+                    step = .methodSelection
+                } else {
+                    onCancel()
+                }
             case .failure(let error):
                 step = .failure(FailureContext(message: error.localizedDescription, retryDestination: retryDestination))
             }

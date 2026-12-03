@@ -113,6 +113,39 @@ struct MenuBarProviderRenderKey: Equatable, Sendable {
     let accessibilityValue: String?
     let isStale: Bool
     var resetCreditBadge: String? = nil
+
+    func hasSameImage(as other: Self) -> Bool {
+        kind == other.kind
+            && regularText == other.regularText
+            && condensedText == other.condensedText
+            && resetText == other.resetText
+            && showsProviderIcon == other.showsProviderIcon
+            && visual.hasSameImage(as: other.visual)
+            && statusIndicator == other.statusIndicator
+            && isStale == other.isStale
+            && resetCreditBadge == other.resetCreditBadge
+    }
+}
+
+extension MenuBarProviderRenderKey.Visual {
+    fileprivate func hasSameImage(as other: Self) -> Bool {
+        guard case let .antigravity(lhs, lhsDesign, lhsColor, lhsArrangement) = self,
+            case let .antigravity(rhs, rhsDesign, rhsColor, rhsArrangement) = other
+        else { return self == other }
+        return lhsDesign == rhsDesign && lhsColor == rhsColor && lhsArrangement == rhsArrangement
+            && lhs.isVisible == rhs.isVisible
+            && lhs.showsProviderIcon == rhs.showsProviderIcon
+            && lhs.style == rhs.style
+            && lhs.selectedLaneID == rhs.selectedLaneID
+            && lhs.gaugePercentage == rhs.gaugePercentage
+            && lhs.gauges == rhs.gauges
+            && lhs.showsGaugeLabels == rhs.showsGaugeLabels
+            && lhs.showsGaugePercentage == rhs.showsGaugePercentage
+            && lhs.tone == rhs.tone
+            && lhs.selectedIndicator == rhs.selectedIndicator
+            && lhs.selectedVisualValues == rhs.selectedVisualValues
+            && lhs.selectedVisualConfiguration == rhs.selectedVisualConfiguration
+    }
 }
 
 struct MenuBarRenderKey: Equatable, Sendable {
@@ -125,20 +158,35 @@ struct MenuBarRenderKey: Equatable, Sendable {
     let appearance: MenuBarAppearanceKey
     let usesHighContrastText: Bool
     let layout: Layout
+
+    func hasSameImage(as other: Self) -> Bool {
+        guard appearance == other.appearance, usesHighContrastText == other.usesHighContrastText else { return false }
+        switch (layout, other.layout) {
+        case (.placeholder, .placeholder): return true
+        case let (.single(lhs), .single(rhs)): return lhs.hasSameImage(as: rhs)
+        case let (.multiple(lhs), .multiple(rhs)): return lhs.elementsEqual(rhs) { $0.hasSameImage(as: $1) }
+        default: return false
+        }
+    }
 }
 
 struct MenuBarContentApplicationState: Equatable {
+    enum Update: Equatable {
+        case unchanged, metadata, image
+    }
+
     private(set) var lastKey: MenuBarRenderKey?
 
-    mutating func shouldApply(
+    mutating func update(
         _ key: MenuBarRenderKey,
         force: Bool
-    ) -> Bool {
+    ) -> Update {
         guard force || key != lastKey else {
-            return false
+            return .unchanged
         }
+        let update: Update = !force && lastKey?.hasSameImage(as: key) == true ? .metadata : .image
         lastKey = key
-        return true
+        return update
     }
 
     mutating func reset() {

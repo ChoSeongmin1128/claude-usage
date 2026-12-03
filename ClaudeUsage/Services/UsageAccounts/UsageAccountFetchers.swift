@@ -56,9 +56,11 @@ nonisolated enum ClaudeWebUsageFetcher {
         try Task.checkCancellation()
         let usageData: Data
         do {
-            usageData = try await send(
-                webRequest(ClaudeEndpoints.webUsageURL(organizationID: organization.id), sessionKey: sessionKey),
-                session)
+            let (data, response) = try await session.data(
+                for: webRequest(ClaudeEndpoints.webUsageURL(organizationID: organization.id), sessionKey: sessionKey))
+            ClaudeResetCreditDiagnostics.record(data, response: response, route: .web)
+            try check(data, response)
+            usageData = data
         } catch UsageAccountFetchError.rateLimited(let retryAfter) where reportsRateLimitOrganization {
             throw ClaudeWebUsageRateLimit(retryAfter: retryAfter, organizationID: organization.id)
         }
@@ -80,11 +82,10 @@ nonisolated enum ClaudeWebUsageFetcher {
             timeoutInterval: ClaudeEndpoints.requestTimeout)
         ClaudeEndpoints.applyOAuthHeaders(to: &request, accessToken: accessToken)
         var (data, response) = try await session.data(for: request)
-        if let status = (response as? HTTPURLResponse)?.statusCode,
-            ClaudeEndpoints.rejectsOptionalUsageQuery(status: status, data: data)
-        {
+        if ClaudeResetCreditDiagnostics.recordOAuthQueryResponse(data, response: response) {
             request.url = ClaudeEndpoints.oauthUsageURLWithoutResetCredits
             (data, response) = try await session.data(for: request)
+            ClaudeResetCreditDiagnostics.record(data, response: response, route: .oauth, query: .withoutQueryFallback)
         }
         try check(data, response)
         guard let usage = try? JSONDecoder().decode(ClaudeUsageResponse.self, from: data) else {

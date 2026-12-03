@@ -52,6 +52,7 @@ struct PopoverAccountRowData: Identifiable {
     var email: String?
     var scopeName: String?
     var resetCreditSummary: ResetCreditSummary?
+    var previousResetCreditText: String?
     var resetCreditIsNew = false
     var resetCreditReceipt: ResetCreditSeenReceipt?
     var comparisonExpiresAt: Date?

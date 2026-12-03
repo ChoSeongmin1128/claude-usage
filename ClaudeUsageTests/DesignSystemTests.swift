@@ -2484,6 +2484,16 @@ extension DesignSystemTests {
         lastGrip.mouseUp(with: try event(.leftMouseUp, at: outside))
         try await settle()
         XCTAssertEqual(accounts.displayAccounts(for: .claude).map(\.id), [initial[1], initial[2], initial[0]])
+
+        let firstGrip = try surface(initial[1])
+        let firstCenter = try center(initial[1])
+        let middleCenter = try center(initial[2])
+        let dropBelowMiddle = CGPoint(x: firstCenter.x, y: middleCenter.y + (last.y - middleCenter.y) * 0.30)
+        firstGrip.mouseDown(with: try event(.leftMouseDown, at: firstCenter))
+        firstGrip.mouseDragged(with: try event(.leftMouseDragged, at: dropBelowMiddle))
+        firstGrip.mouseUp(with: try event(.leftMouseUp, at: dropBelowMiddle))
+        try await settle()
+        XCTAssertEqual(accounts.displayAccounts(for: .claude).map(\.id), [initial[2], initial[1], initial[0]])
         XCTAssertFalse(window.isVisible)
     }
 }

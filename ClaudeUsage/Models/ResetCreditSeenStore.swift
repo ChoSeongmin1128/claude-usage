@@ -9,12 +9,19 @@ nonisolated struct ResetCreditSeenReceipt: Equatable, Hashable, Sendable {
 nonisolated enum ResetCreditSeenStore {
     static let key = AppIdentifiers.defaultsKey("resetCreditState.v2")
 
+    struct ClaudeObservation: Codable, Equatable, Sendable {
+        let source: UsageAccountSource
+        let observedAt: Date
+        let count: Int
+    }
+
     struct Record: Codable, Equatable, Sendable {
         var count: Int
         var knownIDs: Set<String>
         var identityDetailsComplete: Bool
         var revision = 0
         var isNew = false
+        var claudeObservation: ClaudeObservation?
     }
 
     struct State: Codable, Equatable, Sendable {
@@ -23,7 +30,8 @@ nonisolated enum ResetCreditSeenStore {
     }
 
     static func observe(
-        summary: ResetCreditSummary?, count: Int?, accountKey: String?, defaults: UserDefaults = .standard
+        summary: ResetCreditSummary?, count: Int?, accountKey: String?,
+        claudeObservation: ClaudeObservation? = nil, defaults: UserDefaults = .standard
     ) {
         guard let accountKey, !accountKey.isEmpty, let count, count >= 0 else { return }
         var state = load(defaults)
@@ -45,9 +53,18 @@ nonisolated enum ResetCreditSeenStore {
             record.isNew = false
             record.knownIDs = []
         }
+        if let claudeObservation,
+            previous?.claudeObservation.map({ $0.observedAt <= claudeObservation.observedAt }) ?? true
+        {
+            record.claudeObservation = claudeObservation
+        }
         guard record != previous else { return }
         state.records[accountKey] = record
         save(state, defaults)
+    }
+
+    static func lastClaudeObservation(accountKey: String, defaults: UserDefaults = .standard) -> ClaudeObservation? {
+        load(defaults).records[accountKey]?.claudeObservation
     }
 
     static func receipt(

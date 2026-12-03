@@ -42,7 +42,261 @@ final class UsageAccountsController: ObservableObject {
     @Published private(set) var recoveryNotices: [String: String] = [:]
     @Published private(set) var reconnectTarget: UsageAccount?
 
+    enum ManagedClaudeLoginStep: Equatable {
+        case intro, waiting, verifying, confirm(UsageAccountIdentity), failed(String, offerInstallation: Bool = false)
+    }
+
+    @Published private(set) var managedClaudeLoginStep: ManagedClaudeLoginStep?
+    @Published private(set) var managedClaudeLoginBusy = false
+    private var managedClaudeLoginTask: Task<Void, Never>?
+    private var pendingManagedClaudeLogin: UsageAccountFetchBinding?
+    private var managedClaudeReconnect: UsageAccount?
+    private var disconnectingManagedClaude: Set<String> = []
+
     var onWebReconnect: ((UsageAccount) -> Void)?
+    var onManagedClaudeReconnect: ((UsageAccount) -> Void)?
+    var onManagedClaudeConnected: (() -> Void)?
+    var onEnterManagedClaudeDisplay: (() -> Void)?
+
+    func beginManagedClaudeLogin(reconnecting account: UsageAccount? = nil) {
+        guard managedClaudeLoginStep == nil, !isStopped else { return }
+        managedClaudeReconnect = account
+        managedClaudeLoginStep = .intro
+    }
+
+    var managedClaudeReconnectIdentity: UsageAccountIdentity? { managedClaudeReconnect?.identity }
+
+    func launchManagedClaudeLogin() {
+        guard managedClaudeLoginTask == nil, managedClaudeLoginStep != nil, pendingManagedClaudeLogin == nil,
+            let provider = provider(for: .claude) as? ClaudeUsageAccountProvider
+        else { return }
+        managedClaudeLoginStep = .waiting
+        managedClaudeLoginBusy = true
+        managedClaudeLoginTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                managedClaudeLoginTask = nil
+                managedClaudeLoginBusy = false
+            }
+            let directory: URL
+            do {
+                directory = try provider.prepareManagedLoginDirectory()
+            } catch {
+                if managedClaudeLoginStep != nil, !Task.isCancelled {
+                    managedClaudeLoginStep = .failed("계정 연결을 시작하지 못했습니다.")
+                }
+                return
+            }
+            let outcome = await ClaudeCodeCLI.loginInBrowser(configDirectory: directory)
+            let step: ManagedClaudeLoginStep
+            switch outcome {
+            case .authenticated(let status):
+                do {
+                    let binding = try await provider.verifyManagedLogin(at: directory, email: status.email)
+                    let candidate = binding.account
+                    if let target = managedClaudeReconnect, target.identity.mergeKey != candidate.identity.mergeKey {
+                        step = .failed(
+                            "다른 계정이나 조직으로 로그인했습니다. \(target.identity.organizationName ?? target.identity.email ?? "기존 계정")으로 다시 로그인하세요."
+                        )
+                    } else if managedClaudeReconnect == nil,
+                        preferences.managedClaudeLogins.values.contains(where: {
+                            $0.mergeKey == candidate.identity.mergeKey
+                        })
+                    {
+                        step = .failed("이미 연결된 조직입니다. 브라우저에서 다른 조직이나 계정을 선택하세요.")
+                    } else {
+                        try Task.checkCancellation()
+                        guard managedClaudeLoginStep != nil else { throw CancellationError() }
+                        pendingManagedClaudeLogin = binding
+                        managedClaudeLoginStep = .confirm(candidate.identity)
+                        return
+                    }
+                } catch UsageAccountFetchError.needsPermission {
+                    step = .failed("로그인은 끝났지만 이 Mac에서 계정 정보를 확인하지 못했습니다. 키체인 접근을 확인한 뒤 다시 시도하세요.")
+                } catch {
+                    step = .failed("로그인한 조직을 확인하지 못했습니다. 브라우저에서 조직을 확인한 뒤 다시 시도하세요.")
+                }
+            case .executableNotFound:
+                step = .failed("계정을 연결하려면 이 Mac에 Claude Code가 필요합니다.", offerInstallation: true)
+            case .failed:
+                step = .failed("브라우저 로그인을 완료하지 못했습니다. Claude Code를 최신 버전으로 업데이트한 뒤 다시 시도하세요.")
+            case .cancelled:
+                step = .failed("로그인을 취소했습니다.")
+            }
+            if FileManager.default.fileExists(atPath: directory.path) {
+                await Task { await Self.retireManagedClaudeDirectory(directory) }.value
+            }
+            if managedClaudeLoginStep != nil, !Task.isCancelled { managedClaudeLoginStep = step }
+        }
+    }
+
+    func cancelManagedClaudeLogin() {
+        managedClaudeLoginStep = nil
+        managedClaudeLoginTask?.cancel()
+        managedClaudeReconnect = nil
+        if let candidate = pendingManagedClaudeLogin {
+            pendingManagedClaudeLogin = nil
+            Task { await Self.retireManagedClaudeDirectory(URL(fileURLWithPath: candidate.account.source.reference)) }
+        }
+    }
+
+    func confirmManagedClaudeLogin() {
+        guard managedClaudeLoginTask == nil, let binding = pendingManagedClaudeLogin,
+            let provider = provider(for: .claude) as? ClaudeUsageAccountProvider
+        else { return }
+        managedClaudeLoginStep = .verifying
+        managedClaudeLoginBusy = true
+        managedClaudeLoginTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                managedClaudeLoginTask = nil
+                managedClaudeLoginBusy = false
+            }
+            do {
+                try await provider.validateFetchBinding(binding)
+                try Task.checkCancellation()
+                guard managedClaudeLoginStep == .verifying else { return }
+                commitManagedClaudeLogin(binding.account)
+            } catch {
+                guard !Task.isCancelled, managedClaudeLoginStep == .verifying else { return }
+                pendingManagedClaudeLogin = nil
+                let directory = URL(fileURLWithPath: binding.account.source.reference)
+                await Self.retireManagedClaudeDirectory(directory)
+                if managedClaudeLoginStep == .verifying {
+                    managedClaudeLoginStep = .failed("확인한 로그인 정보가 바뀌었습니다. 다시 로그인하세요.")
+                }
+            }
+        }
+    }
+
+    private func commitManagedClaudeLogin(_ candidate: UsageAccountCandidate) {
+        guard let owner = candidate.identity.mergeKey else { return }
+        let target = managedClaudeReconnect
+        let oldLogins = preferences.managedClaudeLogins.filter { $0.value.mergeKey == owner }
+        let id = UsageAccount.id(service: .claude, identity: candidate.identity, source: candidate.source)
+        let isFirst = !visibleAccounts(for: .claude).contains { !isArchived($0) && isMenuBarSelected($0) }
+        guard !disconnectingManagedClaude.contains(id) else {
+            managedClaudeLoginStep = .confirm(candidate.identity)
+            return
+        }
+        guard
+            changeUserPreferences({ prefs in
+                for (path, identity) in oldLogins {
+                    prefs.managedClaudeLogins[path] = nil
+                    prefs.retiringManagedClaudeLogins[path] = identity
+                }
+                prefs.managedClaudeLogins[candidate.source.reference] = candidate.identity
+                prefs.hidden.remove(id)
+                prefs.archived.remove(id)
+                prefs[.claude].isMultiAccountEnabled = true
+                if isFirst || target.map(isMenuBarSelected) == true {
+                    prefs[.claude].menuBarAccountID = id
+                    prefs[.claude].isMenuBarAccountChosen = true
+                }
+            })
+        else {
+            managedClaudeLoginStep = .confirm(candidate.identity)
+            return
+        }
+        pendingManagedClaudeLogin = nil
+        managedClaudeLoginStep = nil
+        managedClaudeReconnect = nil
+        let previousRefresh = refreshTask
+        states[id] = nil
+        displayObservations[id] = nil
+        successfulBindings[id] = nil
+        lastAttempts[id] = nil
+        claudeCreditReadings[id] = nil
+        if hasManagedClaudeSelection { onEnterManagedClaudeDisplay?() }
+        onManagedClaudeConnected?()
+        onChange?()
+        Task {
+            // Let a started refresh of the replaced slot finish before resetting its retry state or logging out.
+            await previousRefresh?.value
+            guard !isStopped, preferences.managedClaudeLogins[candidate.source.reference]?.mergeKey == owner else {
+                return
+            }
+            // Discovery publishes the new binding, so a previous slot's error or throttling cannot follow it.
+            await discoverAndWait()
+            if let row = accounts[.claude]?.first(where: { $0.id == id }) { refresh(soon: row) }
+            await cleanRetiredManagedClaudeLogins()
+        }
+    }
+
+    @discardableResult
+    private static func retireManagedClaudeDirectory(
+        _ directory: URL, expectedIdentity: UsageAccountIdentity? = nil
+    ) async -> Bool {
+        guard ClaudeUsageAccountProvider.ownsManagedConfigDirectory(directory) else { return false }
+        if !FileManager.default.fileExists(atPath: directory.path) { return true }
+        let slot = ClaudeCodeLoginSlot.folderSlot(directory, configDirectoryValue: directory.path)
+        if let expectedIdentity, let actual = slot.identity(),
+            !UsageAccountFetchBinding.matches(expected: expectedIdentity, observed: actual)
+        {
+            return false
+        }
+        guard await ClaudeCodeCLI.logoutManaged(configDirectory: directory),
+            ClaudeUsageAccountProvider.ownsManagedConfigDirectory(directory)
+        else { return false }
+        do {
+            try FileManager.default.trashItem(at: directory, resultingItemURL: nil)
+            return true
+        } catch { return false }
+    }
+
+    private var isCleaningRetiredClaudeLogins = false
+
+    private func cleanRetiredManagedClaudeLogins() async {
+        guard !isStopped, !isCleaningRetiredClaudeLogins else { return }
+        isCleaningRetiredClaudeLogins = true
+        defer { isCleaningRetiredClaudeLogins = false }
+        for (path, identity) in preferences.retiringManagedClaudeLogins {
+            guard !isStopped, preferences.managedClaudeLogins[path] == nil else { continue }
+            if await Self.retireManagedClaudeDirectory(URL(fileURLWithPath: path), expectedIdentity: identity) {
+                var updated = preferences
+                updated.retiringManagedClaudeLogins[path] = nil
+                _ = commitPreferences(updated, intent: .automatic)
+            } else {
+                Logger.warning("Claude: an old managed login could not be cleaned")
+            }
+        }
+    }
+
+    func isAppManagedClaude(_ account: UsageAccount) -> Bool { managedClaudeSource(for: account) != nil }
+
+    private func managedClaudeSource(for account: UsageAccount) -> UsageAccountSource? {
+        guard account.service == .claude, let owner = account.identity.mergeKey else { return nil }
+        return account.sources.first {
+            $0.role == .directory && preferences.managedClaudeLogins[$0.reference]?.mergeKey == owner
+                && ClaudeUsageAccountProvider.isManagedConfigDirectory($0.reference)
+        }
+    }
+
+    func disconnectManagedClaude(_ account: UsageAccount) async -> Bool {
+        guard let source = managedClaudeSource(for: account), disconnectingManagedClaude.insert(account.id).inserted
+        else { return false }
+        defer { disconnectingManagedClaude.remove(account.id) }
+        let wasSelected = isMenuBarSelected(account)
+        let replacement = wasSelected ? replacementForMenuBar(excluding: account) : nil
+        let replacementID = replacement.flatMap { self.isAppManagedClaude($0) ? $0.id : nil }
+        guard
+            changeUserPreferences({ prefs in
+                prefs.retiringManagedClaudeLogins[source.reference] = prefs.managedClaudeLogins.removeValue(
+                    forKey: source.reference)
+                if prefs[.claude].menuBarAccountID == account.id { prefs[.claude].menuBarAccountID = replacementID }
+            })
+        else { return false }
+        claudeCreditReadings[account.id] = nil
+        let previousRefresh = refreshTask
+        await discoverAndWait()
+        if let replacement, replacementID == nil { showInMenuBar(replacement) }
+        if wasSelected, replacement == nil { onClaudeDisplaySelection?(nil) }
+        _ = refreshManagedClaudeSelection(force: false)
+        // The app link is already removed. No error in process cleanup may restore it.
+        await previousRefresh?.value
+        await cleanRetiredManagedClaudeLogins()
+        return true
+    }
 
     @discardableResult
     func reconnectClaudeWebLogin(reference: String) -> Bool {
@@ -59,7 +313,10 @@ final class UsageAccountsController: ObservableObject {
 
     func requestReconnect(service: PopoverService, accountID: String) {
         reconnectTarget = accounts[service]?.first { $0.id == accountID }
-        if let target = reconnectTarget, target.service == .claude, target.source(.web) != nil {
+        guard let target = reconnectTarget, target.service == .claude else { return }
+        if target.identity.mergeKey != nil, isAppManagedClaude(target) || target.isDefaultLogin {
+            onManagedClaudeReconnect?(target)
+        } else if target.source(.web) != nil {
             onWebReconnect?(target)
         }
     }
@@ -128,6 +385,69 @@ final class UsageAccountsController: ObservableObject {
     }
     private var displayObservations: [String: DisplayObservation] = [:]
     private var resetCreditObservations: [String: (fetchedAt: Date, summary: ResetCreditSummary?)] = [:]
+    private var claudeCreditReadings: [String: (source: UsageAccountSource, date: Date, summary: ResetCreditSummary?)] =
+        [:]
+
+    private func matchesClaudeCreditSource(_ source: UsageAccountSource, account: UsageAccount) -> Bool {
+        account.identity.mergeKey != nil
+            && account.sources.contains {
+                $0.role == source.role && $0.reference == source.reference
+                    && ($0.organizationID ?? account.identity.organizationID)
+                        == (source.organizationID ?? account.identity.organizationID)
+            }
+    }
+
+    func recordClaudeCreditReading(
+        _ candidate: UsageAccountCandidate, payload: RuntimeProviderPayload?, now: Date
+    ) {
+        guard let owner = candidate.identity.mergeKey,
+            let account = accounts[.claude]?.first(where: {
+                $0.identity.mergeKey == owner && matchesClaudeCreditSource(candidate.source, account: $0)
+            }),
+            claudeCreditReadings[account.id].map({ $0.date <= now }) ?? true
+        else { return }
+        let summary = ResetCreditSummary.observed(payload, now: now)
+        claudeCreditReadings[account.id] = (candidate.source, now, summary)
+        observeResetCredits(
+            payload: payload, accountKey: account.id, fetchedAt: now,
+            claudeObservation: summary.map {
+                .init(source: candidate.source, observedAt: now, count: $0.availableCount)
+            })
+    }
+
+    func claudeCreditReading(for account: UsageAccount, now: Date)
+        -> (current: ResetCreditSummary?, historical: ResetCreditSeenStore.ClaudeObservation?)
+    {
+        if let reading = claudeCreditReadings[account.id], reading.date <= now,
+            now.timeIntervalSince(reading.date) <= Self.refreshInterval,
+            matchesClaudeCreditSource(reading.source, account: account), let current = reading.summary
+        {
+            return (current, nil)
+        }
+        guard let observed = ResetCreditSeenStore.lastClaudeObservation(accountKey: account.id, defaults: defaults),
+            observed.observedAt <= now, matchesClaudeCreditSource(observed.source, account: account)
+        else { return (nil, nil) }
+        return (nil, observed)
+    }
+
+    func claudeCreditReceipt(for account: UsageAccount, summary: ResetCreditSummary?) -> ResetCreditSeenReceipt? {
+        guard let summary, summary.availableCount > 0,
+            ResetCreditSeenStore.isNew(accountKey: account.id, defaults: defaults)
+        else { return nil }
+        return ResetCreditSeenStore.receipt(service: .claude, accountKey: account.id, defaults: defaults)
+    }
+
+    func canDisplayFreshClaudeCredits(_ candidate: UsageAccountCandidate?, fetchedAt: Date?) -> Bool {
+        guard let candidate, let fetchedAt,
+            let account = accounts[.claude]?.first(where: {
+                $0.identity.mergeKey == candidate.identity.mergeKey
+                    && matchesClaudeCreditSource(candidate.source, account: $0)
+            }),
+            let reading = claudeCreditReadings[account.id], reading.date == fetchedAt, reading.summary != nil
+        else { return false }
+        return matchesClaudeCreditSource(reading.source, account: account)
+            && reading.source.role == candidate.source.role && reading.source.reference == candidate.source.reference
+    }
     var onClaudeDisplaySelection: ((UsageAccount?) -> Void)?
     private var successfulBindings: [String: UsageAccountFetchBinding] = [:]
     private var askingMenuBarChoice: Set<PopoverService> = []
@@ -255,6 +575,8 @@ final class UsageAccountsController: ObservableObject {
     }
 
     func isRuntime(_ account: UsageAccount) -> Bool {
+        // A managed Claude selection is refreshed by this controller, along with other visible accounts.
+        if account.service == .claude, hasManagedClaudeSelection { return false }
         if account.service == .codex, let id = preferences[.codex].menuBarAccountID { return id == account.id }
         if let candidate = runtimeAccounts[account.service] {
             return account.matches(candidate)
@@ -292,6 +614,8 @@ final class UsageAccountsController: ObservableObject {
         guard account.identity.mergeKey != nil, metadata == nil || metadata?.account == account,
             let row = accounts[service]?.first(where: { $0.matches(account) })
         else { return }
+        // Separate CLI and web observations if a managed profile shares the same displayed organization.
+        if let managed = managedClaudeSource(for: row), managed != account.source { return }
         // Keep quota and its display payload together for the verified owner.
         states[row.id] = UsageAccountState(usage: usage, fetchedAt: now, attemptedAt: now)
         if let payload {
@@ -304,14 +628,16 @@ final class UsageAccountsController: ObservableObject {
     }
 
     func observeResetCredits(
-        payload: RuntimeProviderPayload?, accountKey: String?, fetchedAt: Date?
+        payload: RuntimeProviderPayload?, accountKey: String?, fetchedAt: Date?,
+        claudeObservation: ResetCreditSeenStore.ClaudeObservation? = nil
     ) {
         guard let accountKey, let fetchedAt,
             resetCreditObservations[accountKey].map({ $0.fetchedAt <= fetchedAt }) ?? true
         else { return }
-        let summary = ResetCreditSummary.observed(payload)
+        let summary = ResetCreditSummary.observed(payload, now: fetchedAt)
         ResetCreditSeenStore.observe(
-            summary: summary, count: summary?.availableCount, accountKey: accountKey, defaults: defaults)
+            summary: summary, count: summary?.availableCount, accountKey: accountKey,
+            claudeObservation: claudeObservation, defaults: defaults)
         resetCreditObservations[accountKey] = (fetchedAt, summary)
     }
 
@@ -442,6 +768,40 @@ final class UsageAccountsController: ObservableObject {
         return cachedDisplayState(for: row, source: source)
     }
 
+    /// Publish the quota already read during connection once its saved login and row agree.
+    func adoptValidatedClaudeWebUsage(
+        reference: String, validation: ClaudeValidatedWebSession, sessionKey: String, observedAt: Date
+    ) async {
+        guard let organization = validation.identity.organizationID, validation.identity.mergeKey != nil,
+            let provider = provider(for: .claude),
+            let revision = try? UsageAccountCredentialRevision.web(sessionKey: sessionKey, organizationID: organization)
+        else { return }
+        await discoverAndWait()
+        let candidate = UsageAccountCandidate(
+            source: .init(role: .web, reference: reference), identity: validation.identity)
+        let binding = UsageAccountFetchBinding(account: candidate, credentialRevision: revision)
+        do {
+            try await provider.validateFetchBinding(binding)
+        } catch {
+            return
+        }
+        guard !isStopped, !Task.isCancelled, isServiceEnabled(.claude),
+            let row = accounts[.claude]?.first(where: { $0.matches(candidate) }),
+            !preferences.hidden.contains(row.id), !isArchived(row), !queued.contains(row.id),
+            !pendingCLIRechecks.contains(row.id),
+            [states[row.id]?.attemptedAt, states[row.id]?.fetchedAt, lastAttempts[row.id]]
+                .compactMap({ $0 }).allSatisfy({ $0 <= observedAt })
+        else { return }
+        let payload = RuntimeProviderPayload.claude(validation.usage)
+        rememberRuntimeUsage(
+            UsageAccountUsage(claude: validation.usage), account: candidate, for: .claude,
+            now: observedAt, payload: payload, metadata: .init(accountID: reference, account: candidate),
+            credentialRevision: revision)
+        successfulBindings[row.id] = binding
+        recordClaudeCreditReading(candidate, payload: payload, now: observedAt)
+        onChange?()
+    }
+
     /// Failed reads identify the requested row, but never establish ownership of any quota.
     @discardableResult
     func recordSelectedCodexFailure(_ error: APIError, account: UsageAccountCandidate, now: Date = Date()) -> Bool {
@@ -530,6 +890,7 @@ final class UsageAccountsController: ObservableObject {
         let verifiedEmails = Set(
             rows.compactMap { row -> String? in
                 guard let email = row.identity.email, !email.isEmpty else { return nil }
+                if isAppManagedClaude(row) { return row.id }
                 let owners = [runtimeAccounts[row.service], successfulBindings[row.id]?.account]
                 let verified = owners.compactMap { $0 }.contains {
                     row.matches($0) && $0.identity.email?.caseInsensitiveCompare(email) == .orderedSame
@@ -615,6 +976,7 @@ final class UsageAccountsController: ObservableObject {
             var input = provider.discoveryInput(
                 directories: preferences[service].directories, knownIdentities: preferences.knownIdentities)
             input.trackedClaudeOrganizations = preferences.trackedClaudeOrganizations
+            if service == .claude { input.managedClaudeLogins = preferences.managedClaudeLogins }
             let discovery = Task.detached(priority: .utility) { await provider.candidates(input) }
             let candidates = await withTaskCancellationHandler {
                 await discovery.value
@@ -711,7 +1073,57 @@ final class UsageAccountsController: ObservableObject {
 
     // MARK: - 메뉴바 계정
 
+    var hasManagedClaudeSelection: Bool { preferences[.claude].menuBarAccountID != nil }
+
+    var managedClaudeSelection: UsageAccount? {
+        guard let id = preferences[.claude].menuBarAccountID else { return nil }
+        return accounts[.claude]?.first { $0.id == id && isAppManagedClaude($0) }
+    }
+
+    func managedClaudeSnapshot() -> RuntimeProviderSnapshot? {
+        guard hasManagedClaudeSelection else { return nil }
+        let account = managedClaudeSelection
+        let state = account.flatMap { states[$0.id] }
+        let source = account.flatMap(managedClaudeSource)
+        let observation = account.flatMap { displayObservations[$0.id] }
+        let verified = observation.flatMap { observation in
+            guard let account, let source, let candidate = observation.metadata.account,
+                candidate.source == source, account.matches(candidate), state?.fetchedAt == observation.fetchedAt
+            else { return nil as DisplayObservation? }
+            return observation
+        }
+        let issue: APIError? =
+            switch state?.issue {
+            case .loginExpired: .claudeCodeReauthenticationRequired
+            case .needsPermission: .permissionDenied("해당 계정의 키체인 접근을 확인하세요.")
+            case .executableNotFound: .claudeCodeExecutableNotFound
+            case nil: state.map { $0.consecutiveFailures > 0 } == true ? .networkError("사용량을 다시 확인하는 중입니다.") : nil
+            }
+        let isLoading = account.map { queued.contains($0.id) } ?? true
+        let nextAllowed = account.flatMap { serverRetryDeadline(for: retryScope(for: $0)) ?? retryNotBefore[$0.id] }
+        let age: AccountObservationAge? = verified.map { _ in
+            state?.isExpired(at: Date(), maxAge: Self.refreshInterval) == false && issue == nil ? .recent : .stale
+        }
+        return RuntimeProviderSnapshot(
+            service: .claude, payload: verified?.payload, error: issue, isLoading: isLoading,
+            lastUpdated: verified?.fetchedAt, nextRefreshAllowedAt: nextAllowed,
+            credentialState: state?.issue == .loginExpired ? .refreshable : .usable,
+            isDetected: true, canAttemptRefresh: true, hasAuthError: state?.issue == .loginExpired,
+            lastSuccessfulMetadata: verified?.metadata, consecutiveFailures: state?.consecutiveFailures ?? 0,
+            cachedAccountObservation: age)
+    }
+
+    func refreshManagedClaudeSelection(force: Bool, interactive: Bool = false) -> Task<Void, Never>? {
+        guard !isStopped, let account = managedClaudeSelection, force || isDue(account.id, now: Date()),
+            isRetryAllowed(account, now: Date()), queued.insert(account.id).inserted
+        else { return nil }
+        if interactive { interactiveOnce.insert(account.id) }
+        onChange?()
+        return enqueueRefresh { controller in await controller.refresh(account) }
+    }
+
     func isMenuBarSelected(_ account: UsageAccount) -> Bool {
+        if account.service == .claude, let id = preferences[.claude].menuBarAccountID { return account.id == id }
         if account.service == .codex, let id = preferences[.codex].menuBarAccountID { return account.id == id }
         return provider(for: account.service)?.isRuntime(account) ?? false
     }
@@ -724,6 +1136,7 @@ final class UsageAccountsController: ObservableObject {
     }
 
     func canShowInMenuBar(_ account: UsageAccount) -> Bool {
+        if isAppManagedClaude(account) { return !isMenuBarSelected(account) }
         if account.service == .codex {
             return !isMenuBarSelected(account)
                 && (account.isDefaultLogin
@@ -747,6 +1160,19 @@ final class UsageAccountsController: ObservableObject {
     }
 
     func showInMenuBar(_ account: UsageAccount) {
+        if isAppManagedClaude(account) {
+            guard
+                changeUserPreferences({
+                    $0[.claude].menuBarAccountID = account.id
+                    $0[.claude].isMenuBarAccountChosen = true
+                    $0.hidden.remove(account.id)
+                    $0.archived.remove(account.id)
+                })
+            else { return }
+            onChange?()
+            _ = refreshManagedClaudeSelection(force: false)
+            return
+        }
         if account.service == .codex {
             if account.isDefaultLogin {
                 showDefaultCodexInMenuBar()
@@ -766,27 +1192,36 @@ final class UsageAccountsController: ObservableObject {
         guard let policy = provider(for: account.service)?.menuBar, let target = policy.target(for: account) else {
             return
         }
+        let wasManaged = account.service == .claude && hasManagedClaudeSelection
         guard
             changeUserPreferences({
                 $0[account.service].isMenuBarAccountChosen = true
+                if account.service == .claude { $0[.claude].menuBarAccountID = nil }
                 $0.hidden.remove(account.id)
                 $0.archived.remove(account.id)
             })
         else { return }
-        if target != policy.currentTarget {
+        // Claude's current target is the login reference, while the selected row also identifies the organization.
+        if !isMenuBarSelected(account) {
             scheduledMenuBarTarget[account.service] = target
             policy.show(target)
-            if account.service == .claude, isMenuBarSelected(account) {
-                runtimeAccounts[.claude] = nil
-                onClaudeDisplaySelection?(account)
+            guard isMenuBarSelected(account) else {
+                scheduledMenuBarTarget[account.service] = nil
+                preferenceSaveError = "메뉴바에 표시할 계정을 바꾸지 못했습니다."
+                rediscover()
+                return
             }
+            runtimeAccounts[.claude] = nil
+            onClaudeDisplaySelection?(account)
+        } else if wasManaged {
+            onClaudeDisplaySelection?(account)
         }
         onChange?()
     }
 
     /// 메뉴바 계정을 숨기면 다음 계정이 메뉴바로 온다. 대신할 계정이 없으면 숨길 수 없다.
     func canHide(_ account: UsageAccount) -> Bool {
-        guard isRuntime(account) else { return true }
+        guard isRuntime(account) || isMenuBarSelected(account) else { return true }
         return replacementForMenuBar(excluding: account) != nil
     }
 
@@ -794,8 +1229,9 @@ final class UsageAccountsController: ObservableObject {
         if account.service == .codex {
             return visibleAccounts(for: .codex).first { $0.id != account.id && canShowInMenuBar($0) }
         }
-        return provider(for: account.service)?.menuBar?.replacement(
-            among: visibleAccounts(for: account.service).filter { $0.id != account.id })
+        let visible = visibleAccounts(for: account.service).filter { $0.id != account.id }
+        return visible.first(where: { isAppManagedClaude($0) && !isArchived($0) })
+            ?? provider(for: account.service)?.menuBar?.replacement(among: visible)
     }
 
     /// 숨긴 계정이 메뉴바에 남지 않게 하고, 사용자가 정하기 전에는 서비스가 정한 기본 계정을 메뉴바에 둔다.
@@ -851,6 +1287,7 @@ final class UsageAccountsController: ObservableObject {
     /// 앱 종료 중에는 다른 계정 조회(CLI 실행 포함)를 새로 시작하지 않는다.
     func stop() {
         isStopped = true
+        cancelManagedClaudeLogin()
         refreshTasks.values.forEach { $0.cancel() }
         discoveryTask?.cancel()
         queued.removeAll()
@@ -860,7 +1297,7 @@ final class UsageAccountsController: ObservableObject {
     func refreshIfNeeded(force: Bool = false) {
         guard !isStopped, force || isAutomaticRefreshEnabled() else { return }
         let now = Date()
-        let due = activeProviders.filter { preferences[$0.service].isMultiAccountEnabled }.flatMap { provider in
+        let due = activeProviders.flatMap { provider in
             (accounts[provider.service] ?? []).filter { account in
                 canRefresh(account) && !queued.contains(account.id) && !pendingCLIRechecks.contains(account.id)
                     && isRetryAllowed(account, now: now) && (force || isDue(account.id, now: now))
@@ -897,6 +1334,9 @@ final class UsageAccountsController: ObservableObject {
             guard let source = account.source(.defaultLogin) ?? account.source(.directory) else { return nil }
             return .codex(account: .init(source: source, identity: account.identity))
         case .claude:
+            if let source = managedClaudeSource(for: account) {
+                return .claudeCode(source: source.reference, identity: account.identity)
+            }
             if let web = account.source(.web) {
                 let organization: String?
                 if let provider = provider(for: .claude) as? ClaudeUsageAccountProvider {
@@ -980,7 +1420,13 @@ final class UsageAccountsController: ObservableObject {
     private func refresh(
         _ queuedAccount: UsageAccount, preferredWebReference: String? = nil, isCLIRecheck: Bool = false
     ) async {
-        defer { if !isCLIRecheck { queued.remove(queuedAccount.id) } }
+        defer {
+            if !isCLIRecheck, queued.remove(queuedAccount.id) != nil,
+                managedClaudeSelection?.id == queuedAccount.id
+            {
+                onChange?()
+            }
+        }
         guard !isStopped, !Task.isCancelled,
             let provider = provider(for: queuedAccount.service),
             let account = accounts[queuedAccount.service]?.first(where: { $0.id == queuedAccount.id }),
@@ -988,6 +1434,8 @@ final class UsageAccountsController: ObservableObject {
             isCLIRecheck ? account == queuedAccount : !pendingCLIRechecks.contains(account.id)
         else { return }
         var queryAccount = account
+        let managedSource = preferredWebReference == nil ? managedClaudeSource(for: account) : nil
+        if let managedSource { queryAccount.sources = [managedSource] }
         if let preferredWebReference,
             let preferred = account.sources.first(where: {
                 $0.role == .web && $0.reference == preferredWebReference
@@ -1023,6 +1471,7 @@ final class UsageAccountsController: ObservableObject {
                 result = try await provider.fetchUsage(for: queryAccount, interactive: interactive)
             }
             try Task.checkCancellation()
+            if let managedSource, managedClaudeSource(for: account) != managedSource { return }
             guard account.sources.contains(result.binding.account.source) else {
                 invalidateObservation(for: account.id, previouslyFetchedAt: previousFetchedAt)
                 rediscover()
@@ -1065,7 +1514,12 @@ final class UsageAccountsController: ObservableObject {
                 displayObservations[destination.id] = nil
             }
             if result.binding.account.identity.mergeKey != nil {
-                observeResetCredits(payload: result.displayPayload, accountKey: destination.id, fetchedAt: fetchedAt)
+                if account.service == .claude {
+                    recordClaudeCreditReading(result.binding.account, payload: result.displayPayload, now: fetchedAt)
+                } else {
+                    observeResetCredits(
+                        payload: result.displayPayload, accountKey: destination.id, fetchedAt: fetchedAt)
+                }
             }
             state.consecutiveFailures = 0
             state.issue = nil
@@ -1076,7 +1530,9 @@ final class UsageAccountsController: ObservableObject {
             if learned { rediscover() }
             return
         } catch UsageAccountFetchError.accountChanged {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, managedSource == nil || managedClaudeSource(for: account) == managedSource else {
+                return
+            }
             invalidateObservation(for: account.id, previouslyFetchedAt: previousFetchedAt)
             rediscover()
             return
@@ -1110,7 +1566,14 @@ final class UsageAccountsController: ObservableObject {
             current.identity == account.identity, current.sources == account.sources,
             canRefresh(current, isCLIRecheck: isCLIRecheck)
         else { return }
-        if state.issue != nil { displayObservations[account.id] = nil }
+        if let managedSource, managedClaudeSource(for: account) != managedSource { return }
+        if account.service == .claude,
+            let source = queryAccount.source(.web) ?? queryAccount.source(.directory)
+                ?? queryAccount.source(.defaultLogin), let attemptedAt = state.attemptedAt
+        {
+            recordClaudeCreditReading(.init(source: source, identity: current.identity), payload: nil, now: attemptedAt)
+        }
+        if state.issue != nil, !isAppManagedClaude(account) { displayObservations[account.id] = nil }
         states[account.id] = state
         onChange?()
     }
@@ -1119,8 +1582,9 @@ final class UsageAccountsController: ObservableObject {
         let isEnabled =
             isCLIRecheck
             ? !account.sources.isEmpty && account.sources.allSatisfy { $0.role != .web }
-            : preferences[account.service].isMultiAccountEnabled
-        return isEnabled && isServiceEnabled(account.service)
+            : preferences[account.service].isMultiAccountEnabled || isAppManagedClaude(account)
+                || (account.service == .claude && hasManagedClaudeSelection)
+        return isEnabled && isServiceEnabled(account.service) && !disconnectingManagedClaude.contains(account.id)
             && !preferences.hidden.contains(account.id) && !preferences.archived.contains(account.id)
             && !isRuntime(account)
     }
@@ -1179,7 +1643,7 @@ final class UsageAccountsController: ObservableObject {
     // MARK: - 사용자 동작
 
     func setHidden(_ hidden: Bool, _ account: UsageAccount) {
-        if hidden, isRuntime(account) {
+        if hidden, isRuntime(account) || isMenuBarSelected(account) {
             guard let replacement = replacementForMenuBar(excluding: account) else { return }
             guard changeUserPreferences({ $0.hidden.insert(account.id) }) else { return }
             showInMenuBar(replacement)
@@ -1198,6 +1662,13 @@ final class UsageAccountsController: ObservableObject {
             })
         else { return }
         if !archived { refresh(soon: account) }
+        if archived, isAppManagedClaude(account), isMenuBarSelected(account) {
+            if let replacement = replacementForMenuBar(excluding: account) {
+                showInMenuBar(replacement)
+            } else {
+                _ = changeUserPreferences { $0[.claude].menuBarAccountID = nil }
+            }
+        }
         onChange?()
     }
 

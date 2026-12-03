@@ -41,21 +41,32 @@ extension AppDelegate {
                 usageAccountsController.refreshIfNeeded()
             }
             updatePopoverViewModel()
+            updateMenuBar()
             refreshServiceStatusPresentation()
+            if controller.hasManagedClaudeSelection { scheduleResetFollowUps() }
         }
-        controller.onClaudeDisplaySelection = { [weak self, weak controller] account in
-            guard let self, let controller else { return }
-            pendingClaudeDisplayAccount = account
-            claudeCredentialRefreshGeneration &+= 1
-            claudeCredentialRefreshTask?.cancel()
-            claudeCredentialRefreshRequest = nil
-            claudeRefreshController.cancel()
-            let cached = account.flatMap { controller.cachedClaudeDisplayState(for: $0) }
-            let immutableWebPreview = cached?.lastSuccessfulMetadata?.account?.source.role == .web ? cached : nil
-            resetClaudeRuntimeAfterAccountBoundaryChange(refreshHealthSnapshot: false, preview: immutableWebPreview)
+        controller.onClaudeDisplaySelection = { [weak self] account in
+            self?.handleClaudeCredentialContextChanged(displayAccount: account)
         }
         controller.onMenuBarChoiceNeeded = { [weak self] choice, completion in
             self?.askMenuBarAccount(choice, completion: completion)
+        }
+        controller.onEnterManagedClaudeDisplay = { [weak self] in
+            guard let self else { return }
+            claudeCredentialRefreshGeneration &+= 1
+            claudeCredentialRefreshTask?.cancel()
+            claudeCredentialRefreshTask = nil
+            claudeCredentialRefreshRequest = nil
+            claudeRefreshController.cancel()
+            resetFollowUpDueDates[.claude] = nil
+        }
+        controller.onManagedClaudeConnected = {
+            AppSettings.shared.setProviderEnabled(true, for: .claude)
+        }
+        controller.onManagedClaudeReconnect = { [weak self] account in
+            guard let self else { return }
+            showSettingsWindow(destination: SettingsDestination(panel: .claude, section: .connection))
+            usageAccountsController.beginManagedClaudeLogin(reconnecting: account)
         }
         controller.onWebReconnect = { [weak self, weak controller] account in
             guard let self else { return }
@@ -203,12 +214,14 @@ extension UsageAccountsController {
                         row.claudeOverageIsStale = status == .stale
                     }
                 }
-                let credits = resetCreditPresentation(
-                    payload: payload, service: service, accountKey: account.id, fetchedAt: row.fetchedAt,
-                    status: row.status)
-                row.resetCreditSummary = credits.summary
-                row.resetCreditIsNew = credits.isNew
-                row.resetCreditReceipt = credits.receipt
+                if service != .claude {
+                    let credits = resetCreditPresentation(
+                        payload: payload, service: service, accountKey: account.id, fetchedAt: row.fetchedAt,
+                        status: row.status)
+                    row.resetCreditSummary = credits.summary
+                    row.resetCreditIsNew = credits.isNew
+                    row.resetCreditReceipt = credits.receipt
+                }
                 if row.status == .current {
                     row.quotaAvailability =
                         isRuntime
@@ -218,6 +231,17 @@ extension UsageAccountsController {
                         row.codexSessionSlot = usage.sessionWindowWithSourceSlot?.slot
                         row.codexWeeklySlot = usage.weeklyWindowWithSourceSlot?.slot
                     }
+                }
+            }
+            if !archived, service == .claude {
+                let credits = claudeCreditReading(for: account, now: now)
+                row.resetCreditSummary = credits.current
+                let receipt = claudeCreditReceipt(for: account, summary: credits.current)
+                row.resetCreditIsNew = receipt != nil
+                row.resetCreditReceipt = receipt
+                if let previous = credits.historical {
+                    let time = previous.observedAt.formatted(date: .abbreviated, time: .shortened)
+                    row.previousResetCreditText = "\(previous.count)개 / \(time) 확인"
                 }
             }
             return row

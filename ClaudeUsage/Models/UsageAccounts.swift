@@ -2,8 +2,8 @@ import Foundation
 
 /// 계정 하나가 어디서 왔는지. 같은 계정이 여러 출처(기본 로그인, 다른 CLI 폴더, 앱의 웹 로그인)로 보이면
 /// 한 줄로 합치고 배지를 함께 단다.
-nonisolated struct UsageAccountSource: Hashable, Sendable {
-    enum Role: String, CaseIterable, Comparable, Sendable {
+nonisolated struct UsageAccountSource: Hashable, Codable, Sendable {
+    enum Role: String, CaseIterable, Comparable, Codable, Sendable {
         case defaultLogin, directory, web
 
         var badgeTitle: String {
@@ -246,6 +246,9 @@ nonisolated struct UsageAccountPreferences: Codable, Equatable, Sendable {
     /// 웹 인증은 복제하지 않고 로그인 reference별로 함께 볼 조직의 검증된 identity만 보존한다.
     var trackedClaudeOrganizations: [String: [String: UsageAccountIdentity]] = [:]
 
+    var managedClaudeLogins: [String: UsageAccountIdentity] = [:]
+    var retiringManagedClaudeLogins: [String: UsageAccountIdentity] = [:]
+
     static let key = AppIdentifiers.defaultsKey("usageAccounts")
     private var persistence = PreferencePersistenceContext()
 
@@ -263,6 +266,9 @@ nonisolated struct UsageAccountPreferences: Codable, Equatable, Sendable {
         knownIdentities = persistence.dictionary(UsageAccountIdentity.self, at: "knownIdentities")
         trackedClaudeOrganizations = persistence.dictionary(
             [String: UsageAccountIdentity].self, at: "trackedClaudeOrganizations")
+        managedClaudeLogins = persistence.dictionary(UsageAccountIdentity.self, at: "managedClaudeLogins")
+        retiringManagedClaudeLogins = persistence.dictionary(
+            UsageAccountIdentity.self, at: "retiringManagedClaudeLogins")
         for id in services.keys {
             let base = ["services", id]
             _ = persistence.read(Bool.self, at: base + ["isMultiAccountEnabled"], fallback: false)
@@ -295,6 +301,8 @@ nonisolated struct UsageAccountPreferences: Codable, Equatable, Sendable {
         lhs.services == rhs.services && lhs.aliases == rhs.aliases && lhs.hidden == rhs.hidden
             && lhs.archived == rhs.archived && lhs.order == rhs.order && lhs.knownIdentities == rhs.knownIdentities
             && lhs.trackedClaudeOrganizations == rhs.trackedClaudeOrganizations
+            && lhs.managedClaudeLogins == rhs.managedClaudeLogins
+            && lhs.retiringManagedClaudeLogins == rhs.retiringManagedClaudeLogins
     }
 
     private static func identityJSON(_ identity: UsageAccountIdentity) -> [String: Any] {
@@ -322,7 +330,9 @@ nonisolated struct UsageAccountPreferences: Codable, Equatable, Sendable {
         return [
             "services": entries, "aliases": aliases, "hidden": hidden.sorted(), "archived": archived.sorted(),
             "order": order, "knownIdentities": knownIdentities.mapValues(Self.identityJSON),
-            "trackedClaudeOrganizations": trackedClaudeOrganizations.mapValues { $0.mapValues(Self.identityJSON) }
+            "trackedClaudeOrganizations": trackedClaudeOrganizations.mapValues { $0.mapValues(Self.identityJSON) },
+            "managedClaudeLogins": managedClaudeLogins.mapValues(Self.identityJSON),
+            "retiringManagedClaudeLogins": retiringManagedClaudeLogins.mapValues(Self.identityJSON)
         ]
     }
 

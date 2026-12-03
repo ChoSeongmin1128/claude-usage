@@ -58,6 +58,7 @@ nonisolated struct UsageAccountDiscoveryInput: Equatable, Sendable {
     var directories: [String]
     var webLogins: [UsageAccountWebLogin] = []
     var trackedClaudeOrganizations: [String: [String: UsageAccountIdentity]] = [:]
+    var managedClaudeLogins: [String: UsageAccountIdentity] = [:]
     /// 앱이 기본 로그인을 연결해 둔 적이 있는지
     var hasRegisteredDefaultLogin = false
 }
@@ -117,7 +118,8 @@ nonisolated struct UsageAccountSwitchPlan: Equatable, Sendable {
 }
 
 nonisolated enum UsageAccountAddMethod: Hashable, Sendable {
-    case browserImport, browserLogin(ClaudeBrowserFamily), inAppLogin, sessionKey, deviceLogin, folder
+    case browserImport, browserLogin(ClaudeBrowserFamily, email: String), inAppLogin, sessionKey, deviceLogin, folder
+    case claudeCodeLogin
 }
 
 /// 메뉴바에 다른 계정을 올릴 수 있는 서비스의 규칙

@@ -15,6 +15,9 @@ struct UsageAccountsSection: View {
     var refreshMenuBarUsage: (() -> Void)?
     @State private var reconnectFailed = false
     @State private var isAdding = false
+    @State private var organizationLogin: ClaudeWebLoginOption?
+    @State private var disconnectingClaude: UsageAccount?
+    @State private var isDisconnectingClaude = false
     @State private var deletingWebLogin: ClaudeWebLoginOption?
     @State private var deletingManagedLogin: UsageAccountsController.ManagedLoginDeletion?
     @State private var managedLoginDeleteError: String?
@@ -52,7 +55,12 @@ struct UsageAccountsSection: View {
                 .toggleStyle(.switch)
                 .help("켜 두면 다른 계정의 사용량도 5분마다 확인합니다. 끄면 메뉴바에 선택한 계정만 표시합니다.")
                 Spacer(minLength: AppDesign.Space.row)
-                Button("계정 추가") { isAdding = true }
+                if service == .claude {
+                    Button("다른 연결 방법") { isAdding = true }
+                    Button("계정 추가") { onAdd(.claudeCodeLogin) }
+                } else {
+                    Button("계정 추가") { isAdding = true }
+                }
             }.controlSize(.small)
             if reconnectFailed {
                 Text("이 웹 로그인을 찾을 수 없습니다. 계정 목록을 다시 확인하세요.")
@@ -95,7 +103,12 @@ struct UsageAccountsSection: View {
                 Button("메뉴바에서 기본 로그인 따라가기") { controller.showDefaultCodexInMenuBar() }
                     .controlSize(.small)
             }
-            accountList(webLogins: webLogins)
+            if service == .claude, accounts.isEmpty {
+                Text("연결된 Claude 계정이 없습니다.")
+                    .font(AppDesign.Typography.caption).foregroundStyle(AppDesign.Text.secondary)
+            } else {
+                accountList(webLogins: webLogins)
+            }
         }
         .onChange(of: accountIDs) { _, _ in cancelAccountDrag() }
         .onDisappear { cancelAccountDrag() }
@@ -103,6 +116,35 @@ struct UsageAccountsSection: View {
             if let provider = controller.provider(for: service) {
                 AddUsageAccountSheet(controller: controller, provider: provider, onAdd: onAdd) { isAdding = false }
             }
+        }
+        .sheet(item: $organizationLogin) { login in
+            if let provider = controller.provider(for: .claude) as? ClaudeUsageAccountProvider {
+                ClaudeTrackedOrganizationsSheet(
+                    controller: controller, provider: provider, reference: login.id, loginLabel: login.label,
+                    onCancel: { organizationLogin = nil }, onDone: { organizationLogin = nil })
+            }
+        }
+        .confirmationDialog(
+            "Claude 계정 연결을 해제할까요?",
+            isPresented: Binding(get: { disconnectingClaude != nil }, set: { if !$0 { disconnectingClaude = nil } }),
+            presenting: disconnectingClaude
+        ) { account in
+            Button("연결 해제", role: .destructive) {
+                disconnectingClaude = nil
+                isDisconnectingClaude = true
+                Task {
+                    if await !controller.disconnectManagedClaude(account) {
+                        managedLoginDeleteError = "연결을 해제하지 못했습니다. 목록에서 계정을 다시 확인해 주세요."
+                    }
+                    isDisconnectingClaude = false
+                }
+            }
+            Button("취소", role: .cancel) { disconnectingClaude = nil }
+        } message: { account in
+            let organization = UsageAccountTableLabel.organizationDisplayName(for: account.identity, service: .claude)
+            Text(
+                [organization, account.identity.email].compactMap { $0 }.joined(separator: " / ")
+                    + "\n이 앱에 연결한 Claude Code 로그인을 제거합니다.")
         }
         .confirmationDialog(
             "\(service.displayName) 기본 로그인 전환",
@@ -162,7 +204,7 @@ struct UsageAccountsSection: View {
             Text("\(request.name)의 앱 관리 로그인 폴더를 휴지통으로 옮깁니다.\n\(paths)")
         }
         .alert(
-            "로그인 폴더 옮기기",
+            "계정 연결 해제",
             isPresented: Binding(
                 get: { managedLoginDeleteError != nil }, set: { if !$0 { managedLoginDeleteError = nil } })
         ) {
@@ -183,40 +225,50 @@ struct UsageAccountsSection: View {
     private func accountList(webLogins: [ClaudeAccount]) -> some View {
         let labels = controller.tableLabels(for: accounts, includeAliases: false)
         let displayedIDs = accountDrag?.displayedIDs ?? accountIDs
+        let emailHeadings = claudeEmailHeadings
         return VStack(alignment: .leading, spacing: rowGap) {
             ForEach(accounts) { account in
                 let isDragging = accountDrag?.id == account.id
-                row(account, scope: labels[account.id]?.scopeName, webLogins: webLogins)
-                    .background {
-                        if isDragging {
-                            RoundedRectangle(cornerRadius: 6)
-                                .fill(Color(nsColor: .controlBackgroundColor))
-                                .shadow(color: .black.opacity(0.15), radius: 4, y: 2)
-                        }
+                VStack(alignment: .leading, spacing: AppDesign.Space.tight) {
+                    if let email = emailHeadings[account.id] {
+                        Text(email)
+                            .font(AppDesign.Typography.caption.weight(.semibold))
+                            .foregroundStyle(AppDesign.Text.secondary)
+                            .accessibilityAddTraits(.isHeader)
+                            .textSelection(.enabled)
                     }
-                    .overlay {
-                        if isDragging {
-                            RoundedRectangle(cornerRadius: 6)
-                                .strokeBorder(Color.accentColor, lineWidth: 1)
-                                .allowsHitTesting(false)
-                        }
+                    row(account, scope: labels[account.id]?.scopeName, webLogins: webLogins)
+                }
+                .background {
+                    if isDragging {
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(Color(nsColor: .controlBackgroundColor))
+                            .shadow(color: .black.opacity(0.15), radius: 4, y: 2)
                     }
-                    .overlay(alignment: .top) {
-                        if !isDragging, account.id != displayedIDs.first { accountDivider }
+                }
+                .overlay {
+                    if isDragging {
+                        RoundedRectangle(cornerRadius: 6)
+                            .strokeBorder(Color.accentColor, lineWidth: 1)
+                            .allowsHitTesting(false)
                     }
-                    .offset(
-                        y: isDragging
-                            ? accountDrag?.translation ?? 0
-                            : accountDrag?.offset(for: account.id, gap: rowGap) ?? 0
-                    )
-                    .background {
-                        GeometryReader { geometry in
-                            Color.clear.preference(
-                                key: AccountOrderRowFrames.self,
-                                value: [account.id: geometry.frame(in: .named(accountListSpace))])
-                        }
+                }
+                .overlay(alignment: .top) {
+                    if !isDragging, account.id != displayedIDs.first { accountDivider }
+                }
+                .offset(
+                    y: isDragging
+                        ? accountDrag?.translation ?? 0
+                        : accountDrag?.offset(for: account.id, gap: rowGap) ?? 0
+                )
+                .background {
+                    GeometryReader { geometry in
+                        Color.clear.preference(
+                            key: AccountOrderRowFrames.self,
+                            value: [account.id: geometry.frame(in: .named(accountListSpace))])
                     }
-                    .zIndex(isDragging ? 1 : 0)
+                }
+                .zIndex(isDragging ? 1 : 0)
             }
         }
         .coordinateSpace(name: accountListSpace)
@@ -225,6 +277,19 @@ struct UsageAccountsSection: View {
             if let accountDrag, accountDrag.targetFrames != frames { cancelAccountDrag() }
         }
         .background { AccountOrderDragAnchor(context: dragContext).allowsHitTesting(false) }
+    }
+
+    private var claudeEmailHeadings: [String: String] {
+        guard service == .claude else { return [:] }
+        var headings: [String: String] = [:]
+        var previousEmail: String?
+        // Keep the settings rows in the same persisted order as the popover.
+        for account in accounts {
+            let email = account.identity.email
+            if let email, email.lowercased() != previousEmail { headings[account.id] = email }
+            previousEmail = email?.lowercased()
+        }
+        return headings
     }
 
     private func cancelAccountDrag() {
@@ -283,8 +348,12 @@ struct UsageAccountsSection: View {
         let isRuntime = controller.isMenuBarSelected(account)
         let label = SettingsAccountRowLabel(
             account: account, alias: controller.alias(for: account), scope: scope,
-            plan: controller.states[account.id]?.usage?.planLabel ?? claudePlan(for: account))
+            plan: controller.states[account.id]?.usage?.planLabel ?? claudePlan(for: account),
+            includesEmail: service != .claude)
         let name = label.title
+        let issue = controller.states[account.id]?.issue
+        let isManagedClaude = service == .claude && controller.isAppManagedClaude(account)
+        let needsLogin = issue == .loginExpired
         let status = statusText(account, hidden: hidden, isRuntime: isRuntime)
         let logins = ClaudeWebLoginOption.originals(for: account, logins: webLogins)
         return HStack(alignment: .top, spacing: AppDesign.Space.row) {
@@ -331,6 +400,10 @@ struct UsageAccountsSection: View {
                         .lineLimit(2).textSelection(.enabled)
                 }
                 HStack(spacing: AppDesign.Space.row) {
+                    if service == .claude, account.isDefaultLogin {
+                        Text("기본 Claude Code 로그인")
+                            .font(AppDesign.Typography.caption).foregroundStyle(AppDesign.Text.secondary)
+                    }
                     if isRuntime && menuBarVisible {
                         Label("메뉴바에 표시 중", systemImage: "menubar.rectangle")
                             .font(AppDesign.Typography.caption).foregroundStyle(AppDesign.Text.secondary)
@@ -338,9 +411,9 @@ struct UsageAccountsSection: View {
                     if !status.isEmpty {
                         Text(status)
                             .font(AppDesign.Typography.caption)
-                            .foregroundStyle(AppDesign.Text.secondary)
+                            .foregroundStyle(needsLogin ? Color.orange : AppDesign.Text.secondary)
                             .help(
-                                controller.states[account.id]?.issue == .executableNotFound
+                                issue == .executableNotFound
                                     ? ClaudeCodeCredentialIssue.executableNotFoundExplanation : status)
                     }
                 }
@@ -348,7 +421,7 @@ struct UsageAccountsSection: View {
                     Text(notice).font(AppDesign.Typography.metadata).foregroundStyle(AppDesign.Text.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                if let reconnect = controller.reconnectTarget, reconnect.id == account.id,
+                if !isManagedClaude, let reconnect = controller.reconnectTarget, reconnect.id == account.id,
                     account.sources.allSatisfy({ $0.role != .web }), let provider = controller.provider(for: service)
                 {
                     Text("터미널에서 해당 폴더의 로그인을 갱신한 뒤 다시 확인하세요.")
@@ -383,8 +456,20 @@ struct UsageAccountsSection: View {
                 .disabled(isSwitching)
             }
             Spacer(minLength: AppDesign.Space.row)
+            if needsLogin {
+                if isManagedClaude {
+                    Button("다시 로그인") { controller.requestReconnect(service: service, accountID: account.id) }
+                        .controlSize(.small)
+                } else if service == .claude, let login = logins.count == 1 ? logins.first : nil {
+                    Button("다시 로그인") { reconnectFailed = !controller.reconnectClaudeWebLogin(reference: login.id) }
+                        .controlSize(.small)
+                } else if service == .claude, account.isDefaultLogin, let onReconnectDefaultClaude {
+                    Button("다시 로그인", action: onReconnectDefaultClaude).controlSize(.small)
+                }
+            }
             Menu {
-                menuItems(account, hidden: hidden, isRuntime: isRuntime, logins: logins, webLogins: webLogins)
+                menuItems(
+                    account, hidden: hidden, isRuntime: isRuntime, logins: logins, isManagedClaude: isManagedClaude)
             } label: {
                 Image(systemName: "ellipsis.circle")
             }
@@ -399,9 +484,9 @@ struct UsageAccountsSection: View {
     @ViewBuilder
     private func menuItems(
         _ account: UsageAccount, hidden: Bool, isRuntime: Bool, logins: [ClaudeWebLoginOption],
-        webLogins: [ClaudeAccount]
+        isManagedClaude: Bool
     ) -> some View {
-        Button("이름 바꾸기") {
+        Button("표시 이름 변경") {
             newName = controller.alias(for: account)
             renaming = account
         }
@@ -419,30 +504,51 @@ struct UsageAccountsSection: View {
                 Button(archived ? "보관 해제" : "보관") { controller.setArchived(!archived, account) }
             }
         }
-        let sources = Set(account.sources.filter { $0.role == .web }.map(\.reference))
-        let recoverable = ClaudeWebLoginOption.options(for: webLogins.filter { sources.contains($0.id) })
-        if recoverable.count == 1, let login = recoverable.first {
-            Button("웹 로그인 다시 연결") { reconnectFailed = !controller.reconnectClaudeWebLogin(reference: login.id) }
-        } else if !recoverable.isEmpty {
+        if logins.count == 1, let login = logins.first {
+            Button("표시할 조직 선택") { organizationLogin = login }
+        } else if !logins.isEmpty {
+            Menu("표시할 조직 선택") {
+                ForEach(logins) { login in
+                    Button(login.label) { organizationLogin = login }
+                }
+            }
+        }
+        if !isManagedClaude, isRuntime, account.isDefaultLogin, let onReconnectDefaultClaude {
+            Button("기본 로그인 다시 연결", action: onReconnectDefaultClaude)
+        }
+        if controller.states[account.id]?.issue == .loginExpired || (!isManagedClaude && isRuntime), logins.count > 1 {
             Menu("웹 로그인 다시 연결") {
-                ForEach(recoverable) { login in
+                ForEach(logins) { login in
                     Button(login.label) { reconnectFailed = !controller.reconnectClaudeWebLogin(reference: login.id) }
                 }
             }
         }
+        if !isManagedClaude, isRuntime, logins.count == 1, let login = logins.first {
+            Button("웹 로그인 다시 연결") { reconnectFailed = !controller.reconnectClaudeWebLogin(reference: login.id) }
+        }
         if controller.states[account.id]?.issue == .needsPermission {
             Button("조회 권한 허용") { controller.grantPermission(for: account) }
+        } else if isManagedClaude, controller.states[account.id]?.issue != .loginExpired,
+            !controller.isArchived(account)
+        {
+            Button("사용량 다시 확인") { controller.grantPermission(for: account) }
         }
-        if account.isDefaultLogin, service == .claude, let onReconnectDefaultClaude {
-            Button("Claude Code 다시 연결", action: onReconnectDefaultClaude)
-        } else if recoverable.isEmpty, account.sources.contains(where: { $0.role != .web }) {
+        if !isManagedClaude, account.sources.contains(where: { $0.role != .web }),
+            service != .claude
+                || (controller.states[account.id]?.issue == .loginExpired
+                    && logins.isEmpty && !(account.isDefaultLogin && onReconnectDefaultClaude != nil))
+        {
             Button("CLI 로그인 다시 연결") { controller.requestReconnect(service: service, accountID: account.id) }
         }
         if controller.isUserAdded(account) {
             Divider()
             Button("추가한 폴더 연결 해제") { controller.removeDirectory(account) }
         }
-        if !controller.managedFolders(of: account).isEmpty {
+        if isManagedClaude {
+            Divider()
+            Button("연결 해제", role: .destructive) { disconnectingClaude = account }
+                .disabled(isDisconnectingClaude)
+        } else if !controller.managedFolders(of: account).isEmpty {
             Divider()
             Button("앱에서 추가한 로그인 지우기", role: .destructive) {
                 if let request = controller.prepareManagedLoginDeletion(account) {
@@ -495,7 +601,7 @@ struct UsageAccountsSection: View {
         if issue == .needsPermission { return "조회 권한 필요" }
         guard isMultiAccountEnabled else { return "" }
         if hidden { return "숨김" }
-        if isRuntime { return "" }
+        if isRuntime && service != .claude { return "" }
         let state = controller.states[account.id] ?? UsageAccountState()
         switch state.status(isArchived: controller.isArchived(account)) {
         case .checking: return "확인 중"
@@ -514,7 +620,7 @@ nonisolated struct SettingsAccountRowLabel: Equatable {
     let title: String
     let detail: String?
 
-    init(account: UsageAccount, alias: String, scope: String?, plan: String?) {
+    init(account: UsageAccount, alias: String, scope: String?, plan: String?, includesEmail: Bool = true) {
         let email = account.identity.email
         let organization =
             account.identity.organizationID != nil
@@ -523,7 +629,7 @@ nonisolated struct SettingsAccountRowLabel: Equatable {
             [alias, organization, email, scope].compactMap { $0 }.first { !$0.isEmpty }
             ?? "이름 없는 계정"
         var seen: Set<String> = [title.lowercased()]
-        let parts = [organization, plan, email].compactMap { $0 }.filter {
+        let parts = [organization, plan, includesEmail ? email : nil].compactMap { $0 }.filter {
             !$0.isEmpty && seen.insert($0.lowercased()).inserted
         }
         detail = parts.isEmpty ? nil : parts.joined(separator: " · ")
@@ -743,19 +849,18 @@ struct AddUsageAccountSheet: View {
     var onAdd: (UsageAccountAddMethod) -> Void
     var onDone: () -> Void
     @StateObject private var deviceLogin = CodexDeviceLogin()
-    @State private var organizationLogin: ClaudeWebLoginOption?
     @State private var browser: ClaudeBrowserFamily?
+    @State private var accountEmail = ""
     @State private var noSupportedBrowser = false
     @State private var advanced = false
 
-    var body: some View {
-        if let organizationLogin, let claude = provider as? ClaudeUsageAccountProvider {
-            ClaudeTrackedOrganizationsSheet(
-                controller: controller, provider: claude, reference: organizationLogin.id,
-                loginLabel: organizationLogin.label, onCancel: { self.organizationLogin = nil }, onDone: onDone)
-        } else {
-            addMethods
-        }
+    var body: some View { addMethods }
+
+    private var requestedEmail: String { accountEmail.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private var canOpenClaudeLogin: Bool {
+        let parts = requestedEmail.split(separator: "@", omittingEmptySubsequences: false)
+        return parts.count == 2 && parts.allSatisfy { !$0.isEmpty } && !requestedEmail.contains(where: \.isWhitespace)
     }
 
     private var addMethods: some View {
@@ -763,33 +868,30 @@ struct AddUsageAccountSheet: View {
             Text("\(provider.service.displayName) 계정 추가").font(AppDesign.Typography.headline)
             if provider.service == .claude {
                 if let browser {
-                    Text("\(browser.displayName)에서 연결할 Claude 계정으로 로그인한 뒤 확인하세요.")
-                    Button("연결할 계정 확인") { handOff(.browserLogin(browser)) }
+                    Text("\(browser.displayName)에서 \(requestedEmail)로 로그인하세요.")
+                    Text("이미 다른 계정이 열려 있으면 별도 브라우저 프로필에서 Claude에 로그인하세요.")
+                        .font(AppDesign.Typography.caption).foregroundStyle(AppDesign.Text.secondary)
+                    Button("계정 확인") { handOff(.browserLogin(browser, email: requestedEmail)) }
                         .buttonStyle(.borderedProminent)
-                    Button("다른 방법 선택") { self.browser = nil }
+                    Button("뒤로") { self.browser = nil }
                 } else {
-                    if let claude = provider as? ClaudeUsageAccountProvider {
-                        let existing = ClaudeWebLoginOption.options(for: claude.storedWebLogins)
-                        if existing.count == 1, let login = existing.first {
-                            Button("기존 로그인") { organizationLogin = login }
-                        } else if !existing.isEmpty {
-                            Menu("기존 로그인") {
-                                ForEach(existing) { login in
-                                    Button(login.label) { organizationLogin = login }
-                                }
-                            }
-                        }
-                    }
-                    Button("브라우저에서 Claude 로그인") {
+                    TextField("추가할 계정 이메일", text: $accountEmail)
+                    Button("Claude에 로그인") {
                         guard
                             let family = ClaudeBrowserLoginDetector.orderedFamilies(
                                 defaultFamily: ClaudeBrowserLoginDetector.defaultBrowserFamily(),
                                 isInstalled: ClaudeBrowserLoginDetector.isInstalled
                             ).first(where: { $0 != .claudeApp })
-                        else { noSupportedBrowser = true; advanced = true; return }
+                        else {
+                            noSupportedBrowser = true
+                            advanced = true
+                            return
+                        }
                         browser = family
                         ClaudeBrowserLoginDetector.openLoginPage(in: family)
-                    }.buttonStyle(.borderedProminent)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!canOpenClaudeLogin)
                     if noSupportedBrowser { Text("가져오기를 지원하는 브라우저가 없습니다. 앱에서 로그인하세요.") }
                     DisclosureGroup("다른 연결 방법", isExpanded: $advanced) {
                         VStack(alignment: .leading, spacing: AppDesign.Space.row) {
@@ -825,7 +927,7 @@ struct AddUsageAccountSheet: View {
     @ViewBuilder
     private func option(_ method: UsageAccountAddMethod) -> some View {
         switch method {
-        case .browserLogin: EmptyView()
+        case .browserLogin, .claudeCodeLogin: EmptyView()
         case .browserImport:
             row("브라우저에서 가져오기", nil) { Button("가져오기") { handOff(method) } }
         case .inAppLogin:
