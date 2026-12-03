@@ -23,6 +23,10 @@ extension AppDelegate {
         }
     }
 
+    var isClaudeMenuBarAccountSwitchRefreshing: Bool {
+        claudeCredentialRefreshRequest != nil || runtimeProviderSnapshot(for: .claude).isLoading
+    }
+
     func runtimePresentationState(for service: PopoverService) -> RuntimeProviderPresentationState {
         let snapshot = runtimeProviderSnapshot(for: service)
         let hasContent =
@@ -183,8 +187,11 @@ extension AppDelegate {
                 usageAccountsController.isMenuBarSelected($0)
         }
         let candidatePreview = selected.flatMap { usageAccountsController.cachedClaudeDisplayState(for: $0) }
-        let webPreview = candidatePreview?.lastSuccessfulMetadata?.account?.source.role == .web ? candidatePreview : nil
-        resetClaudeRuntimeAfterAccountBoundaryChange(refreshHealthSnapshot: false, preview: webPreview)
+        var immediatePreview =
+            candidatePreview
+            ?? selected.flatMap { usageAccountsController.historicalClaudeDisplayState(for: $0) }
+        immediatePreview?.cachedAccountObservation = .stale
+        resetClaudeRuntimeAfterAccountBoundaryChange(refreshHealthSnapshot: false, preview: immediatePreview)
 
         let task = Task { [weak self] in
             guard let self else { return }
@@ -192,11 +199,13 @@ extension AppDelegate {
                 if generation == self.claudeCredentialRefreshGeneration {
                     self.claudeCredentialRefreshTask = nil
                     self.claudeCredentialRefreshRequest = nil
+                    self.updateMenuBar()
+                    self.updatePopoverViewModel()
                 }
             }
             let preview = await usageAccountsController.verifiedDisplay(candidatePreview, for: .claude)
             guard !Task.isCancelled, generation == claudeCredentialRefreshGeneration else { return }
-            if let preview, webPreview == nil {
+            if let preview {
                 setRuntimeProviderState(preview, for: .claude)
                 syncRuntimePresentation()
             }
@@ -246,7 +255,9 @@ extension AppDelegate {
                     )
                 }
 
-                if !snapshot.runtime.credentialAvailability.hasAnyCredential {
+                if !snapshot.runtime.credentialAvailability.hasAnyCredential,
+                    self.runtimeProviderState(for: .claude).lastSuccessfulPayload == nil
+                {
                     self.clearClaudePresentationState(markSetupIncomplete: false)
                 }
                 self.updateMenuBar()

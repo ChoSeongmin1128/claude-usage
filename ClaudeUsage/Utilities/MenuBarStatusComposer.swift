@@ -22,6 +22,7 @@ struct MenuBarContentMetadata {
 struct MenuBarRenderedContent {
     let image: NSImage
     let metadata: MenuBarContentMetadata
+    var claudeWidth: CGFloat? = nil
     var tooltip: String { metadata.tooltip }
     var accessibilityLabel: String? { metadata.accessibilityLabel }
     var accessibilityValue: String? { metadata.accessibilityValue }
@@ -94,8 +95,9 @@ struct MenuBarProviderSnapshot {
 
     func withResetCreditBadge(_ badge: MenuBarResetCreditBadge?) -> Self {
         var copy = self
-        copy.resetCreditBadge = badge
-        copy.renderKey.resetCreditBadge = badge?.key
+        let visibleBadge = renderKey.accountSwitchReservedWidth == nil ? badge : nil
+        copy.resetCreditBadge = visibleBadge
+        copy.renderKey.resetCreditBadge = visibleBadge?.key
         return copy
     }
 
@@ -238,8 +240,25 @@ enum MenuBarStatusComposer {
         systemStatus: ProviderSystemStatus? = nil,
         renderImages: Bool = true,
         appearance: NSAppearance? = nil,
-        availability: QuotaAvailability? = nil
+        availability: QuotaAvailability? = nil,
+        accountSwitchReservedWidth: CGFloat? = nil,
+        isIdleWithoutUsage: Bool = false
     ) -> MenuBarProviderSnapshot {
+        if let accountSwitchReservedWidth, usage == nil {
+            let text = isIdleWithoutUsage ? "미확인" : "갱신 중"
+            let description = isIdleWithoutUsage ? "선택한 계정의 사용량을 확인하지 못했습니다" : "선택한 계정의 사용량 갱신 중"
+            let label = "\(config.kind.displayName) 사용량"
+            var renderKey = providerRenderKey(
+                kind: .claude, regularText: text, condensedText: text, tooltip: description, resetText: nil,
+                showsProviderIcon: config.showIcon, visual: .plain(hasStyleIcon: false), systemStatus: systemStatus,
+                accessibilityLabel: label, accessibilityValue: description, isStale: false)
+            renderKey.accountSwitchReservedWidth = accountSwitchReservedWidth
+            return MenuBarProviderSnapshot(
+                kind: .claude, text: text, color: secondaryColor, tooltip: description,
+                icon: renderImages && config.showIcon ? icon : nil, styleIcon: nil, resetText: nil,
+                systemStatus: systemStatus, accessibilityLabel: label, accessibilityValue: description,
+                renderKey: renderKey)
+        }
         let limits = usage.map(UsageLimitCatalog.claude) ?? []
         let quota =
             availability
@@ -261,11 +280,14 @@ enum MenuBarStatusComposer {
             secondaryColor: secondaryColor
         )
         let tooltip = staleAnnotatedTooltip(
-            [status.tooltip, usage == nil ? projection?.tooltip : nil]
+            [
+                status.tooltip, usage == nil ? projection?.tooltip : nil,
+                usage != nil && accountSwitchReservedWidth != nil ? "사용량 갱신 중" : nil,
+            ]
                 .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n"),
             isStale: isStale)
         let reset = usage == nil ? nil : resolvedProjection.resetText
-        let renderKey = providerRenderKey(
+        var renderKey = providerRenderKey(
             kind: .claude,
             regularText: status.text,
             condensedText: status.text,
@@ -286,6 +308,7 @@ enum MenuBarStatusComposer {
             accessibilityValue: [tooltip, reset].compactMap { $0 }.joined(separator: ", "),
             isStale: isStale
         )
+        renderKey.accountSwitchReservedWidth = accountSwitchReservedWidth
         return MenuBarProviderSnapshot(
             kind: .claude,
             text: status.text,
@@ -310,7 +333,7 @@ enum MenuBarStatusComposer {
             renderKey: renderKey
         ).withQuotaUnits(
             storedQuotaUnits(
-                projection: resolvedProjection, config: config, enabled: renderImages && usage != nil && hasCredential,
+                projection: resolvedProjection, config: config, enabled: renderImages && usage != nil,
                 secondaryColor: secondaryColor,
                 appearance: appearance ?? NSAppearance.currentDrawing()))
     }
@@ -519,19 +542,15 @@ enum MenuBarStatusComposer {
     ) -> MenuBarRenderedContent {
         let valueFont = AppDesign.MenuBar.valueFont(compact: false)
         let resetFont = AppDesign.MenuBar.resetFont(compact: false)
-        var elements = renderElements(
-            for: snapshot,
-            text: snapshot.regularText,
-            valueFont: valueFont,
-            resetFont: resetFont,
-            secondaryColor: secondaryColor,
-            appearance: appearance
-        )
-        if elements.isEmpty {
-            elements.append(statusDot(color: secondaryColor))
+        let elements = renderProviderElements(
+            snapshot, text: snapshot.regularText, valueFont: valueFont, resetFont: resetFont,
+            secondaryColor: secondaryColor, fallbackColor: secondaryColor, appearance: appearance)
+        let image = composeElements(elements, minimumWidth: snapshot.renderKey.accountSwitchReservedWidth ?? 0)
+        var content = MenuBarRenderedContent(image: image, metadata: singleProviderMetadata(snapshot))
+        if snapshot.kind == .claude, snapshot.renderKey.accountSwitchReservedWidth == nil {
+            content.claudeWidth = image.size.width
         }
-
-        return MenuBarRenderedContent(image: composeElements(elements), metadata: singleProviderMetadata(snapshot))
+        return content
     }
 
     static func singleProviderMetadata(_ snapshot: MenuBarProviderSnapshot) -> MenuBarContentMetadata {
@@ -551,27 +570,37 @@ enum MenuBarStatusComposer {
         let valueFont = AppDesign.MenuBar.valueFont(compact: true)
         let resetFont = AppDesign.MenuBar.resetFont(compact: true)
         let resolvedSnapshots = snapshots.filter { $0.kind.isRuntimeProvider }
+        var claudeWidth: CGFloat?
         let elements = resolvedSnapshots.enumerated().flatMap { index, snapshot -> [MenuBarElement] in
-            var rendered = renderElements(
-                for: snapshot,
-                text: snapshot.condensedText,
-                valueFont: valueFont,
-                resetFont: resetFont,
-                secondaryColor: secondaryColor,
-                appearance: appearance
-            )
-            if rendered.isEmpty {
-                rendered = [statusDot(color: snapshot.color)]
+            var rendered = renderProviderElements(
+                snapshot, text: snapshot.condensedText, valueFont: valueFont, resetFont: resetFont,
+                secondaryColor: secondaryColor, fallbackColor: snapshot.color, appearance: appearance)
+            if let reservedWidth = snapshot.renderKey.accountSwitchReservedWidth {
+                rendered = [.image(composeElements(rendered, minimumWidth: reservedWidth))]
+            } else if snapshot.kind == .claude {
+                claudeWidth = elementsWidth(rendered)
             }
             if index < resolvedSnapshots.count - 1 {
                 rendered.append(.text("·", attributes: [.font: separatorFont, .foregroundColor: secondaryColor]))
             }
             return rendered
         }
-        return MenuBarRenderedContent(
+        var content = MenuBarRenderedContent(
             image: composeElements(elements.isEmpty ? [statusDot(color: secondaryColor)] : elements),
             metadata: multipleProviderMetadata(resolvedSnapshots)
         )
+        content.claudeWidth = claudeWidth
+        return content
+    }
+
+    private static func renderProviderElements(
+        _ snapshot: MenuBarProviderSnapshot, text: String?, valueFont: NSFont, resetFont: NSFont,
+        secondaryColor: NSColor, fallbackColor: NSColor, appearance: NSAppearance
+    ) -> [MenuBarElement] {
+        let elements = renderElements(
+            for: snapshot, text: text, valueFont: valueFont, resetFont: resetFont,
+            secondaryColor: secondaryColor, appearance: appearance)
+        return elements.isEmpty ? [statusDot(color: fallbackColor)] : elements
     }
 
     static func multipleProviderMetadata(_ snapshots: [MenuBarProviderSnapshot]) -> MenuBarContentMetadata {
@@ -1177,7 +1206,7 @@ enum MenuBarStatusComposer {
         }
     }
 
-    private static func composeElements(_ elements: [MenuBarElement]) -> NSImage {
+    private static func elementsWidth(_ elements: [MenuBarElement]) -> CGFloat {
         var totalWidth: CGFloat = 0
         for (index, element) in elements.enumerated() {
             if index > 0 { totalWidth += elementSpacing }
@@ -1188,7 +1217,12 @@ enum MenuBarStatusComposer {
             }
         }
 
-        let image = NSImage(size: NSSize(width: totalWidth, height: menuBarHeight), flipped: false) { _ in
+        return totalWidth
+    }
+
+    private static func composeElements(_ elements: [MenuBarElement], minimumWidth: CGFloat = 0) -> NSImage {
+        let width = max(elementsWidth(elements), minimumWidth)
+        let image = NSImage(size: NSSize(width: width, height: menuBarHeight), flipped: false) { _ in
             var x: CGFloat = 0
             for (index, element) in elements.enumerated() {
                 if index > 0 { x += elementSpacing }
