@@ -78,6 +78,7 @@ nonisolated struct OtherAccountStatusPresentation: Equatable {
 struct PopoverAccountGroupView: View {
     let group: PopoverAccountGroup
     let density: PopoverDensity
+    var onSelectMenuBarAccount: ((String, PopoverService) -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: PopoverLayoutMetrics.accountGroupSpacing(density: density)) {
@@ -103,25 +104,68 @@ struct PopoverAccountGroupView: View {
         let email = group.row.email.flatMap { group.title.localizedCaseInsensitiveContains($0) ? nil : $0 }
         let accountDescription = [email, status.accessibilityState].compactMap { $0 }.joined(separator: ", ")
         return HStack(spacing: AppDesign.Space.control) {
-            Text(group.title)
-                .font(AppDesign.Typography.headline)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            accountName(description: accountDescription)
+            Spacer(minLength: 0)
             if let detail {
                 Text(detail)
                     .font(AppDesign.Typography.metadata)
                     .foregroundStyle(AppDesign.Text.secondary)
                     .lineLimit(1)
                     .layoutPriority(1)
+                    .accessibilityHidden(true)
             }
         }
         .frame(height: PopoverLayoutMetrics.standardGroupHeaderHeight)
-        .help([group.title, accountDescription].joined(separator: "\n"))
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(group.title)
-        .accessibilityValue(accountDescription)
-        .accessibilityAddTraits(.isHeader)
+    }
+
+    @ViewBuilder
+    private func accountName(description: String) -> some View {
+        let selection = group.row.menuBarSelection
+        let isSelected = selection == .selected
+        let selectedDescription = isSelected ? "메뉴바에 표시 중, \(description)" : description
+        let help = [group.title, selectedDescription].joined(separator: "\n")
+        if selection != .unavailable, let onSelectMenuBarAccount {
+            Button {
+                onSelectMenuBarAccount(group.row.id, group.row.service)
+            } label: {
+                accountNameLabel
+            }
+            .buttonStyle(.plain)
+            .help(isSelected ? help : help + "\n메뉴바에 표시")
+            .accessibilityLabel(group.title)
+            .accessibilityValue(selectedDescription)
+            .accessibilityHint(isSelected ? "" : "메뉴바에 표시")
+            .accessibilityAddTraits(isSelected ? [.isHeader, .isSelected] : .isHeader)
+        } else {
+            accountNameLabel
+                .help(help)
+                .accessibilityLabel(group.title)
+                .accessibilityValue(selectedDescription)
+                .accessibilityAddTraits(isSelected ? [.isHeader, .isSelected] : .isHeader)
+        }
+    }
+
+    private var accountNameLabel: some View {
+        let selection = group.row.menuBarSelection
+        let font = density.isCompact ? AppDesign.Typography.caption.weight(.medium) : AppDesign.Typography.body
+        return Text(group.title)
+            .font(selection == .selected ? font.weight(.semibold) : font)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .padding(.horizontal, selection == .unavailable ? 0 : AppDesign.Space.control)
+            .frame(height: PopoverLayoutMetrics.standardGroupHeaderHeight)
+            .background {
+                let shape = RoundedRectangle(cornerRadius: AppDesign.Radius.control)
+                switch selection {
+                case .unavailable:
+                    EmptyView()
+                case .available:
+                    shape.fill(Color.primary.opacity(0.06))
+                case .selected:
+                    shape.fill(Color.primary.opacity(0.26))
+                }
+            }
+            .contentShape(Rectangle())
     }
 
     private func unavailableRow(_ status: PopoverStatusSectionData) -> some View {

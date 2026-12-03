@@ -717,7 +717,8 @@ final class UsageAccountsController: ObservableObject {
     }
 
     func selectMenuBarAccount(_ id: String, for service: PopoverService) {
-        guard let account = visibleAccounts(for: service).first(where: { $0.id == id }), canShowInMenuBar(account)
+        guard let account = visibleAccounts(for: service).first(where: { $0.id == id }),
+            !isArchived(account), canShowInMenuBar(account)
         else { return }
         showInMenuBar(account)
     }
@@ -769,6 +770,7 @@ final class UsageAccountsController: ObservableObject {
             changeUserPreferences({
                 $0[account.service].isMenuBarAccountChosen = true
                 $0.hidden.remove(account.id)
+                $0.archived.remove(account.id)
             })
         else { return }
         if target != policy.currentTarget {

@@ -175,6 +175,13 @@ extension UsageAccountsController {
                 status: status,
                 usage: isRuntime ? runtimeUsage : state.usage,
                 fetchedAt: isRuntime ? runtime.lastUpdated : state.fetchedAt, isRuntime: isRuntime, basis: basis)
+            if !archived, service == .claude || service == .codex {
+                if isMenuBarSelected(account) {
+                    row.menuBarSelection = .selected
+                } else if canShowInMenuBar(account) {
+                    row.menuBarSelection = .available
+                }
+            }
             row.email = labels[account.id]?.email
             row.scopeName = labels[account.id]?.scopeName
             if !isRuntime, status == .current {

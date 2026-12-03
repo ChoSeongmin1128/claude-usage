@@ -103,6 +103,7 @@ struct StatusPanelView: View {
 struct PopoverDisplaySectionView: View {
     let section: PopoverDisplaySection
     let density: PopoverDensity
+    var onSelectMenuBarAccount: ((String, PopoverService) -> Void)? = nil
 
     var body: some View {
         switch section.payload {
@@ -147,7 +148,7 @@ struct PopoverDisplaySectionView: View {
         case .status(let status):
             ProviderStatusSectionView(status: status, density: density)
         case .accountGroup(let group):
-            PopoverAccountGroupView(group: group, density: density)
+            PopoverAccountGroupView(group: group, density: density, onSelectMenuBarAccount: onSelectMenuBarAccount)
         }
     }
 }

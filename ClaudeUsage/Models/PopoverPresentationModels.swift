@@ -32,6 +32,12 @@ enum PopoverDisplaySectionKind: Equatable {
     case accountGroup
 }
 
+enum PopoverAccountMenuBarSelection {
+    case unavailable
+    case available
+    case selected
+}
+
 /// 여러 계정 화면의 한 계정 줄. 숫자는 게이지에만, 줄에는 상태와 시간만 쓴다.
 struct PopoverAccountRowData: Identifiable {
     let id: String
@@ -42,6 +48,7 @@ struct PopoverAccountRowData: Identifiable {
     let fetchedAt: Date?
     let isRuntime: Bool
     let basis: UsageValueBasis
+    var menuBarSelection: PopoverAccountMenuBarSelection = .unavailable
     var email: String?
     var scopeName: String?
     var resetCreditSummary: ResetCreditSummary?

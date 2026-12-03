@@ -88,7 +88,7 @@ nonisolated enum WhatsNewCatalog {
         WhatsNewPage(
             version: "2.11.0", symbol: "person.2", title: "조직별 사용량과 계정 설정",
             body:
-                "팝오버에서 각 Claude 조직과 Codex 워크스페이스의 별칭 아래에 한도와 초기화권이 표시됩니다. 설정의 계정 화면에서 팝오버에 표시할 순서와 메뉴바에 표시할 계정을 정할 수 있습니다.",
+                "팝오버에서 각 Claude 조직과 Codex 워크스페이스의 한도와 초기화권을 확인할 수 있습니다. 계정 이름을 누르면 메뉴바에 표시할 계정이 바뀝니다. 표시 순서는 설정의 계정 화면에서 정할 수 있습니다.",
             action: .openSettings(.claude, section: .connection), actionTitle: "Claude 계정 설정 열기"),
     ]
 

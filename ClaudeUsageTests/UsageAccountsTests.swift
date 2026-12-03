@@ -526,7 +526,18 @@ final class UsageAccountsControllerTests: XCTestCase {
         sut.setArchived(true, business)
         XCTAssertTrue(sut.isArchived(business))
         XCTAssertEqual(sut.comparisonAccounts(for: .codex).compactMap(\.identity.organizationID), reordered)
+        let snapshot = RuntimeProviderSnapshot(
+            service: .codex, credentialState: .usable, isDetected: true, canAttemptRefresh: true, hasAuthError: false)
+        let archivedPresentation = sut.comparisonPresentation(provider: codex, runtime: snapshot, basis: .used)
+        XCTAssertEqual(archivedPresentation.rows.first { $0.id == business.id }?.menuBarSelection, .unavailable)
+
         sut.selectMenuBarAccount(business.id, for: .codex)
+        XCTAssertTrue(sut.isArchived(business))
+        XCTAssertFalse(sut.isMenuBarSelected(business))
+        XCTAssertEqual(sut.codexMenuBarTarget, .defaultLogin)
+
+        sut.showInMenuBar(business)
+        XCTAssertFalse(sut.isArchived(business))
         XCTAssertTrue(sut.isMenuBarSelected(business))
         XCTAssertEqual(sut.displayAccounts(for: .codex).compactMap(\.identity.organizationID), reordered)
 
@@ -886,12 +897,15 @@ final class UsageAccountsControllerTests: XCTestCase {
         let initial = presentation()
         XCTAssertEqual(initial.rows.map(\.email), [a, a, b])
         XCTAssertEqual(initial.rows.map(\.scopeName), ["팀", "개인", "개인"])
+        XCTAssertEqual(initial.rows.map(\.menuBarSelection), [.selected, .available, .available])
         let order = initial.rows.map(\.id)
         let systemLogin = try XCTUnwrap(sut.accounts[.codex]?.first(where: \.isDefaultLogin))
         for organization in ["b-personal", "a-personal", "a-team"] {
             let chosen = try XCTUnwrap(sut.accounts[.codex]?.first { $0.identity.organizationID == organization })
             sut.selectMenuBarAccount(chosen.id, for: .codex)
-            XCTAssertEqual(presentation().rows.map(\.id), order)
+            let rows = presentation().rows
+            XCTAssertEqual(rows.map(\.id), order)
+            XCTAssertEqual(rows.map(\.menuBarSelection), order.map { $0 == chosen.id ? .selected : .available })
             XCTAssertTrue(sut.isMenuBarSelected(chosen))
             XCTAssertEqual(sut.accounts[.codex]?.first(where: \.isDefaultLogin)?.id, systemLogin.id)
         }
@@ -1070,6 +1084,26 @@ final class UsageAccountsControllerTests: XCTestCase {
         sut.refreshIfNeeded()
         try await waitUntil { codex.fetches.count == 2 }
         XCTAssertEqual(codex.fetches, ["first", "third"])
+    }
+
+    func testArchivedClaudeAccountRequiresExplicitSettingsSelectionToReturnToMenuBar() async throws {
+        let claude = FakeAccountProvider(
+            service: .claude, accounts: [("live", .defaultLogin), ("web", .web)], menuBarTarget: "live")
+        let sut = controller([claude])
+        await sut.discoverAndWait()
+        let web = try XCTUnwrap(sut.accounts[.claude]?.first { $0.source(.web) != nil })
+        sut.setArchived(true, web)
+
+        sut.selectMenuBarAccount(web.id, for: .claude)
+        XCTAssertTrue(sut.isArchived(web))
+        XCTAssertEqual(claude.menuBarTarget, "live")
+
+        sut.showInMenuBar(web)
+        XCTAssertFalse(sut.isArchived(web))
+        let snapshot = RuntimeProviderSnapshot(
+            service: .claude, credentialState: .usable, isDetected: true, canAttemptRefresh: true, hasAuthError: false)
+        let presentation = sut.comparisonPresentation(provider: claude, runtime: snapshot, basis: .used)
+        XCTAssertEqual(presentation.rows.filter { $0.menuBarSelection == .selected }.map(\.id), [web.id])
     }
 
     func testClaudeWebRetryAfterFollowsAnOrganizationBetweenComparisonAndMenuBar() async throws {

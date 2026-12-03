@@ -184,6 +184,54 @@ final class CompactAccountStatusTests: XCTestCase {
         }
     }
 
+    func testMenuBarAccountHeadersRenderAtBothPopoverWidthsAndAppearances() throws {
+        var selected = gaugeRow(id: "home", name: "Atlas", five: 32, weekly: 58, state: .current)
+        selected.menuBarSelection = .selected
+        var available = gaugeRow(
+            id: "team", name: "Beacon International Workspace for Account Layout", five: 7, weekly: 24, state: .stale)
+        available.menuBarSelection = .available
+        let archived = gaugeRow(id: "other", name: "Cedar", five: 72, weekly: 86, state: .archived)
+        let sections = gaugeSections([selected, available, archived])
+
+        for density in [PopoverDensity.compact, .standard] {
+            let spec = PopoverLayoutMetrics.layoutSpec(
+                density: density, phase: .content, sections: sections,
+                rowCount: sections.reduce(0) { $0 + $1.displayRowCount })
+            for scheme in [ColorScheme.light, .dark] {
+                let content = PopoverCatalogSectionList(
+                    sections: sections, density: density,
+                    onSelectMenuBarAccount: { _, _ in
+                        XCTFail("Rendering must not select a menu bar account.")
+                    }
+                )
+                .padding(spec.bodyInsets)
+                .frame(width: spec.size.width)
+                .background(Color(nsColor: .windowBackgroundColor))
+                .environment(\.colorScheme, scheme)
+                .environment(\.usagePaceMarkerVisible, false)
+                let appearance = try XCTUnwrap(NSAppearance(named: scheme == .light ? .aqua : .darkAqua))
+                let renderer = ImageRenderer(content: content)
+                renderer.scale = 3
+                var rendered: CGImage?
+                appearance.performAsCurrentDrawingAppearance { rendered = renderer.cgImage }
+                let pixels = try XCTUnwrap(rendered)
+                let size = CGSize(
+                    width: CGFloat(pixels.width) / renderer.scale, height: CGFloat(pixels.height) / renderer.scale)
+                let filename = "\(density.isCompact ? "compact" : "standard")-\(scheme == .light ? "light" : "dark")"
+                attach(NSImage(cgImage: pixels, size: size), name: filename)
+
+                XCTAssertEqual(size.width, spec.size.width, accuracy: 1)
+                XCTAssertEqual(
+                    size.height, spec.bodyContentHeight + spec.bodyInsets.top + spec.bodyInsets.bottom, accuracy: 1)
+                let ocr = try recognize(pixels)
+                let text = Self.normalized(ocr)
+                for marker in ["atlas", "beacon", "cedar", "이전값", "보관"] {
+                    XCTAssertTrue(text.contains(marker), "Missing \(marker) in \(filename): \(ocr)")
+                }
+            }
+        }
+    }
+
     private func gaugeSections(_ rows: [PopoverAccountRowData]) -> [PopoverDisplaySection] {
         accountSections(rows, sections: quotaSections)
     }
@@ -309,6 +357,46 @@ final class CompactAccountStatusTests: XCTestCase {
         }
     }
 
+    func testMenuBarAccountHeadersExposeAnActionOnlyForLiveSelectableAccounts() async throws {
+        try await requireOffscreenNativeAX()
+        var selected = gaugeRow(id: "team", name: "Atlas", five: 32, weekly: 58, state: .current)
+        selected.menuBarSelection = .selected
+        var available = gaugeRow(id: "home", name: "Beacon", five: 7, weekly: 24, state: .stale)
+        available.menuBarSelection = .available
+        let archived = gaugeRow(id: "other", name: "Cedar", five: 72, weekly: 86, state: .archived)
+        let sections = gaugeSections([selected, available, archived])
+
+        for density in [PopoverDensity.compact, .standard] {
+            var activations: [String] = []
+            let live = nativeAXWindow(
+                content: PopoverCatalogSectionList(
+                    sections: sections, density: density,
+                    onSelectMenuBarAccount: { id, service in
+                        XCTAssertEqual(service, .claude)
+                        activations.append(id)
+                    }))
+            let preview = nativeAXWindow(content: PopoverCatalogSectionList(sections: sections, density: density))
+            defer {
+                live.contentView = nil
+                preview.contentView = nil
+                live.close()
+                preview.close()
+            }
+            await Task.yield()
+            let liveNodes = nativeAXSnapshot(try XCTUnwrap(live.contentView)).filter(\.isElement)
+            let previewNodes = nativeAXSnapshot(try XCTUnwrap(preview.contentView)).filter(\.isElement)
+            XCTAssertTrue(liveNodes.contains { $0.role == .button && $0.text.contains("Atlas") })
+            let button = try XCTUnwrap(liveNodes.first { $0.role == .button && $0.text.contains("Beacon") })
+            XCTAssertTrue(button.press())
+            XCTAssertEqual(activations, ["home"])
+            XCTAssertFalse(liveNodes.contains { $0.role == .button && $0.text.contains("Cedar") })
+            XCTAssertFalse(previewNodes.contains { $0.role == .button })
+            for name in ["Atlas", "Beacon", "Cedar"] {
+                XCTAssertTrue(previewNodes.contains { $0.text.contains(name) })
+            }
+        }
+    }
+
     @MainActor private struct NativeAXNode {
         let id: ObjectIdentifier
         let role: NSAccessibility.Role?
@@ -316,6 +404,7 @@ final class CompactAccountStatusTests: XCTestCase {
         let isElement: Bool
         let isEnabled: Bool
         let children: [Any]
+        let press: () -> Bool
     }
 
     private func nativeAXRow(data: PopoverAccountRowData, density: PopoverDensity) -> some View {
@@ -378,7 +467,7 @@ final class CompactAccountStatusTests: XCTestCase {
                         view.accessibilityHelp(),
                     ].compactMap { $0 }.joined(separator: ", "),
                     isElement: view.isAccessibilityElement(), isEnabled: view.isAccessibilityEnabled(),
-                    children: view.accessibilityChildren() ?? [])
+                    children: view.accessibilityChildren() ?? [], press: view.accessibilityPerformPress)
             } else if let element = object as? NSAccessibilityElement {
                 node = NativeAXNode(
                     id: ObjectIdentifier(element), role: element.accessibilityRole(),
@@ -387,7 +476,7 @@ final class CompactAccountStatusTests: XCTestCase {
                         element.accessibilityHelp(),
                     ].compactMap { $0 }.joined(separator: ", "),
                     isElement: element.isAccessibilityElement(), isEnabled: element.isAccessibilityEnabled(),
-                    children: element.accessibilityChildren() ?? [])
+                    children: element.accessibilityChildren() ?? [], press: element.accessibilityPerformPress)
             } else if let element = object as? any NSAccessibilityProtocol {
                 node = NativeAXNode(
                     id: ObjectIdentifier(object), role: element.accessibilityRole(),
@@ -396,7 +485,7 @@ final class CompactAccountStatusTests: XCTestCase {
                         element.accessibilityHelp(),
                     ].compactMap { $0 }.joined(separator: ", "),
                     isElement: element.isAccessibilityElement(), isEnabled: element.isAccessibilityEnabled(),
-                    children: element.accessibilityChildren() ?? [])
+                    children: element.accessibilityChildren() ?? [], press: element.accessibilityPerformPress)
             } else {
                 return
             }

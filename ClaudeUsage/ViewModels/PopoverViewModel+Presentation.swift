@@ -286,8 +286,12 @@ extension PopoverViewModel {
                 hasKnownCredits: hasKnownCredits)
             return PopoverAccountGroup(row: row, title: title, sections: sections)
         }
-        guard groups.contains(where: { !$0.sections.isEmpty }) else { return [] }
-        return groups.filter { !$0.sections.isEmpty || $0.row.status != .current }.map {
+        guard groups.contains(where: { !$0.sections.isEmpty || $0.row.menuBarSelection != .unavailable }) else {
+            return []
+        }
+        return groups.filter {
+            !$0.sections.isEmpty || $0.row.menuBarSelection != .unavailable || $0.row.status != .current
+        }.map {
             PopoverDisplaySection(
                 id: $0.row.id, kind: .accountGroup, importance: .primary, payload: .accountGroup($0))
         }
