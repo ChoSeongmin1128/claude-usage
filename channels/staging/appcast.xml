@@ -4,12 +4,12 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>ClaudeUsage-stg</title>
         <item>
-            <title>Version 2.12.0-stg.4</title>
-            <pubDate>Fri, 04 Dec 2026 01:47:33 +0900</pubDate>
-            <sparkle:version>20683</sparkle:version>
-            <sparkle:shortVersionString>2.12.0-stg.4</sparkle:shortVersionString>
+            <title>Version 2.12.0-stg.5</title>
+            <pubDate>Fri, 04 Dec 2026 03:44:34 +0900</pubDate>
+            <sparkle:version>20684</sparkle:version>
+            <sparkle:shortVersionString>2.12.0-stg.5</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/ChoSeongmin1128/claude-usage/releases/download/v2.12.0-stg.4/ClaudeUsage.dmg" length="9001448" type="application/octet-stream" sparkle:edSignature="1LKMb6WBT3VQn+D8iRhAWnVNcimubJ8+/eHaSwqtTOTr3oY+TfYoiYpC3c83xV1B+yebUyiBWx+RK9llSLW3DQ=="></enclosure>
+            <enclosure url="https://github.com/ChoSeongmin1128/claude-usage/releases/download/v2.12.0-stg.5/ClaudeUsage.dmg" length="9002232" type="application/octet-stream" sparkle:edSignature="ALthvs4FC5R2aeHjtM4bnzJDGHIjwYKxMr/zQpMvm8calm+/dm10teobluZ1bbTSC0rjjXXS8Q2pioV9bDBHCQ=="></enclosure>
             <description sparkle:format="plain-text"># 2.12.0
 
 ## Claude 계정 추가와 전환
@@ -20,13 +20,14 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
 - 일시적인 조회 실패 중에는 마지막으로 확인한 값을 유지합니다. 초기화권의 행은 다른 조직의 조회 상태와 독립적으로 표시합니다. 현재 수량을 확인하지 못하면 같은 조직에서 마지막으로 확인한 수량과 시각을 표시합니다.
 - Claude 5시간·주간 한도를 먼저 표시하고 초기화권은 별도로 조회합니다. 계정이 하나만 보여도 팝오버와 메뉴바 툴팁에 같은 조직의 확인값이 표시됩니다.
 - 관리 계정의 한도 알림과 자동 조회 주기를 복원했습니다. 계정을 연속 전환할 때 오래된 응답이 새 값을 덮는 문제와 자동 조회 중 수동 재확인이 유실되는 문제를 수정했습니다.
+- 기본 팝오버의 다중 계정 보기에서 숨겨진 상단 상태 줄의 빈 공간을 제거했습니다.
 
 새 계정 연결에는 Claude Code 2.1.268 이상이 필요합니다. 브라우저가 기존 로그인 세션을 사용할 수 있습니다. 사용량 조회는 제공자의 비공개 응답을 사용합니다.
 </description>
-            <claudeusage:zipSHA256>ea373e3625467cacd4047269024ca82a3c67f8eefc1de2707ae46a2f01c78b0b</claudeusage:zipSHA256>
+            <claudeusage:zipSHA256>689c064847fba61b18f9fdbf9217a02fffdcebb0173555cae19b154fae9642f7</claudeusage:zipSHA256>
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: 5zIPlQLt4XQuVno/3UIL/eei8q055EjxW0eo/64VehM6ebQjTPrtDumsPpSIsf3Qrn+qkK4wc/tv/1VN+JyBAg==
-length: 3119
+edSignature: CkPAiFVam6C4TrFjHfY3GnG6OkjEVRzoJM30pY0pt1CJq0ZVBgO6G2Zr7xbYsP1hiqJY36aAgHMcZOJbaQwJBQ==
+length: 3233
 -->
