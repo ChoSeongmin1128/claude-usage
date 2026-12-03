@@ -69,7 +69,7 @@ enum PopoverLayoutMetrics {
     static let standardGroupHeaderSpacing: CGFloat = 5
     static let standardLaneSpacing: CGFloat = 4
     /// Standard 콘텐츠 사이에는 divider 1pt와 위아래 여백 8pt가 들어간다.
-    static let standardContentDividerHeight: CGFloat = 17
+    static let standardContentDividerHeight = dividerHeight + 2 * AppDesign.Space.row
     static let standardMaximumBodyHeight: CGFloat = standardUsageRowHeight * 5 + standardContentDividerHeight * 4
     static let standardStatusPanelHeight: CGFloat = 72
     static let standardInteractiveStatusPanelHeight: CGFloat = 88
@@ -79,7 +79,7 @@ enum PopoverLayoutMetrics {
     static let standardRichAuthPanelHeight: CGFloat = 192
 
     static func compactListSpacing(for sections: [PopoverDisplaySection]) -> CGFloat {
-        sections.first?.kind == .accountGroup ? AppDesign.Space.row : compactSectionSpacing
+        sections.first?.kind == .accountGroup ? standardContentDividerHeight : compactSectionSpacing
     }
 
     static func accountGroupSpacing(density: PopoverDensity) -> CGFloat {

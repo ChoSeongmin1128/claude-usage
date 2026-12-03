@@ -21,8 +21,6 @@ struct PopoverStateContainer<Content: View>: View {
                 alignment: .topLeading
             )
             .padding(.top, layoutSpec.bodyInsets.top)
-            .padding(.leading, layoutSpec.bodyInsets.leading)
-            .padding(.trailing, layoutSpec.bodyInsets.trailing)
             .padding(.bottom, layoutSpec.bodyInsets.bottom + layoutSpec.contentBottomSpacing)
     }
 }

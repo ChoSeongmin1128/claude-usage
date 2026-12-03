@@ -30,7 +30,7 @@ struct UsageAccountsSection: View {
         var id: String { account.id }
     }
 
-    private var accounts: [UsageAccount] { controller.orderedAccounts(for: service) }
+    private var accounts: [UsageAccount] { controller.displayAccounts(for: service) }
     private var isMultiAccountEnabled: Bool { controller.isMultiAccountEnabled(service) }
 
     var body: some View {
@@ -271,10 +271,13 @@ struct UsageAccountsSection: View {
             newName = controller.alias(for: account)
             renaming = account
         }
+        if accounts.count > 1 {
+            Button("위로 이동") { controller.moveAccount(account, by: -1) }
+                .disabled(!controller.canMoveAccount(account, by: -1))
+            Button("아래로 이동") { controller.moveAccount(account, by: 1) }
+                .disabled(!controller.canMoveAccount(account, by: 1))
+        }
         if isMultiAccountEnabled {
-            if !isRuntime {
-                Button(controller.isPinned(account) ? "고정 해제" : "맨 위에 고정") { controller.togglePinned(account) }
-            }
             Button(hidden ? "보이기" : "숨기기") { controller.setHidden(!hidden, account) }
                 .disabled(!hidden && !controller.canHide(account))
             if !isRuntime {

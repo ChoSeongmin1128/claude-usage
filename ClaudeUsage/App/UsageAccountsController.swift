@@ -179,9 +179,36 @@ final class UsageAccountsController: ObservableObject {
         orderedAccounts(for: service).filter { !preferences.hidden.contains($0.id) }
     }
 
-    /// A menu bar selection does not move the row under the pointer.
+    /// 설정과 팝오버는 메뉴바 계정과 관계없이 같은 순서를 쓴다.
+    func displayAccounts(for service: PopoverService) -> [UsageAccount] {
+        preferences.displayOrdered(accounts[service] ?? [], service: service)
+    }
+
     func comparisonAccounts(for service: PopoverService) -> [UsageAccount] {
-        preferences.ordered(accounts[service] ?? [], service: service).filter { !isHidden($0) }
+        displayAccounts(for: service).filter { !isHidden($0) }
+    }
+
+    func canMoveAccount(_ account: UsageAccount, by offset: Int) -> Bool {
+        adjacentAccount(to: account, by: offset, in: displayAccounts(for: account.service)) != nil
+    }
+
+    func moveAccount(_ account: UsageAccount, by offset: Int) {
+        let service = account.service
+        let rows = displayAccounts(for: service)
+        guard let adjacent = adjacentAccount(to: account, by: offset, in: rows) else { return }
+        var seen = Set<String>()
+        var ids = (preferences[service].displayOrder + rows.map(\.id)).filter { seen.insert($0).inserted }
+        guard let from = ids.firstIndex(of: account.id), let to = ids.firstIndex(of: adjacent.id) else { return }
+        ids.swapAt(from, to)
+        guard changeUserPreferences({ $0[service].displayOrder = ids }) else { return }
+        onChange?()
+    }
+
+    private func adjacentAccount(to account: UsageAccount, by offset: Int, in rows: [UsageAccount]) -> UsageAccount? {
+        guard offset == -1 || offset == 1, let index = rows.firstIndex(where: { $0.id == account.id }),
+            rows.indices.contains(index + offset)
+        else { return nil }
+        return rows[index + offset]
     }
 
     var codexMenuBarTarget: CodexMenuBarTarget {
@@ -456,14 +483,6 @@ final class UsageAccountsController: ObservableObject {
     func setMultiAccountEnabled(_ enabled: Bool, for service: PopoverService) {
         guard changeUserPreferences({ $0[service].isMultiAccountEnabled = enabled }) else { return }
         if enabled { refreshIfNeeded(force: true) }
-        onChange?()
-    }
-
-    func isPinned(_ account: UsageAccount) -> Bool { preferences[account.service].pinnedTop == account.id }
-
-    func togglePinned(_ account: UsageAccount) {
-        let pin = isPinned(account) ? nil : account.id
-        guard changeUserPreferences({ $0[account.service].pinnedTop = pin }) else { return }
         onChange?()
     }
 

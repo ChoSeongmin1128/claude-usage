@@ -193,12 +193,10 @@ final class PopoverInteractionTests: XCTestCase {
                 onOpenDisplaySettings: {}
             )
             destinations.removeAll()
-            model.openSettings()
             host.action(for: .openSettings)?()
             XCTAssertEqual(
                 destinations,
                 [
-                    SettingsDestination(panel: .accounts, section: .accounts(for: service.providerKind)),
                     SettingsDestination(panel: .accounts, section: .accounts(for: service.providerKind)),
                 ])
             XCTAssertEqual(model.selectedService, service)

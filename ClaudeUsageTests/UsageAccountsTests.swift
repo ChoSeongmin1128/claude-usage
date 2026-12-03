@@ -51,6 +51,18 @@ final class UsageAccountsTests: XCTestCase {
         XCTAssertEqual(preferences.ordered([account("c"), account("a")], service: .claude).map(\.id), ["a", "c"])
     }
 
+    func testDisplayOrderFollowsAccountIdentityUpgradeWithoutDuplicateRows() {
+        var preferences = UsageAccountPreferences()
+        preferences[.claude].displayOrder = ["unverified", "personal", "verified"]
+        preferences[.codex].displayOrder = ["work"]
+
+        let merged = preferences.mergingAccountID(
+            from: "unverified", into: "verified", service: .claude, inheritVisibility: true, keepVisible: false)
+
+        XCTAssertEqual(merged[.claude].displayOrder, ["verified", "personal"])
+        XCTAssertEqual(merged[.codex].displayOrder, ["work"])
+    }
+
     func testPickSelectionDefaultsToFirstTwoAndRemembersChoicePerService() {
         let accounts = ["live", "a", "b"].map { account($0, service: .codex, role: .directory) }
         var preferences = UsageAccountPreferences()
@@ -422,6 +434,64 @@ final class UsageAccountsControllerTests: XCTestCase {
         return UsageAccountsController(
             providers: providers, defaults: defaults, isAutomaticRefreshEnabled: automatic,
             isServiceEnabled: { enabled.contains($0) })
+    }
+
+    func testDisplayOrderPersistsAcrossRediscoveryAndMenuBarChanges() async throws {
+        let suiteName = "UsageAccountsControllerTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let email = "owner@example.com"
+        let codex = FakeAccountProvider(
+            service: .codex, accounts: [("live", .defaultLogin), ("business", .directory), ("team", .directory)])
+        codex.identities = [
+            "live": .init(accountID: email, organizationID: "personal", email: email),
+            "business": .init(accountID: email, organizationID: "business", email: email),
+            "team": .init(accountID: email, organizationID: "team", email: email),
+        ]
+        let teamIdentity = try XCTUnwrap(codex.identities["team"])
+        var legacy = UsageAccountPreferences()
+        legacy[.codex].pinnedTop = UsageAccount.id(
+            service: .codex, identity: teamIdentity, source: .init(role: .directory, reference: "team"))
+        XCTAssertEqual(legacy.save(to: defaults), .saved)
+        let claude = FakeAccountProvider(service: .claude, accounts: [("web-1", .web), ("web-2", .web)])
+        func makeController() -> UsageAccountsController {
+            UsageAccountsController(
+                providers: [claude, codex], defaults: defaults,
+                isAutomaticRefreshEnabled: { false }, isServiceEnabled: { _ in true })
+        }
+        let sut = makeController()
+        await sut.discoverAndWait()
+        let original = sut.displayAccounts(for: .codex)
+        XCTAssertEqual(original.compactMap(\.identity.organizationID), ["team", "personal", "business"])
+        let team = try XCTUnwrap(original.first)
+        let personal = try XCTUnwrap(original.first { $0.identity.organizationID == "personal" })
+        let business = try XCTUnwrap(original.first { $0.identity.organizationID == "business" })
+        let claudeIDs = sut.displayAccounts(for: .claude).map(\.id)
+        XCTAssertFalse(sut.canMoveAccount(team, by: -1))
+        XCTAssertTrue(sut.canMoveAccount(personal, by: 1))
+        sut.moveAccount(personal, by: 1)
+        XCTAssertEqual(sut.codexMenuBarTarget, .defaultLogin)
+        let reordered = ["team", "business", "personal"]
+        XCTAssertEqual(sut.displayAccounts(for: .codex).compactMap(\.identity.organizationID), reordered)
+        XCTAssertEqual(sut.comparisonAccounts(for: .codex).compactMap(\.identity.organizationID), reordered)
+        XCTAssertEqual(sut.displayAccounts(for: .claude).map(\.id), claudeIDs)
+        sut.setArchived(true, business)
+        XCTAssertTrue(sut.isArchived(business))
+        XCTAssertEqual(sut.comparisonAccounts(for: .codex).compactMap(\.identity.organizationID), reordered)
+        sut.selectMenuBarAccount(business.id, for: .codex)
+        XCTAssertTrue(sut.isMenuBarSelected(business))
+        XCTAssertEqual(sut.displayAccounts(for: .codex).compactMap(\.identity.organizationID), reordered)
+
+        codex.accountRoles.removeAll { $0.0 == "team" }
+        codex.accountRoles.insert(("new", .directory), at: 0)
+        codex.identities["new"] = .init(accountID: email, organizationID: "new", email: email)
+        let relaunched = makeController()
+        await relaunched.discoverAndWait()
+        let remaining = ["business", "personal", "new"]
+        XCTAssertEqual(relaunched.displayAccounts(for: .codex).compactMap(\.identity.organizationID), remaining)
+        XCTAssertEqual(relaunched.comparisonAccounts(for: .codex).compactMap(\.identity.organizationID), remaining)
+        XCTAssertEqual(relaunched.displayAccounts(for: .claude).map(\.id), claudeIDs)
+        XCTAssertTrue(relaunched.isMenuBarSelected(business))
     }
 
     func testCodexMenuBarSelectionUsesWorkspaceAndDoesNotFollowAReusedDirectory() async throws {

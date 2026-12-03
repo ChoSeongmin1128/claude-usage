@@ -170,9 +170,6 @@ struct PopoverView: View {
                 isLoading: currentServiceLoading,
                 isEnabled: viewModel.canRefresh(service: selectedService)
             ) { viewModel.refresh() }
-            IconActionButton(symbol: "person.crop.circle", label: "\(selectedService.displayName) 계정 관리") {
-                viewModel.openSettings(for: selectedService)
-            }
             IconActionButton(
                 symbol: isCompact ? "rectangle.expand.vertical" : "rectangle.compress.vertical",
                 label: isCompact ? "일반 보기로 전환" : "간소화 보기로 전환"
@@ -493,6 +490,12 @@ struct PopoverView: View {
             sections: sections,
             onOpenDisplaySettings: openPopoverSettings
         )
+        .padding(.leading, layoutSpec.bodyInsets.leading)
+        .padding(
+            .trailing,
+            layoutSpec.scrollsBody
+                ? max(layoutSpec.bodyInsets.trailing, NSScroller.scrollerWidth(for: .regular, scrollerStyle: .overlay))
+                : layoutSpec.bodyInsets.trailing)
     }
 
     @ViewBuilder

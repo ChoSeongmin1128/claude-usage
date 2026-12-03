@@ -83,11 +83,14 @@ struct PopoverAccountGroupView: View {
         VStack(alignment: .leading, spacing: PopoverLayoutMetrics.accountGroupSpacing(density: density)) {
             heading
             ForEach(group.sections) { section in
-                if case .status(let status) = section.payload {
-                    unavailableRow(status)
-                } else {
-                    PopoverDisplaySectionView(section: section, density: density)
+                Group {
+                    if case .status(let status) = section.payload {
+                        unavailableRow(status)
+                    } else {
+                        PopoverDisplaySectionView(section: section, density: density)
+                    }
                 }
+                .padding(.leading, AppDesign.Space.control)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -101,10 +104,7 @@ struct PopoverAccountGroupView: View {
         let accountDescription = [email, status.accessibilityState].compactMap { $0 }.joined(separator: ", ")
         return HStack(spacing: AppDesign.Space.control) {
             Text(group.title)
-                .font(
-                    (density.isCompact ? AppDesign.Typography.caption : AppDesign.Typography.subheadline)
-                        .weight(.semibold)
-                )
+                .font(AppDesign.Typography.headline)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)

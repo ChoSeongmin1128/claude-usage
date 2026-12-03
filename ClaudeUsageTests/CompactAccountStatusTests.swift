@@ -91,7 +91,7 @@ final class CompactAccountStatusTests: XCTestCase {
             }
             // Sample the left interior of the meter, away from its rounded edge and the value label.
             let railX =
-                spec.bodyInsets.leading + 4
+                spec.bodyInsets.leading + AppDesign.Space.control + 4
                 + (density.isCompact
                     ? PopoverLayoutMetrics.compactRowLabelWidth + PopoverLayoutMetrics.compactRowSpacing : 0)
             let bitmap = NSBitmapImageRep(cgImage: pixels)

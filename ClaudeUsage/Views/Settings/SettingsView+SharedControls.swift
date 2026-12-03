@@ -368,7 +368,7 @@ private struct ProviderPopoverDisplaySection: View {
     }
 }
 
-private struct ProviderPopoverPreviewView: View {
+struct ProviderPopoverPreviewView: View {
     @ObservedObject var settings: AppSettings
     let service: PopoverService
     let mode: PopoverDisplayEditorMode
@@ -471,17 +471,8 @@ private struct ProviderPopoverPreviewView: View {
                 actionStyle: .bordered,
                 action: nil
             )
-        } else if accountComparison != nil {
-            let layout = PopoverLayoutMetrics.layoutSpec(
-                density: density, phase: .content, sections: sections,
-                rowCount: sections.reduce(0) { $0 + $1.displayRowCount })
-            if layout.scrollsBody {
-                ScrollView(.vertical) { PopoverCatalogSectionList(sections: sections, density: density) }
-                    .frame(height: layout.bodyViewportHeight)
-            } else {
-                PopoverCatalogSectionList(sections: sections, density: density)
-            }
         } else {
+            // The settings pane scrolls the entire preview with its editing controls.
             PopoverCatalogSectionList(sections: sections, density: density)
         }
     }

@@ -874,6 +874,53 @@ private func makePopoverItems(_ items: (String, Bool)...) -> [PopoverItemConfig]
 
 @MainActor
 extension PopoverViewLayoutTests {
+    func testAccountPreviewKeepsItsWidthAndGrowsToFitEveryAccount() throws {
+        let suiteName = "AccountPreview.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = AppSettings(defaults: defaults)
+        let items = [PopoverItemConfig(id: "currentSession", visible: true)]
+        settings.setPopoverItems(items, for: .claude)
+        settings.setCompactPopoverItems(items, for: .claude)
+        let catalog = try XCTUnwrap(UsageItemCatalogRegistry.catalog(for: .claude))
+        let accounts = (0..<10).map { index in
+            PopoverAccountRowData(
+                id: "account-\(index)", service: .claude, name: "Account \(index)", status: .current,
+                usage: .init(fiveHour: .init(usedPercent: 25, resetsAt: nil)),
+                fetchedAt: Date(), isRuntime: index == 0, basis: .remaining)
+        }
+
+        for mode in [PopoverDisplayEditorMode.standard, .compact] {
+            let density: PopoverDensity = mode.isCompact ? .compact : .standard
+            let width = PopoverLayoutMetrics.preferredPopoverWidth(compact: mode.isCompact)
+            let insets =
+                mode.isCompact ? PopoverLayoutMetrics.compactBodyInsets : PopoverLayoutMetrics.standardBodyInsets
+            let visibleItems = settings.displayItems(for: .claude, surface: mode).filter(\.visible)
+            func measure(_ rows: [PopoverAccountRowData], wouldScrollInPopover: Bool) -> CGFloat {
+                let comparison = MultiAccountPresentation(service: .claude, rows: rows)
+                let sections = PopoverViewModel.accountDisplaySections(
+                    for: comparison, catalog: catalog, items: visibleItems, density: density, settings: settings)
+                XCTAssertEqual(sections.count, rows.count)
+                let layout = PopoverLayoutMetrics.layoutSpec(
+                    density: density, phase: .content, sections: sections,
+                    rowCount: sections.reduce(0) { $0 + $1.displayRowCount })
+                XCTAssertEqual(layout.scrollsBody, wouldScrollInPopover)
+
+                let preview = ProviderPopoverPreviewView(
+                    settings: settings, service: .claude, mode: mode, claudeUsage: nil, claudeOverage: nil,
+                    codexUsage: nil, accountComparison: comparison, codexError: nil)
+                let size = NSHostingView(rootView: preview).fittingSize
+                let list = PopoverCatalogSectionList(sections: sections, density: density)
+                    .frame(width: width - insets.leading - insets.trailing)
+                XCTAssertEqual(size.width, width, accuracy: 0.5)
+                return size.height - NSHostingView(rootView: list).fittingSize.height
+            }
+
+            let chromeHeight = measure(Array(accounts.prefix(2)), wouldScrollInPopover: false)
+            XCTAssertEqual(measure(accounts, wouldScrollInPopover: true), chromeHeight, accuracy: 1)
+        }
+    }
+
     func testCodexResetCreditDetailStatesRenderInBothDensities() throws {
         for compact in [false, true] {
             let statuses: [CodexResetCreditMetadata.Status] = [.loading, .fresh, .partial, .failed(.http(403))]

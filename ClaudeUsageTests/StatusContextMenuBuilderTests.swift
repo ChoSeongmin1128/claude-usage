@@ -108,6 +108,10 @@ final class StatusContextMenuBuilderTests:
         XCTAssertEqual(updateCheck.action, Self.actions.openSettingsPanel)
         let rawValue = try XCTUnwrap(updateCheck.representedObject as? String)
         XCTAssertEqual(SettingsProviderPanel.resolve(storedValue: rawValue)?.panel, .updates)
+
+        let settings = try XCTUnwrap(menu.items.first { $0.title == "설정..." })
+        XCTAssertEqual(settings.action, Self.actions.settings)
+        XCTAssertEqual(settings.keyEquivalent, ",")
     }
 
     func testMonitoringToggleTitleFollowsEnabledStateWithoutCheckmark() throws {
