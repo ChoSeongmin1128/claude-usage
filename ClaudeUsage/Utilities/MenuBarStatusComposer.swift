@@ -8,11 +8,23 @@
 import AppKit
 import Foundation
 
+struct MenuBarContentMetadata {
+    let tooltip: String
+    var accessibilityLabel: String? = nil
+    var accessibilityValue: String? = nil
+
+    func applyAccessibility(to button: NSStatusBarButton) {
+        button.setAccessibilityLabel(accessibilityLabel)
+        button.setAccessibilityValue(accessibilityValue)
+    }
+}
+
 struct MenuBarRenderedContent {
     let image: NSImage
-    let tooltip: String
-    let accessibilityLabel: String?
-    let accessibilityValue: String?
+    let metadata: MenuBarContentMetadata
+    var tooltip: String { metadata.tooltip }
+    var accessibilityLabel: String? { metadata.accessibilityLabel }
+    var accessibilityValue: String? { metadata.accessibilityValue }
 
     init(
         image: NSImage,
@@ -20,15 +32,19 @@ struct MenuBarRenderedContent {
         accessibilityLabel: String? = nil,
         accessibilityValue: String? = nil
     ) {
+        self.init(
+            image: image,
+            metadata: .init(
+                tooltip: tooltip, accessibilityLabel: accessibilityLabel, accessibilityValue: accessibilityValue))
+    }
+
+    init(image: NSImage, metadata: MenuBarContentMetadata) {
         self.image = image
-        self.tooltip = tooltip
-        self.accessibilityLabel = accessibilityLabel
-        self.accessibilityValue = accessibilityValue
+        self.metadata = metadata
     }
 
     func applyAccessibility(to button: NSStatusBarButton) {
-        button.setAccessibilityLabel(accessibilityLabel)
-        button.setAccessibilityValue(accessibilityValue)
+        metadata.applyAccessibility(to: button)
     }
 }
 
@@ -514,8 +530,12 @@ enum MenuBarStatusComposer {
         if elements.isEmpty {
             elements.append(statusDot(color: secondaryColor))
         }
-        return MenuBarRenderedContent(
-            image: composeElements(elements),
+
+        return MenuBarRenderedContent(image: composeElements(elements), metadata: singleProviderMetadata(snapshot))
+    }
+
+    static func singleProviderMetadata(_ snapshot: MenuBarProviderSnapshot) -> MenuBarContentMetadata {
+        MenuBarContentMetadata(
             tooltip: providerTooltip(for: snapshot),
             accessibilityLabel: snapshot.accessibilityLabel,
             accessibilityValue: snapshot.accessibilityValue
@@ -548,17 +568,24 @@ enum MenuBarStatusComposer {
             }
             return rendered
         }
-        let tooltip = resolvedSnapshots
+        return MenuBarRenderedContent(
+            image: composeElements(elements.isEmpty ? [statusDot(color: secondaryColor)] : elements),
+            metadata: multipleProviderMetadata(resolvedSnapshots)
+        )
+    }
+
+    static func multipleProviderMetadata(_ snapshots: [MenuBarProviderSnapshot]) -> MenuBarContentMetadata {
+        let tooltip =
+            snapshots
             .map(providerTooltip(for:))
             .joined(separator: "\n")
         let accessibilityLabel = joinedAccessibilityText(
-            resolvedSnapshots.compactMap(\.accessibilityLabel)
+            snapshots.compactMap(\.accessibilityLabel)
         )
         let accessibilityValue = joinedAccessibilityText(
-            resolvedSnapshots.compactMap(\.accessibilityValue)
+            snapshots.compactMap(\.accessibilityValue)
         )
-        return MenuBarRenderedContent(
-            image: composeElements(elements.isEmpty ? [statusDot(color: secondaryColor)] : elements),
+        return MenuBarContentMetadata(
             tooltip: tooltip,
             accessibilityLabel: accessibilityLabel,
             accessibilityValue: accessibilityValue

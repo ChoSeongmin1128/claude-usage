@@ -514,8 +514,8 @@ extension AppDelegate {
         else {
             return
         }
-        refreshServiceStatusPresentation()
         renderMenuBar(force: force)
+        refreshServiceStatusPresentation()
     }
 
     private func renderMenuBar(force: Bool) {
@@ -557,10 +557,14 @@ extension AppDelegate {
                     compactKeySnapshots.map(\.renderKey)
                 )
             )
-            guard menuBarContentApplicationState
-                .shouldApply(renderKey, force: force)
-            else {
+            switch menuBarContentApplicationState.update(renderKey, force: force) {
+            case .unchanged:
                 return
+            case .metadata:
+                MenuBarStatusComposer.multipleProviderMetadata(compactKeySnapshots).applyAccessibility(to: button)
+                return
+            case .image:
+                break
             }
             let compactSnapshots = runtimeKinds.compactMap {
                 menuBarProviderSnapshot(
@@ -588,7 +592,7 @@ extension AppDelegate {
                 layout: .placeholder
             )
             guard menuBarContentApplicationState
-                .shouldApply(renderKey, force: force)
+                    .update(renderKey, force: force) == .image
             else {
                 return
             }
@@ -609,7 +613,7 @@ extension AppDelegate {
                 layout: .placeholder
             )
             guard menuBarContentApplicationState
-                .shouldApply(renderKey, force: force)
+                    .update(renderKey, force: force) == .image
             else {
                 return
             }
@@ -621,10 +625,14 @@ extension AppDelegate {
             usesHighContrastText: highContrast,
             layout: .single(keySnapshot.renderKey)
         )
-        guard menuBarContentApplicationState
-            .shouldApply(renderKey, force: force)
-        else {
+        switch menuBarContentApplicationState.update(renderKey, force: force) {
+        case .unchanged:
             return
+        case .metadata:
+            MenuBarStatusComposer.singleProviderMetadata(keySnapshot).applyAccessibility(to: button)
+            return
+        case .image:
+            break
         }
         guard let snapshot = menuBarProviderSnapshot(
             for: activeService.providerKind,
@@ -841,16 +849,15 @@ extension AppDelegate {
 
     static func applyRenderedContent(_ content: MenuBarRenderedContent, to button: NSStatusBarButton) {
         button.image = content.image
-        button.imagePosition = .imageOnly
-        button.attributedTitle = NSAttributedString(string: "")
+        if button.imagePosition != .imageOnly { button.imagePosition = .imageOnly }
+        if button.attributedTitle.length != 0 { button.attributedTitle = NSAttributedString(string: "") }
         // 서비스 상태 패널이 tooltip 자리를 대신하므로 시스템 tooltip은 두지 않는다.
-        button.toolTip = nil
+        if button.toolTip != nil { button.toolTip = nil }
         content.applyAccessibility(to: button)
     }
 
     func applyMenuBarContent(_ content: MenuBarRenderedContent, to button: NSStatusBarButton) {
         Self.applyRenderedContent(content, to: button)
-        refreshServiceStatusPresentation()
         if PopoverGeometryDiagnostics.isEnabled {
             let buttonScreenFrame = button.window.map {
                 NSStringFromRect($0.convertToScreen(button.convert(button.bounds, to: nil)))

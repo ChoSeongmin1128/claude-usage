@@ -88,15 +88,35 @@ final class MenuBarUpdatePolicyTests: XCTestCase {
         var state = MenuBarContentApplicationState()
         let key = renderKey()
 
-        XCTAssertTrue(
-            state.shouldApply(key, force: false)
-        )
-        XCTAssertFalse(
-            state.shouldApply(key, force: false)
-        )
-        XCTAssertTrue(
-            state.shouldApply(key, force: true)
-        )
+        XCTAssertEqual(state.update(key, force: false), .image)
+        XCTAssertEqual(state.update(key, force: false), .unchanged)
+        XCTAssertEqual(state.update(key, force: true), .image)
+    }
+
+    func testMetadataChangesKeepImageInSingleAndMultipleProviderLayouts() {
+        let initial = providerKey(kind: .claude, percentage: 25, statusIndicator: .minor)
+        let changed = providerKey(
+            kind: .claude, percentage: 25, statusIndicator: .minor,
+            tooltip: "조회 실패", systemStatusSummary: "응답 지연", accessibilityValue: "마지막 성공 데이터")
+        let changedIndicator = providerKey(kind: .claude, percentage: 25, statusIndicator: .major)
+        let codex = providerKey(kind: .codex, percentage: 30)
+
+        let layouts: [(MenuBarProviderRenderKey) -> MenuBarRenderKey.Layout] = [
+            { .single($0) },
+            { .multiple([$0, codex]) },
+        ]
+        for layout in layouts {
+            var state = MenuBarContentApplicationState()
+            func key(_ provider: MenuBarProviderRenderKey) -> MenuBarRenderKey {
+                MenuBarRenderKey(appearance: .light, usesHighContrastText: false, layout: layout(provider))
+            }
+
+            XCTAssertEqual(state.update(key(initial), force: false), .image)
+            XCTAssertEqual(state.update(key(changed), force: false), .metadata)
+            XCTAssertEqual(state.update(key(changed), force: false), .unchanged)
+            XCTAssertEqual(state.update(key(changed), force: true), .image)
+            XCTAssertEqual(state.update(key(changedIndicator), force: false), .image)
+        }
     }
 
     func testUsageAndAppearanceChangesInvalidateRenderKey() {
@@ -114,21 +134,9 @@ final class MenuBarUpdatePolicyTests: XCTestCase {
             percentage: 26
         )
 
-        XCTAssertTrue(
-            state.shouldApply(initial, force: false)
-        )
-        XCTAssertTrue(
-            state.shouldApply(
-                changedUsage,
-                force: false
-            )
-        )
-        XCTAssertTrue(
-            state.shouldApply(
-                changedAppearance,
-                force: false
-            )
-        )
+        XCTAssertEqual(state.update(initial, force: false), .image)
+        XCTAssertEqual(state.update(changedUsage, force: false), .image)
+        XCTAssertEqual(state.update(changedAppearance, force: false), .image)
     }
 
     func testProviderOrderIsPartOfRenderKey() {
@@ -248,7 +256,10 @@ final class MenuBarUpdatePolicyTests: XCTestCase {
         regularText: String? = nil,
         statusIndicator: StatusIndicator? = nil,
         isStale: Bool = false,
-        visual: MenuBarProviderRenderKey.Visual = .plain(hasStyleIcon: true)
+        visual: MenuBarProviderRenderKey.Visual = .plain(hasStyleIcon: true),
+        tooltip: String? = nil,
+        systemStatusSummary: String? = nil,
+        accessibilityValue: String? = nil
     ) -> MenuBarProviderRenderKey {
         let text = regularText
             ?? "\(Int(percentage))%"
@@ -256,16 +267,16 @@ final class MenuBarUpdatePolicyTests: XCTestCase {
             kind: kind,
             regularText: text,
             condensedText: text,
-            tooltip: regularText
+            tooltip: tooltip ?? regularText
                 ?? "현재 \(Int(percentage))%",
             resetText: nil,
             showsProviderIcon: true,
             visual: visual,
             statusIndicator: statusIndicator,
-            systemStatusSummary: nil,
+            systemStatusSummary: systemStatusSummary,
             accessibilityLabel: kind.displayName,
             accessibilityValue:
-                "현재 \(Int(percentage))%",
+                accessibilityValue ?? "현재 \(Int(percentage))%",
             isStale: isStale
         )
     }

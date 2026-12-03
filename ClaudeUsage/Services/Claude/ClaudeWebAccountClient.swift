@@ -158,4 +158,27 @@ nonisolated enum ClaudeOrganizationListIssue: Error, Equatable {
 nonisolated struct ClaudeValidatedWebSession: Sendable {
     let usage: ClaudeUsageResponse
     let identity: UsageAccountIdentity
+
+    func requireEmail(_ expected: String) throws {
+        guard identity.email?.caseInsensitiveCompare(expected) == .orderedSame else {
+            throw ClaudeAccountAdditionIssue.differentEmail(expected: expected, observed: identity.email)
+        }
+    }
+}
+
+nonisolated enum ClaudeAccountAdditionIssue: LocalizedError, Equatable {
+    case differentEmail(expected: String, observed: String?)
+    case alreadyConnected(email: String)
+
+    var errorDescription: String? {
+        switch self {
+        case .differentEmail(let expected, let observed):
+            if let observed {
+                return "현재 Claude에는 \(observed)로 로그인되어 있습니다. \(expected)로 로그인한 뒤 다시 확인하세요."
+            }
+            return "Claude 계정 이메일을 확인하지 못했습니다. \(expected)로 로그인한 뒤 다시 확인하세요."
+        case .alreadyConnected(let email):
+            return "\(email)은 이미 연결되어 있습니다. 회사나 개인 조직을 추가하려면 표시할 조직을 선택하세요."
+        }
+    }
 }

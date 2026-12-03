@@ -1080,10 +1080,28 @@ actor ClaudeAPIService {
         return validationOwnerStore.verifiedWebIdentity(for: reference, sessionKey: key)
     }
 
-    func validateWebSession() async throws -> ClaudeValidatedWebSession {
-        let result = try await fetchSessionUsage(sessionKey ?? "")
+    func validateWebSession(expectedEmail: String? = nil) async throws -> ClaudeValidatedWebSession {
+        let key = sessionKey ?? ""
+        if let expectedEmail {
+            guard !key.isEmpty else { throw APIError.invalidSessionKey }
+            let accountID = activeAccount?.id
+            let revision = sessionContextRevision
+            let snapshot = try await ClaudeWebAccountClient.membershipSnapshot(
+                sessionKey: key, verifiedOwner: verifiedWebOwner(for: key), runner: transport.runner)
+            try Task.checkCancellation()
+            guard isCurrentRequest(accountID: accountID, sessionKey: key, revision: revision) else {
+                throw CancellationError()
+            }
+            guard snapshot.email?.caseInsensitiveCompare(expectedEmail) == .orderedSame else {
+                throw ClaudeAccountAdditionIssue.differentEmail(expected: expectedEmail, observed: snapshot.email)
+            }
+            webAccountSnapshot = snapshot
+        }
+        let result = try await fetchSessionUsage(key)
         guard result.identity.mergeKey != nil, result.identity.email != nil else { throw APIError.parseError }
-        return ClaudeValidatedWebSession(usage: result.usage, identity: result.identity)
+        let validated = ClaudeValidatedWebSession(usage: result.usage, identity: result.identity)
+        if let expectedEmail { try validated.requireEmail(expectedEmail) }
+        return validated
     }
 
     /// 조직 미리보기처럼 선택하지 않은 조직을 볼 때는 활성 계정의 경로 기록과 대기 시간을 남기지 않는다.
@@ -1102,13 +1120,12 @@ actor ClaudeAPIService {
         request.httpMethod = "GET"
         ClaudeEndpoints.applyWebHeaders(to: &request, sessionKey: sessionKey)
 
-        Logger.debug("API 요청: \(url.absoluteString)")
-
         let (data, response) = try await transport.send(request)
         // 응답을 기다리는 동안 계정이 바뀌면 결과를 새 계정의 경로 상태에 남기지 않는다.
         guard isCurrentRequest(accountID: requestAccountID, sessionKey: sessionKey, revision: requestRevision) else {
             throw CancellationError()
         }
+        ClaudeResetCreditDiagnostics.record(data, response: response, route: .web)
 
         guard let httpResponse = response as? HTTPURLResponse else {
             Logger.error("유효하지 않은 응답")
@@ -1130,16 +1147,10 @@ actor ClaudeAPIService {
             throw apiError
         }
 
-        // 디버그: raw JSON 출력
-        if let jsonString = String(data: data, encoding: .utf8) {
-            Logger.debug("Raw JSON 응답: \(jsonString)")
-        }
-
         do {
             let decoder = JSONDecoder()
             let usageResponse = try decoder.decode(ClaudeUsageResponse.self, from: data)
 
-            Logger.info("사용량 데이터 수신 성공: \(usageResponse.usageSummaryText)")
             if recordsPathHealth {
                 organizationUsageCooldowns[orgID] = nil
                 health.recordSuccess(.session)
@@ -1147,7 +1158,6 @@ actor ClaudeAPIService {
             return usageResponse
 
         } catch {
-            Logger.error("JSON 파싱 실패: \(error)")
             let apiError = APIError.parseError
             if recordsPathHealth { health.recordFailure(.session, error: apiError) }
             throw apiError
@@ -1568,13 +1578,12 @@ actor ClaudeAPIService {
         var (data, response) = try await transport.send(request)
         try validateOAuthCredential(accessToken: accessToken, generation: generation)
         guard activeAccount?.id == requestAccountID else { throw CancellationError() }
-        if let status = (response as? HTTPURLResponse)?.statusCode,
-            ClaudeEndpoints.rejectsOptionalUsageQuery(status: status, data: data)
-        {
+        if ClaudeResetCreditDiagnostics.recordOAuthQueryResponse(data, response: response) {
             request.url = ClaudeEndpoints.oauthUsageURLWithoutResetCredits
             (data, response) = try await transport.send(request)
             try validateOAuthCredential(accessToken: accessToken, generation: generation)
             guard activeAccount?.id == requestAccountID else { throw CancellationError() }
+            ClaudeResetCreditDiagnostics.record(data, response: response, route: .oauth, query: .withoutQueryFallback)
         }
 
         guard let httpResponse = response as? HTTPURLResponse else {

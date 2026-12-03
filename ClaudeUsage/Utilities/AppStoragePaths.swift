@@ -15,6 +15,10 @@ nonisolated enum AppStoragePaths {
         applicationSupportDirectory(home: home).appendingPathComponent("codex-accounts", isDirectory: true)
     }
 
+    static func claudeAccountsDirectory(home: URL = FileManager.default.realHomeDirectory) -> URL {
+        applicationSupportDirectory(home: home).appendingPathComponent("claude-accounts", isDirectory: true)
+    }
+
     /// Claude Code를 실행하는 빈 작업 폴더. 실행 위치에 프로젝트 기록 폴더가 생기므로 사용자 폴더를 피한다.
     static func claudeCLIWorkDirectory(home: URL = FileManager.default.realHomeDirectory) -> URL {
         applicationSupportDirectory(home: home).appendingPathComponent("claude-cli-work", isDirectory: true)

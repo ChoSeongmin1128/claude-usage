@@ -33,6 +33,16 @@ extension AppDelegate {
 
     /// Only explicit user actions enter this path. Periodic refresh never reads browser credentials.
     func retryClaudeUsageFromUser(reconnect: Bool = false, account: UsageAccount? = nil) {
+        if let target = account ?? usageAccountsController.managedClaudeSelection,
+            usageAccountsController.isAppManagedClaude(target)
+        {
+            if reconnect {
+                usageAccountsController.requestReconnect(service: .claude, accountID: target.id)
+            } else {
+                _ = usageAccountsController.refreshManagedClaudeSelection(force: true, interactive: true)
+            }
+            return
+        }
         guard claudeWebRetryTask == nil else { return }
         claudeWebRetryTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -77,7 +87,7 @@ extension AppDelegate {
                     await validator.updatePreferredOrganizationID(organization ?? "")
                     return try await validator.validateWebSession()
                 },
-                selectSource: { await Self.selectWebRecoverySource() },
+                selectSource: { try await Self.selectWebRecoverySource() },
                 confirmIdentity: { identity in
                     let alert = NSAlert()
                     alert.messageText = "이 계정으로 기존 웹 연결을 복구할까요?"
@@ -109,11 +119,12 @@ extension AppDelegate {
                 }))
     }
 
-    private static func selectWebRecoverySource() async -> ClaudeBrowserSource? {
+    private static func selectWebRecoverySource() async throws -> ClaudeBrowserSource? {
         let candidates = await Task.detached(priority: .utility) {
             ClaudeBrowserFamily.allCases.flatMap { ClaudeBrowserLoginDetector.importer(for: $0).discoverCandidates() }
         }.value
-        guard !candidates.isEmpty, !Task.isCancelled else { return nil }
+        try Task.checkCancellation()
+        guard !candidates.isEmpty else { throw ClaudeWebSessionRecoveryCoordinator.Failure.noBrowserProfiles }
         let alert = NSAlert()
         alert.messageText = "기존 계정으로 로그인한 브라우저 프로필을 선택하세요"
         alert.informativeText = "선택한 프로필만 읽고, 실제 계정과 조직이 일치할 때 연결을 교체합니다."

@@ -279,11 +279,15 @@ extension PopoverViewModel {
         for comparison: MultiAccountPresentation, catalog: any UsageItemCatalog,
         items: [PopoverItemConfig], density: PopoverDensity, settings: AppSettings
     ) -> [PopoverDisplaySection] {
-        let hasKnownCredits = comparison.rows.contains { $0.resetCreditSummary != nil }
+        let hasKnownCodexCredits =
+            comparison.service == .codex
+            && comparison.rows.contains {
+                $0.resetCreditSummary != nil || $0.previousResetCreditText != nil
+            }
         let groups = comparison.titledRows.map { row, title in
             let sections = accountSections(
                 for: row, catalog: catalog, items: items, density: density, settings: settings,
-                hasKnownCredits: hasKnownCredits)
+                hasKnownCodexCredits: hasKnownCodexCredits)
             return PopoverAccountGroup(row: row, title: title, sections: sections)
         }
         guard groups.contains(where: { !$0.sections.isEmpty || $0.row.menuBarSelection != .unavailable }) else {
@@ -303,10 +307,13 @@ extension PopoverViewModel {
         guard let catalog = UsageItemCatalogRegistry.catalog(for: comparison.service) else { return [] }
         return Set(
             catalog.defaultItems.filter { item in
-                comparison.rows.contains { row in
+                if comparison.service == .claude, item.id == "claudeResetCredits" {
+                    return !comparison.rows.isEmpty
+                }
+                return comparison.rows.contains { row in
                     accountSections(
                         for: row, catalog: catalog, items: [item], density: density, settings: settings,
-                        hasKnownCredits: row.resetCreditSummary != nil
+                        hasKnownCodexCredits: row.resetCreditSummary != nil || row.previousResetCreditText != nil
                     ).contains { $0.kind != .status }
                 }
             }.map(\.id))
@@ -314,7 +321,7 @@ extension PopoverViewModel {
 
     private static func accountSections(
         for row: PopoverAccountRowData, catalog: any UsageItemCatalog, items: [PopoverItemConfig],
-        density: PopoverDensity, settings: AppSettings, hasKnownCredits: Bool
+        density: PopoverDensity, settings: AppSettings, hasKnownCodexCredits: Bool
     ) -> [PopoverDisplaySection] {
         let claude: ClaudeUsageResponse?
         let codex: CodexUsageResponse?
@@ -336,7 +343,14 @@ extension PopoverViewModel {
             + items.flatMap { item -> [PopoverDisplaySection] in
                 switch (row.service, item.id) {
                 case (.claude, "claudeResetCredits"), (.codex, "codexResetCredits"):
-                    guard hasKnownCredits else { return [] }
+                    guard row.service == .claude || hasKnownCodexCredits else { return [] }
+                    if let previous = row.previousResetCreditText {
+                        return [
+                            .init(
+                                id: item.id, kind: .status, importance: .primary,
+                                payload: .status(.init(title: "초기화권", error: nil, statusText: previous)))
+                        ]
+                    }
                     let section =
                         context.resetCreditsSection(id: item.id, service: row.service, summary: row.resetCreditSummary)
                         ?? unavailableSection(id: item.id, title: "초기화권")

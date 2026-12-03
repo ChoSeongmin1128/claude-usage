@@ -27,11 +27,13 @@ final class ClaudeWebSessionRecoveryCoordinator {
 
     enum Failure: Error, LocalizedError {
         case loginRequired
+        case noBrowserProfiles
         case differentAccount
 
         var errorDescription: String? {
             switch self {
             case .loginRequired: "새 웹 로그인을 찾지 못했습니다. 원래 계정으로 로그인한 뒤 다시 연결하세요."
+            case .noBrowserProfiles: "연결할 브라우저 프로필을 찾지 못했습니다. 지원하는 브라우저에서 원래 Claude 계정으로 로그인한 뒤 다시 연결하세요."
             case .differentAccount: "브라우저의 계정 또는 조직이 기존 연결과 다릅니다. 기존 연결은 유지했습니다. 다른 계정은 계정 추가에서 연결하세요."
             }
         }
@@ -41,7 +43,7 @@ final class ClaudeWebSessionRecoveryCoordinator {
         var load: @Sendable (String) -> String?
         var importSession: @Sendable (ClaudeBrowserSource) throws -> ClaudeBrowserImportOutcome
         var validate: @Sendable (String, String?) async throws -> ClaudeValidatedWebSession
-        var selectSource: () async -> ClaudeBrowserSource?
+        var selectSource: () async throws -> ClaudeBrowserSource?
         var confirmIdentity: (UsageAccountIdentity) async -> Bool
         var isCurrent: (Request) -> Bool
         var commit: (Request, Candidate) async throws -> Void
@@ -103,7 +105,7 @@ final class ClaudeWebSessionRecoveryCoordinator {
         } else {
             guard request.account.source != .manualInput, request.account.source != .embeddedWebLogin
             else { throw Failure.loginRequired }
-            guard let selected = await dependencies.selectSource() else { throw CancellationError() }
+            guard let selected = try await dependencies.selectSource() else { throw CancellationError() }
             origin = selected
         }
         try check(request)

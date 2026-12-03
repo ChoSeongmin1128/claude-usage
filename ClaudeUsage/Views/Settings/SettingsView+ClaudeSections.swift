@@ -13,16 +13,9 @@ extension SettingsView {
                     onDefer: deferClaudeOAuthMigration,
                     onReconnectClaudeCode: { onReconnectClaudeCode?() })
             }
-            HStack(spacing: AppDesign.Space.row) {
-                if !claudeAccounts.contains(where: { $0.kind == .claudeCodeExternal }),
-                    !claudeOAuthMigrationState.replacesStandardClaudeCodeReconnectAction
-                {
-                    Button("Claude Code 연결") { onReconnectClaudeCode?() }
-                }
-                if activeClaudeAccount() != nil {
-                    Button("새로고침") { refreshClaudeUsageFromSettings() }
-                }
-            }.controlSize(.small)
+            if activeClaudeAccount() != nil {
+                Button("새로고침") { refreshClaudeUsageFromSettings() }.controlSize(.small)
+            }
             accountMessageView
             claudeConnectionStatusLine
             if !claudeAccounts.isEmpty { advancedClaudeDiagnosticsSection }

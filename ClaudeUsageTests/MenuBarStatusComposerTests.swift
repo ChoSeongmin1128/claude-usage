@@ -524,6 +524,16 @@ final class MenuBarStatusComposerTests: XCTestCase {
             content.accessibilityValue
         )
 
+        let installedImage = button.image
+        MenuBarContentMetadata(
+            tooltip: "접근성 설명 갱신", accessibilityLabel: content.accessibilityLabel,
+            accessibilityValue: "5시간, 마지막 성공 데이터"
+        ).applyAccessibility(to: button)
+
+        XCTAssertTrue(button.image === installedImage)
+        XCTAssertEqual(button.accessibilityValue() as? String, "5시간, 마지막 성공 데이터")
+        XCTAssertNil(button.toolTip)
+
         AppDelegate.applyRenderedContent(
             MenuBarRenderedContent(
                 image: content.image,

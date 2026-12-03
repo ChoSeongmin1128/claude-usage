@@ -7,7 +7,7 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
     let service = PopoverService.claude
     let cliName = "Claude Code"
     let configDirectoryVariable = "CLAUDE_CONFIG_DIR"
-    let addMethods: [UsageAccountAddMethod] = [.browserImport, .inAppLogin, .sessionKey, .folder]
+    let addMethods: [UsageAccountAddMethod] = [.claudeCodeLogin, .browserImport, .inAppLogin, .sessionKey, .folder]
     let managedDirectoryRoot: URL? = nil
     var menuBar: (any UsageAccountMenuBarPolicy)? { self }
 
@@ -42,6 +42,7 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
         _ path: String, keychain: ClaudeCodeKeychain, tokenOwner: ClaudeCodeFolderKeychain.TokenOwner
     ) async -> ClaudeCodeLoginSlot {
         let directory = URL(fileURLWithPath: path)
+        if isManagedConfigDirectory(path) { return .folderSlot(directory, configDirectoryValue: path) }
         let others = siblingConfigDirectories().filter {
             $0.standardizedFileURL.path != directory.standardizedFileURL.path
         }
@@ -86,9 +87,13 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
             }
         }
         result += Self.webCandidates(input)
+        for (path, identity) in input.managedClaudeLogins.sorted(by: { $0.key < $1.key })
+        where Self.isManagedConfigDirectory(path) && identity.mergeKey != nil {
+            result.append(.init(source: .init(role: .directory, reference: path), identity: identity))
+        }
         let folders = Self.siblingConfigDirectories().map(\.path) + input.directories
         var seen: Set<String> = []
-        for path in folders where seen.insert(path).inserted {
+        for path in folders where seen.insert(path).inserted && !Self.isManagedConfigDirectory(path) {
             guard let identity = ClaudeCodeLoginSlot.folderSlot(URL(fileURLWithPath: path)).identity() else { continue }
             result.append(.init(source: .init(role: .directory, reference: path), identity: identity))
         }
@@ -283,6 +288,11 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
         } else {
             throw UsageAccountFetchError.unavailable
         }
+        if let folder, Self.isManagedConfigDirectory(folder),
+            !Self.ownsManagedConfigDirectory(URL(fileURLWithPath: folder))
+        {
+            throw UsageAccountFetchError.accountChanged
+        }
         let keychain = self.keychain
         let session = self.session
         let refresher = cliRefresher
@@ -296,7 +306,8 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
                 }
             return try await Self.fetchOwnedClaudeCodeUsage(
                 slot: slot, interactive: interactive, expectedIdentity: account.identity,
-                keychain: keychain, session: session, cliRefresher: refresher)
+                keychain: keychain, session: session, cliRefresher: refresher,
+                appManaged: folder.map { Self.isManagedConfigDirectory($0) } ?? false)
         }
         let result = try await withTaskCancellationHandler {
             try await task.value
@@ -341,6 +352,11 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
             let tokenOwner = self.tokenOwner
             let isDefault = source.role == .defaultLogin
             let reference = source.reference
+            if !isDefault, Self.isManagedConfigDirectory(reference),
+                !Self.ownsManagedConfigDirectory(URL(fileURLWithPath: reference))
+            {
+                throw UsageAccountFetchError.accountChanged
+            }
             revision = try await Task.detached(priority: .utility) {
                 let slot =
                     isDefault
@@ -372,32 +388,37 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
         keychain: ClaudeCodeKeychain = .system, session: URLSession = .shared,
         cliRefresher: ClaudeCodeCredentialReader.CLIRefresher = {
             await ClaudeCodeCLI.refreshLogin(configDirectoryValue: $0)
-        }, recoveryCoordinator: CredentialRecoveryCoordinator? = nil
+        }, recoveryCoordinator: CredentialRecoveryCoordinator? = nil, appManaged: Bool = false
     ) async throws -> CredentialUsage {
-        var read = await slot.currentCredential(interactive: interactive, keychain: keychain)
+        var credential = try Self.credential(
+            from: await slot.currentCredential(interactive: interactive, keychain: keychain))
         try Task.checkCancellation()
-        if case .credential(let credential) = read, credential.isExpired {
-            // 원문을 모르는 항목은 `claude`가 다른 항목을 보게 된다. 그 폴더의 Claude Code가 갱신할 때까지 기다린다.
-            guard slot.canRunCLI else { throw UsageAccountFetchError.unavailable }
-            let recovery = recoveryCoordinator ?? CredentialRecoveryCoordinator.operationDefault(keychain: keychain)
-            guard await recovery.canRefreshCLIGeneration(credential) else { throw UsageAccountFetchError.loginExpired }
-            switch await cliRefresher(slot.cliConfigDirectoryValue) {
-            case .refreshed: read = await slot.currentCredential(interactive: false, keychain: keychain)
-            case .notLoggedIn: throw UsageAccountFetchError.loginExpired
-            case .executableNotFound: throw UsageAccountFetchError.executableNotFound
-            case .unavailable: throw UsageAccountFetchError.unavailable
-            }
+        var didRefresh = false
+        if credential.isExpired {
+            // Unattended CLI runs can open a Keychain prompt; keep the old reading until an explicit refresh.
+            guard !appManaged || interactive else { throw UsageAccountFetchError.unavailable }
+            credential = try await refreshClaudeCodeCredential(
+                credential, slot: slot, keychain: keychain, cliRefresher: cliRefresher,
+                recoveryCoordinator: recoveryCoordinator)
+            didRefresh = true
         }
-        let credential: ClaudeCodeOAuthCredential
-        switch read {
-        case .credential(let value): credential = value
-        case .needsPermission: throw UsageAccountFetchError.needsPermission
-        case .missing: throw UsageAccountFetchError.loginExpired
+
+        let result: ClaudeWebUsageFetcher.Result
+        do {
+            result = try await ClaudeWebUsageFetcher.fetchOAuthUsageWithOwner(
+                accessToken: credential.accessToken, expectedIdentity: expectedIdentity, session: session)
+        } catch UsageAccountFetchError.loginExpired where appManaged {
+            // A rejected short-lived access credential alone does not establish that sign-in expired.
+            guard interactive, !didRefresh else { throw UsageAccountFetchError.unavailable }
+            let replacement = try await refreshClaudeCodeCredential(
+                credential, slot: slot, keychain: keychain, cliRefresher: cliRefresher,
+                recoveryCoordinator: recoveryCoordinator)
+            guard replacement.accessToken != credential.accessToken else { throw UsageAccountFetchError.unavailable }
+            credential = replacement
+            result = try await ClaudeWebUsageFetcher.fetchOAuthUsageWithOwner(
+                accessToken: credential.accessToken, expectedIdentity: expectedIdentity, session: session)
         }
-        guard !credential.isExpired else { throw UsageAccountFetchError.unavailable }
         let revision = try UsageAccountCredentialRevision.claude(credential)
-        let result = try await ClaudeWebUsageFetcher.fetchOAuthUsageWithOwner(
-            accessToken: credential.accessToken, expectedIdentity: expectedIdentity, session: session)
         guard case .credential(let current) = await slot.currentCredential(interactive: false, keychain: keychain),
             try UsageAccountCredentialRevision.claude(current) == revision
         else { throw UsageAccountFetchError.accountChanged }
@@ -405,9 +426,41 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
         return CredentialUsage(usage: result.usage, identity: result.identity, credentialRevision: revision)
     }
 
+    private nonisolated static func credential(from read: ClaudeCodeLoginSlot.CredentialRead) throws
+        -> ClaudeCodeOAuthCredential
+    {
+        switch read {
+        case .credential(let value): return value
+        case .needsPermission: throw UsageAccountFetchError.needsPermission
+        case .missing: throw UsageAccountFetchError.loginExpired
+        }
+    }
+
+    private nonisolated static func refreshClaudeCodeCredential(
+        _ previous: ClaudeCodeOAuthCredential, slot: ClaudeCodeLoginSlot, keychain: ClaudeCodeKeychain,
+        cliRefresher: ClaudeCodeCredentialReader.CLIRefresher,
+        recoveryCoordinator: CredentialRecoveryCoordinator?
+    ) async throws -> ClaudeCodeOAuthCredential {
+        guard slot.canRunCLI else { throw UsageAccountFetchError.unavailable }
+        let recovery = recoveryCoordinator ?? CredentialRecoveryCoordinator.operationDefault(keychain: keychain)
+        guard await recovery.canRefreshCLIGeneration(previous) else { throw UsageAccountFetchError.loginExpired }
+        try Task.checkCancellation()
+        switch await cliRefresher(slot.cliConfigDirectoryValue) {
+        case .refreshed:
+            let current = try credential(from: await slot.currentCredential(interactive: false, keychain: keychain))
+            guard !current.isExpired else { throw UsageAccountFetchError.unavailable }
+            return current
+        case .notLoggedIn: throw UsageAccountFetchError.loginExpired
+        case .executableNotFound: throw UsageAccountFetchError.executableNotFound
+        case .unavailable: throw UsageAccountFetchError.unavailable
+        }
+    }
+
     /// 바꾼 뒤 Claude Code로 이메일을 확인하므로 이메일과 Claude Code가 모두 있어야 한다.
     func canSwitch(to account: UsageAccount) -> Bool {
-        !account.isDefaultLogin && account.source(.directory) != nil && account.identity.email != nil
+        !account.isDefaultLogin
+            && account.source(.directory).map { !Self.isManagedConfigDirectory($0.reference) } == true
+            && account.identity.email != nil
             && ClaudeCodeCLI.executable() != nil
     }
 
@@ -504,5 +557,51 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
         store.accounts().contains {
             $0.id == target && $0.kind == .webSession && $0.browserFamily == .claudeApp
         }
+    }
+}
+
+extension ClaudeUsageAccountProvider {
+    nonisolated static func isManagedConfigDirectory(
+        _ path: String, root: URL = AppStoragePaths.claudeAccountsDirectory()
+    ) -> Bool {
+        let directory = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
+        return directory.path == path && directory.deletingLastPathComponent().path == root.standardizedFileURL.path
+            && UUID(uuidString: directory.lastPathComponent) != nil
+    }
+
+    nonisolated static func ownsManagedConfigDirectory(_ directory: URL) -> Bool {
+        guard isManagedConfigDirectory(directory.path) else { return false }
+        let root = directory.deletingLastPathComponent()
+        return root.resolvingSymlinksInPath().path == root.path
+            && directory.resolvingSymlinksInPath().path == directory.path
+    }
+
+    func prepareManagedLoginDirectory() throws -> URL {
+        let root = AppStoragePaths.claudeAccountsDirectory().standardizedFileURL
+        try FileManager.default.createDirectory(
+            at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        guard try root.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false else {
+            throw UsageAccountFetchError.unavailable
+        }
+        return root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    }
+
+    func verifyManagedLogin(at directory: URL, email: String?) async throws -> UsageAccountFetchBinding {
+        guard Self.ownsManagedConfigDirectory(directory) else { throw UsageAccountFetchError.accountChanged }
+        let slot = ClaudeCodeLoginSlot.folderSlot(directory, configDirectoryValue: directory.path)
+        guard case .credential(let credential) = await slot.currentCredential(interactive: true, keychain: keychain),
+            !credential.isExpired
+        else { throw UsageAccountFetchError.needsPermission }
+        let identity = try await ClaudeWebUsageFetcher.fetchOAuthOwner(
+            accessToken: credential.accessToken, session: session)
+        try Task.checkCancellation()
+        guard identity.mergeKey != nil, identity.email?.isEmpty == false, identity.organizationName?.isEmpty == false,
+            UsageAccountFetchBinding.matches(expected: .init(email: email), observed: identity),
+            case .credential(let current) = await slot.currentCredential(interactive: false, keychain: keychain),
+            current == credential
+        else { throw UsageAccountFetchError.accountChanged }
+        return .init(
+            account: .init(source: .init(role: .directory, reference: directory.path), identity: identity),
+            credentialRevision: try UsageAccountCredentialRevision.claude(credential))
     }
 }

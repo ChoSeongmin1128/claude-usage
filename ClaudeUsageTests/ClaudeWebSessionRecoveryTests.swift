@@ -110,6 +110,30 @@ final class ClaudeWebSessionRecoveryTests: XCTestCase {
         }
     }
 
+    func testMissingRecoveryProfilesIsReportedSeparatelyFromCancellation() async {
+        let probe = RecoveryProbe()
+        var inputs = dependencies(probe)
+        inputs.selectSource = { throw ClaudeWebSessionRecoveryCoordinator.Failure.noBrowserProfiles }
+        do {
+            try await ClaudeWebSessionRecoveryCoordinator(dependencies: inputs).recover(request(known: false))
+            XCTFail("The caller must be told that no browser profile was found.")
+        } catch ClaudeWebSessionRecoveryCoordinator.Failure.noBrowserProfiles {
+            XCTAssertEqual(probe.events, ["load"])
+        } catch {
+            XCTFail("Unexpected error \(error)")
+        }
+
+        inputs.selectSource = { nil }
+        do {
+            try await ClaudeWebSessionRecoveryCoordinator(dependencies: inputs).recover(request(known: false))
+            XCTFail("A canceled profile picker must end recovery.")
+        } catch is CancellationError {
+            XCTAssertEqual(probe.events, ["load", "load"])
+        } catch {
+            XCTFail("Unexpected error \(error)")
+        }
+    }
+
     func testVerifiedBrowserOriginControlsSourceLabel() {
         let account = ClaudeAccount(
             id: "web", kind: .webSession, displayName: "Legacy",
@@ -514,6 +538,49 @@ final class ClaudeWebSessionRecoveryTests: XCTestCase {
         controller.bindRuntimeAccount(
             .init(source: .init(role: .web, reference: "web"), identity: identity), for: .claude)
         XCTAssertEqual(UsageAccountPreferences.load(from: defaults).knownIdentities["web"], identity)
+    }
+
+    func testGuidedAdditionRejectsDifferentAccountBeforeFetchingUsage() async throws {
+        let probe = RecoveryProbe()
+        let suite = "ClaudeGuidedAddition.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let service = ClaudeAPIService(
+            sessionKey: "fixture",
+            cacheStorage: .init(
+                defaults: defaults,
+                profileMetadataDirectory: FileManager.default.temporaryDirectory.appendingPathComponent(suite)),
+            httpRunner: { request in
+                let url = request.url!
+                probe.record(url.path)
+                let body: String
+                switch url.path {
+                case "/api/account":
+                    body =
+                        #"{"uuid":"account-a","email_address":"a@example.com","memberships":[{"organization":{"uuid":"team","name":"Team"}}]}"#
+                case "/api/organizations":
+                    body = #"[{"uuid":"team","name":"Team"}]"#
+                default:
+                    body = #"{"five_hour":{"utilization":12}}"#
+                }
+                return (
+                    Data(body.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                )
+            })
+        await service.updatePreferredOrganizationID("team")
+
+        do {
+            _ = try await service.validateWebSession(expectedEmail: "b@example.com")
+            XCTFail("Expected to reject account A before requesting usage")
+        } catch let error as ClaudeAccountAdditionIssue {
+            XCTAssertEqual(error, .differentEmail(expected: "b@example.com", observed: "a@example.com"))
+        }
+        XCTAssertEqual(probe.events, ["/api/account"])
+
+        let validated = try await service.validateWebSession(expectedEmail: "A@example.com")
+        XCTAssertEqual(validated.identity.email, "a@example.com")
+        XCTAssertEqual(probe.events.filter { $0 == "/api/account" }.count, 2)
+        XCTAssertTrue(probe.events.contains("/api/organizations/team/usage"))
     }
 
     func testDiscoveryAdoptsIdentitySavedByLoginVerification() async throws {

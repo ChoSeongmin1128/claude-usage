@@ -90,6 +90,10 @@ nonisolated enum WhatsNewCatalog {
             body:
                 "팝오버에서 각 Claude 조직과 Codex 워크스페이스의 한도와 초기화권을 확인할 수 있습니다. 계정 이름을 누르면 메뉴바에 표시할 계정이 바뀝니다. 표시 순서는 설정의 계정 화면에서 정할 수 있습니다.",
             action: .openSettings(.claude, section: .connection), actionTitle: "Claude 계정 설정 열기"),
+        WhatsNewPage(
+            version: "2.12.0", symbol: "person.crop.circle.badge.plus", title: "브라우저에서 Claude 계정 추가",
+            body: "이메일과 조직을 확인한 뒤 회사와 개인 계정을 연결할 수 있습니다. 설정에서 표시 이름과 순서를 정하고, 팝오버에서 메뉴바에 표시할 조직을 선택할 수 있습니다.",
+            action: .openSettings(.claude, section: .connection), actionTitle: "Claude 계정 설정 열기"),
     ]
 
     static func notesText(_ note: UpdateNotesQueue.Note) -> (version: String, title: String, text: String) {

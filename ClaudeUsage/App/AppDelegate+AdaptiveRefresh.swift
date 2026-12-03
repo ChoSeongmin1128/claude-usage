@@ -104,6 +104,11 @@ extension AppDelegate {
                     .addingTimeInterval(AdaptiveRefreshPolicy.minimumInterval))
         }
 
+        if service == .claude, let managed = usageAccountsController.managedClaudeSnapshot() {
+            guard !managed.isLoading, !managed.hasAuthError else { return nil }
+            return AdaptiveRefreshPolicy.resetFollowUpFireDate(
+                due: due, now: now, retryAllowedAt: managed.nextRefreshAllowedAt)
+        }
         let state = runtimeProviderState(for: service)
         if service == .codex {
             if codexRefreshController.isPreparing { return nil }
@@ -131,7 +136,12 @@ extension AppDelegate {
             scheduleResetFollowUps(now: now)
             return
         }
-        performRuntimeAction(.refresh(service: service, force: false))
+        if service == .claude, usageAccountsController.hasManagedClaudeSelection {
+            consumeResetFollowUp(for: service, now: now)
+            _ = usageAccountsController.refreshManagedClaudeSelection(force: true)
+        } else {
+            performRuntimeAction(.refresh(service: service, force: false))
+        }
         scheduleResetFollowUps(now: now)
     }
 

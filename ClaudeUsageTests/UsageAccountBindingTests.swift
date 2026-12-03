@@ -480,6 +480,85 @@ final class UsageAccountBindingTests: XCTestCase {
         XCTAssertEqual(moved.trackedClaudeOrganizations["new-login"]?["work"], work)
     }
 
+    func testClaudeTwoLoginsFetchThreeOwnQuotasAndOneExpiredLoginDoesNotBlockTheOther() async throws {
+        let suite = "ClaudeThreeScopes-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ClaudeAccountStore(
+            defaults: defaults, keychainVault: BindingEmptyVault(), postsNotifications: false)
+        let team = UsageAccountIdentity(accountID: "a", organizationID: "team", email: "a@example.com")
+        let personalA = UsageAccountIdentity(accountID: "a", organizationID: "personal-a", email: "a@example.com")
+        let personalB = UsageAccountIdentity(accountID: "b", organizationID: "personal-b", email: "b@example.com")
+        let loginA = store.upsertWebSessionAccount(
+            sessionKey: "fixture-a", identity: .init(email: "a@example.com", organizationID: "team"))
+        let loginB = store.upsertWebSessionAccount(
+            sessionKey: "fixture-b", identity: .init(email: "b@example.com", organizationID: "personal-b"))
+        let expireLoginA = BindingRequestCounter()
+        let provider = ClaudeUsageAccountProvider(
+            store: store, keychain: .none,
+            session: session { request in
+                let cookie = request.value(forHTTPHeaderField: "Cookie")
+                if request.url?.path.hasSuffix("/usage") == true {
+                    XCTAssertTrue(request.url?.query?.contains("cedar_ember=1") == true)
+                }
+                switch (request.url?.path, cookie) {
+                case ("/api/account", "sessionKey=fixture-a"):
+                    if expireLoginA.count > 0 {
+                        let response = try XCTUnwrap(
+                            HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: nil, headerFields: nil))
+                        return (response, Data())
+                    }
+                    return Self.response(
+                        request,
+                        body:
+                            #"{"uuid":"a","email_address":"a@example.com","memberships":[{"organization":{"uuid":"team"}},{"organization":{"uuid":"personal-a"}}]}"#
+                    )
+                case ("/api/account", "sessionKey=fixture-b"):
+                    return Self.response(
+                        request,
+                        body:
+                            #"{"uuid":"b","email_address":"b@example.com","memberships":[{"organization":{"uuid":"personal-b"}}]}"#
+                    )
+                case ("/api/organizations/team/usage", "sessionKey=fixture-a"):
+                    return Self.response(request, body: #"{"five_hour":{"utilization":12}}"#)
+                case ("/api/organizations/personal-a/usage", "sessionKey=fixture-a"):
+                    return Self.response(request, body: #"{"five_hour":{"utilization":34}}"#)
+                case ("/api/organizations/personal-b/usage", "sessionKey=fixture-b"):
+                    return Self.response(request, body: #"{"five_hour":{"utilization":56}}"#)
+                default:
+                    XCTFail("Unexpected organization or session for \(request.url?.path ?? "unknown path").")
+                    throw UsageAccountFetchError.unavailable
+                }
+            },
+            loadSessionKey: { [keys = [loginA.id: "fixture-a", loginB.id: "fixture-b"]] in keys[$0] })
+        var input = provider.discoveryInput(directories: [], knownIdentities: [loginA.id: team, loginB.id: personalB])
+        input.trackedClaudeOrganizations = [loginA.id: ["personal-a": personalA]]
+        let rows = UsageAccount.merge(ClaudeUsageAccountProvider.webCandidates(input), service: .claude)
+        XCTAssertEqual(rows.count, 3)
+
+        for (owner, percent) in [(team, 12.0), (personalA, 34.0), (personalB, 56.0)] {
+            let row = try XCTUnwrap(rows.first { $0.identity.mergeKey == owner.mergeKey })
+            let result = try await provider.fetchUsage(for: row, interactive: false)
+            XCTAssertTrue(result.binding.matchesOwner(of: owner))
+            XCTAssertEqual(result.usage.fiveHour?.usedPercent, percent)
+        }
+
+        expireLoginA.increment()
+        for owner in [team, personalA] {
+            let row = try XCTUnwrap(rows.first { $0.identity.mergeKey == owner.mergeKey })
+            do {
+                _ = try await provider.fetchUsage(for: row, interactive: false)
+                XCTFail("An expired shared session must report expiry for its own organizations.")
+            } catch {
+                XCTAssertEqual(error as? UsageAccountFetchError, .loginExpired)
+            }
+        }
+        let rowB = try XCTUnwrap(rows.first { $0.identity.mergeKey == personalB.mergeKey })
+        let resultB = try await provider.fetchUsage(for: rowB, interactive: false)
+        XCTAssertTrue(resultB.binding.matchesOwner(of: personalB))
+        XCTAssertEqual(resultB.usage.fiveHour?.usedPercent, 56)
+    }
+
     func testSelectingDiscoveredDefaultClaudeCodeLoginRegistersAndActivatesIt() throws {
         let suite = "ClaudeDefaultLoginSelection-" + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

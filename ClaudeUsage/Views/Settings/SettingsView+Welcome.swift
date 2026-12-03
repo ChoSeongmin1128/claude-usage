@@ -90,7 +90,9 @@ extension SettingsView {
             if settings.isProviderEnabled(provider), status == .verified {
                 return OnboardingServiceRow(
                     provider: provider, status: "연결됨", tone: .connected,
-                    detail: provider == .claude ? activeClaudeAccount()?.identity.email : nil)
+                    detail: provider == .claude
+                        ? usageAccounts?.managedClaudeSelection?.identity.email ?? activeClaudeAccount()?.identity.email
+                        : nil)
             }
             if settings.isProviderEnabled(provider), status == .checking {
                 return OnboardingServiceRow(provider: provider, status: "확인 중", tone: .checking)
@@ -107,57 +109,21 @@ extension SettingsView {
     }
 
     private func claudeOnboardingRow() -> OnboardingServiceRow {
-        let detection = onboardingDetection
-        let inApp = OnboardingServiceRow.Action(title: "앱에서 로그인") { onOpenEmbeddedLogin?() }
-        if browserLoginWatch != nil {
-            return OnboardingServiceRow(
-                provider: .claude, status: "브라우저 로그인 기다리는 중", tone: .checking, secondary: inApp)
-        }
+        let add = OnboardingServiceRow.Action(title: "계정 추가") { onAddClaudeWebLogin?(.claudeCodeLogin) }
         if settings.isProviderEnabled(.claude), hasReadyClaudeCredential {
             return OnboardingServiceRow(
                 provider: .claude, status: "확인 전", tone: .ready,
-                primary: .init(title: "사용량 확인") { connect(.claude) })
+                primary: .init(title: "사용량 확인") { connect(.claude) }, secondary: add)
         }
-        if detection.claudeCode {
+        if onboardingDetection.claudeCode {
             return OnboardingServiceRow(
-                provider: .claude, status: "Claude Code에 로그인됨", tone: .ready,
-                primary: .init(title: "연결") {
+                provider: .claude, status: "이 Mac에 로그인됨", tone: .ready,
+                primary: .init(title: "이 계정 사용") {
                     settings.setProviderEnabled(true, for: .claude)
                     onReconnectClaudeCode?()
-                })
+                }, secondary: add)
         }
-        if let finding = detection.browser {
-            let name = finding.family.displayName
-            switch finding.presence {
-            case .present:
-                return OnboardingServiceRow(
-                    provider: .claude, status: "\(name)에 로그인됨", tone: .ready,
-                    primary: .init(title: "가져오기") {
-                        settings.setProviderEnabled(true, for: .claude)
-                        onImportClaudeFromBrowser?(finding.family)
-                    },
-                    secondary: inApp)
-            case .needsFullDiskAccess:
-                return OnboardingServiceRow(
-                    provider: .claude, status: "\(name) 권한 필요", tone: .ready,
-                    primary: .init(title: "가져오기") {
-                        settings.setProviderEnabled(true, for: .claude)
-                        onImportClaudeFromBrowser?(finding.family)
-                    },
-                    secondary: inApp)
-            case .absent:
-                break
-            }
-        }
-        if let name = detection.unsupportedDefaultBrowser {
-            return OnboardingServiceRow(
-                provider: .claude, status: "로그인 필요", tone: .missing, detail: "\(name)에서는 가져올 수 없음",
-                primary: inApp)
-        }
-        return OnboardingServiceRow(
-            provider: .claude, status: "로그인 필요", tone: .missing,
-            primary: .init(title: "브라우저에서 로그인") { startBrowserLogin(family: detection.defaultBrowser) },
-            secondary: inApp)
+        return OnboardingServiceRow(provider: .claude, status: "연결 전", tone: .missing, primary: add)
     }
 
     private func codexOnboardingRow() -> OnboardingServiceRow {

@@ -11,6 +11,13 @@ extension AppDelegate {
 
     func resetCreditBadge(for kind: AppProviderKind) -> MenuBarResetCreditBadge? {
         guard let service = kind.runtimeService else { return nil }
+        if service == .claude {
+            let snapshot = runtimeProviderSnapshot(for: .claude)
+            guard snapshot.freshness == .fresh,
+                usageAccountsController.canDisplayFreshClaudeCredits(
+                    snapshot.lastSuccessfulMetadata?.account, fetchedAt: snapshot.lastUpdated)
+            else { return nil }
+        }
         return MenuBarResetCreditBadge.resolve(
             summary: resetCreditSummary(for: service),
             isNew: currentResetCreditReceipt(for: service) != nil,
@@ -29,6 +36,10 @@ extension AppDelegate {
     func observeResetCredits(for service: PopoverService) {
         let snapshot = runtimeProviderSnapshot(for: service)
         guard snapshot.displayPayload != nil else { return }
+        if service == .claude, let account = snapshot.lastSuccessfulMetadata?.account, let date = snapshot.lastUpdated {
+            usageAccountsController.recordClaudeCreditReading(account, payload: snapshot.displayPayload, now: date)
+            return
+        }
         usageAccountsController.observeResetCredits(
             payload: snapshot.displayPayload,
             accountKey: snapshot.lastSuccessfulMetadata?.resetCreditAccountKey(for: service),
@@ -37,6 +48,12 @@ extension AppDelegate {
 
     func currentResetCreditReceipt(for service: PopoverService) -> ResetCreditSeenReceipt? {
         let snapshot = runtimeProviderSnapshot(for: service)
+        if service == .claude,
+            !usageAccountsController.canDisplayFreshClaudeCredits(
+                snapshot.lastSuccessfulMetadata?.account, fetchedAt: snapshot.lastUpdated)
+        {
+            return nil
+        }
         return usageAccountsController.resetCreditPresentation(
             payload: snapshot.displayPayload, service: service,
             accountKey: snapshot.lastSuccessfulMetadata?.resetCreditAccountKey(for: service),
