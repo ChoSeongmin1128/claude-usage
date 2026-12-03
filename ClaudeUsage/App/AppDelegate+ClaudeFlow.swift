@@ -207,6 +207,7 @@ extension AppDelegate {
     }
 
     func showSettingsWindow(settingsPanelRawValue: String? = nil, section: SettingsSection? = nil) {
+        if popover?.isShown == true, !isPopoverPinned { closePopover() }
         let settings = AppSettings.shared
         if settingsPanelRawValue == nil && settings.welcomeState == .pending {
             settings.settingsLastTab = SettingsProviderPanel.welcome.rawValue

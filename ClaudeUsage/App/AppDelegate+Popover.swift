@@ -92,8 +92,8 @@ extension AppDelegate {
 
     func closePopover() {
         isPresentingPopover = false
+        stopPopoverClickMonitors()
         popoverCoordinator.close()
-        stopGlobalClickMonitor()
     }
 
     func updatePopoverViewModel() {
@@ -142,13 +142,11 @@ extension AppDelegate {
     }
 
     func applyPopoverBehavior() {
-        let isPinned = isPopoverPinned
-        popover?.behavior = isPinned ? .applicationDefined : .transient
-        if isPinned || popover?.isShown != true {
-            stopGlobalClickMonitor()
-        } else {
-            startGlobalClickMonitor()
+        guard let popover, popover.isShown, !isPopoverPinned else {
+            stopPopoverClickMonitors()
+            return
         }
+        startPopoverClickMonitors(for: popover)
     }
 
     func refreshServiceIfNeededOnTabSwitch(_ service: PopoverService) {
@@ -196,17 +194,65 @@ extension AppDelegate {
         )
     }
 
-    func startGlobalClickMonitor() {
-        stopGlobalClickMonitor()
-        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            self?.closePopover()
+    private func startPopoverClickMonitors(for popover: NSPopover) {
+        guard popoverLocalClickMonitor == nil, popoverGlobalClickMonitor == nil else { return }
+        let mouseDown: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        popoverLocalClickMonitor = NSEvent.addLocalMonitorForEvents(matching: mouseDown) {
+            [weak self, weak popover] event in
+            if let popover { self?.dismissPopoverOnOutsideClick(event, popover: popover) }
+            return event
+        }
+        popoverGlobalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: mouseDown) {
+            [weak self, weak popover] event in
+            if let popover { self?.dismissPopoverOnOutsideClick(event, popover: popover, isGlobal: true) }
         }
     }
 
-    func stopGlobalClickMonitor() {
-        if let monitor = globalClickMonitor {
+    private func dismissPopoverOnOutsideClick(_ event: NSEvent, popover: NSPopover, isGlobal: Bool = false) {
+        guard self.popover === popover, popover.isShown, !isPopoverPinned,
+            PopoverOutsideClick.shouldDismiss(
+                event, isGlobal: isGlobal, anchor: statusItem?.button,
+                anchorScreenFrame: serviceStatusHover.anchorProvider()?.itemFrame,
+                popoverWindow: popover.contentViewController?.view.window)
+        else { return }
+        closePopover()
+    }
+
+    func stopPopoverClickMonitors() {
+        if let monitor = popoverLocalClickMonitor {
             NSEvent.removeMonitor(monitor)
-            globalClickMonitor = nil
+            popoverLocalClickMonitor = nil
         }
+        if let monitor = popoverGlobalClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            popoverGlobalClickMonitor = nil
+        }
+    }
+}
+
+enum PopoverOutsideClick {
+    static func shouldDismiss(
+        _ event: NSEvent, isGlobal: Bool = false, anchor: NSView?, anchorScreenFrame: NSRect?, popoverWindow: NSWindow?
+    ) -> Bool {
+        if !isGlobal, let window = event.window {
+            if window === popoverWindow { return false }
+            if let anchor, window === anchor.window {
+                let location = anchor.convert(event.locationInWindow, from: nil)
+                return !anchor.bounds.contains(location)
+            }
+            return true
+        }
+        // With no local event window, use the event's screen position in AppKit's coordinate system.
+        let screenLocation = event.cgEvent?.unflippedLocation ?? event.locationInWindow
+        return anchorScreenFrame?.contains(screenLocation) != true
+    }
+
+    static func shouldDismissOnDeactivation(
+        isShown: Bool, isPinned: Bool, isPrimaryOrSecondaryMousePressed: Bool,
+        pointerLocation: NSPoint, anchorScreenFrame: NSRect?
+    ) -> Bool {
+        guard isShown, !isPinned else { return false }
+        // A primary or secondary press on the button still belongs to its mouse-up action.
+        return !isPrimaryOrSecondaryMousePressed || anchorScreenFrame?.contains(pointerLocation) != true
     }
 }

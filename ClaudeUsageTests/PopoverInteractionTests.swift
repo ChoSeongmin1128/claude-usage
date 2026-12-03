@@ -28,6 +28,29 @@ final class PopoverInteractionTests: XCTestCase {
         }
     }
 
+    func testDeactivationClosesUnpinnedPopoverUnlessAnAnchorPressIsInProgress() {
+        let anchor = NSRect(x: 100, y: 200, width: 20, height: 20)
+        let onAnchor = NSPoint(x: 110, y: 210)
+        let besideAnchor = NSPoint(x: 122, y: 210)
+
+        @MainActor
+        func shouldDismiss(
+            isShown: Bool = true, isPinned: Bool = false, mousePressed: Bool = false,
+            pointer: NSPoint, hasAnchor: Bool = true
+        ) -> Bool {
+            PopoverOutsideClick.shouldDismissOnDeactivation(
+                isShown: isShown, isPinned: isPinned, isPrimaryOrSecondaryMousePressed: mousePressed,
+                pointerLocation: pointer, anchorScreenFrame: hasAnchor ? anchor : nil)
+        }
+
+        XCTAssertTrue(shouldDismiss(pointer: onAnchor))
+        XCTAssertFalse(shouldDismiss(isPinned: true, pointer: besideAnchor))
+        XCTAssertFalse(shouldDismiss(isShown: false, pointer: besideAnchor))
+        XCTAssertFalse(shouldDismiss(mousePressed: true, pointer: onAnchor))
+        XCTAssertTrue(shouldDismiss(mousePressed: true, pointer: besideAnchor))
+        XCTAssertTrue(shouldDismiss(mousePressed: true, pointer: onAnchor, hasAnchor: false))
+    }
+
     func testSupplementalUsageCannotSurviveAnAccountBoundary() {
         let facade = AppRuntimeStateFacade()
         let viewModel = PopoverViewModel()

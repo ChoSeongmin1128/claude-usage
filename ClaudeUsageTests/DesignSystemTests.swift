@@ -2397,3 +2397,93 @@ extension DesignSystemTests {
         XCTAssertEqual(dependencies.updateEngine.checks, 0)
     }
 }
+
+extension DesignSystemTests {
+    func testDraggingAccountRowInSettingsCommitsItsPreviewOnlyOnRelease() async throws {
+        let suite = "DesignSystemTests.account-row-drag.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let provider = FakeAccountProvider(service: .claude, accounts: ["work", "home", "other"].map { ($0, .web) })
+        let accounts = UsageAccountsController(
+            providers: [provider], defaults: defaults, isAutomaticRefreshEnabled: { false },
+            isServiceEnabled: { _ in true })
+        await accounts.discoverAndWait()
+        let initial = accounts.displayAccounts(for: .claude).map(\.id)
+        XCTAssertEqual(initial.count, 3)
+        guard initial.count == 3 else { return }
+
+        let view = UsageAccountsSection(
+            controller: accounts, service: .claude, onAdd: { _ in }, onDeleteWebLogin: { _ in }
+        )
+        .padding(12).frame(width: 540)
+        let host = NSHostingView(rootView: view)
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: host.fittingSize),
+            styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+
+        func settle() async throws {
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(60))
+            host.layoutSubtreeIfNeeded()
+        }
+        func surface(_ id: String, handle: Bool = true) throws -> AccountOrderDragSurface {
+            var pending: [NSView] = [host]
+            while let next = pending.popLast() {
+                if let surface = next as? AccountOrderDragSurface, surface.accountID == id, surface.isHandle == handle {
+                    return surface
+                }
+                pending.append(contentsOf: next.subviews)
+            }
+            return try XCTUnwrap(nil, "The settings row did not expose its drag handle")
+        }
+        func center(_ id: String, handle: Bool = true) throws -> CGPoint {
+            let view = try surface(id, handle: handle)
+            return view.convert(CGPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+        }
+        func event(_ type: NSEvent.EventType, at point: CGPoint) throws -> NSEvent {
+            try XCTUnwrap(
+                NSEvent.mouseEvent(
+                    with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        }
+
+        try await settle()
+        let grip = try surface(initial[0])
+        let title = try center(initial[0], handle: false)
+        let start = try center(initial[0])
+        let second = try center(initial[1])
+        let third = try center(initial[2])
+        let end = CGPoint(x: start.x, y: third.y + (third.y - second.y) * 0.55)
+        let parent = try XCTUnwrap(host.superview)
+        let startHit = host.hitTest(parent.convert(start, from: nil))
+        XCTAssertTrue(startHit === grip, "Handle hit landed on \(String(describing: startHit)) at \(start)")
+        grip.mouseDown(with: try event(.leftMouseDown, at: start))
+        grip.mouseDragged(with: try event(.leftMouseDragged, at: second))
+        grip.mouseDragged(with: try event(.leftMouseDragged, at: end))
+        try await settle()
+        XCTAssertEqual(accounts.displayAccounts(for: .claude).map(\.id), initial)
+        XCTAssertEqual(try center(initial[0]).y, end.y, accuracy: 1)
+        XCTAssertEqual(try center(initial[0], handle: false).y - title.y, end.y - start.y, accuracy: 1)
+        XCTAssertGreaterThan(abs(try center(initial[1]).y - second.y), 5, "Sibling rows must make space before drop")
+
+        grip.mouseUp(with: try event(.leftMouseUp, at: end))
+        try await settle()
+        XCTAssertEqual(accounts.displayAccounts(for: .claude).map(\.id), [initial[1], initial[2], initial[0]])
+        XCTAssertEqual(accounts.comparisonAccounts(for: .claude).map(\.id), [initial[1], initial[2], initial[0]])
+
+        let lastGrip = try surface(initial[0], handle: false)
+        let last = try center(initial[0], handle: false)
+        let titleHit = host.hitTest(parent.convert(last, from: nil))
+        XCTAssertTrue(titleHit === lastGrip, "Title hit landed on \(String(describing: titleHit)) at \(last)")
+        let outside = CGPoint(x: host.bounds.maxX + 50, y: start.y)
+        lastGrip.mouseDown(with: try event(.leftMouseDown, at: last))
+        lastGrip.mouseDragged(with: try event(.leftMouseDragged, at: start))
+        lastGrip.mouseUp(with: try event(.leftMouseUp, at: outside))
+        try await settle()
+        XCTAssertEqual(accounts.displayAccounts(for: .claude).map(\.id), [initial[1], initial[2], initial[0]])
+        XCTAssertFalse(window.isVisible)
+    }
+}

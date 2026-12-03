@@ -1,41 +1,52 @@
 import Darwin
 import SwiftUI
-import UniformTypeIdentifiers
 import XCTest
 @testable import ClaudeUsage
 
-@MainActor
 final class AccountOrderDragTests: XCTestCase {
-    func testDropUsesNearestRowEdgeAtDifferentRowHeights() {
-        XCTAssertFalse(AccountOrderDrag.insertsAfter(y: 0, rowHeight: 60))
-        XCTAssertFalse(AccountOrderDrag.insertsAfter(y: 29, rowHeight: 60))
-        XCTAssertTrue(AccountOrderDrag.insertsAfter(y: 30, rowHeight: 60))
-        XCTAssertTrue(AccountOrderDrag.insertsAfter(y: 60, rowHeight: 60))
-        XCTAssertFalse(AccountOrderDrag.insertsAfter(y: 30, rowHeight: 100))
+    private let frames: [String: CGRect] = [
+        "a": CGRect(x: 0, y: 0, width: 200, height: 40),
+        "b": CGRect(x: 0, y: 50, width: 200, height: 80),
+        "c": CGRect(x: 0, y: 140, width: 200, height: 60),
+    ]
+
+    func testDraggingDownMakesRoomOnlyAfterCrossingTheSiblingCenter() {
+        var drag = AccountOrderDrag(
+            id: "a", originalIDs: ["a", "b", "c"], sourceFrame: frames["a"]!, targetFrames: frames, startY: 10)
+
+        drag.update(at: 79, isInside: true)
+        XCTAssertEqual(drag.displayedIDs, ["a", "b", "c"])
+        XCTAssertNil(drag.destination)
+        XCTAssertEqual(drag.offset(for: "b", gap: 10), 0)
+
+        drag.update(at: 80, isInside: true)
+        XCTAssertEqual(drag.centerY, 90)
+        XCTAssertEqual(drag.displayedIDs, ["b", "a", "c"])
+        XCTAssertEqual(drag.destination?.targetID, "b")
+        XCTAssertEqual(drag.destination?.after, true)
+        XCTAssertEqual(drag.offset(for: "b", gap: 10), -50)
+        XCTAssertEqual(drag.offset(for: "c", gap: 10), 0)
+
+        drag.update(at: 165, isInside: true)
+        XCTAssertEqual(drag.displayedIDs, ["b", "c", "a"])
+        XCTAssertEqual(drag.destination?.targetID, "c")
+        XCTAssertEqual(drag.offset(for: "c", gap: 10), -50)
     }
 
-    func testDragProvidesAnOpaqueTokenOnlyForItsServiceAndSession() async throws {
-        let accountID = "workspace:user@example.test"
-        let drag = AccountOrderDrag(accountID: accountID)
-        let provider = drag.itemProvider(for: .claude)
-        let claudeType = AccountOrderDrag.type(for: .claude).identifier
-        let codexType = AccountOrderDrag.type(for: .codex).identifier
-        XCTAssertTrue(provider.hasItemConformingToTypeIdentifier(claudeType))
-        XCTAssertFalse(provider.hasItemConformingToTypeIdentifier(codexType))
-        XCTAssertFalse(provider.hasItemConformingToTypeIdentifier(UTType.text.identifier))
+    func testDraggingUpAndLeavingTheListRestoresTheOriginalRows() {
+        var drag = AccountOrderDrag(
+            id: "c", originalIDs: ["a", "b", "c"], sourceFrame: frames["c"]!, targetFrames: frames, startY: 150)
 
-        let droppedData: Data? = await withCheckedContinuation { continuation in
-            _ = provider.loadDataRepresentation(forTypeIdentifier: claudeType) { data, _ in
-                continuation.resume(returning: data)
-            }
-        }
-        let token = try XCTUnwrap(droppedData)
-        let tokenText = try XCTUnwrap(String(data: token, encoding: .utf8))
-        XCTAssertNotNil(UUID(uuidString: tokenText))
-        XCTAssertEqual(drag.sourceID(for: token), accountID)
-        XCTAssertNil(drag.sourceID(for: Data(accountID.utf8)))
-        XCTAssertNil(drag.sourceID(for: nil))
-        XCTAssertNil(AccountOrderDrag(accountID: accountID).sourceID(for: token))
+        drag.update(at: 55, isInside: true)
+        XCTAssertEqual(drag.displayedIDs, ["a", "c", "b"])
+        XCTAssertEqual(drag.destination?.targetID, "b")
+        XCTAssertEqual(drag.destination?.after, false)
+        XCTAssertEqual(drag.offset(for: "b", gap: 10), 70)
+
+        drag.update(at: 55, isInside: false)
+        XCTAssertEqual(drag.displayedIDs, ["a", "b", "c"])
+        XCTAssertNil(drag.destination)
+        XCTAssertEqual(drag.offset(for: "b", gap: 10), 0)
     }
 }
 
@@ -582,62 +593,6 @@ final class UsageAccountsControllerTests: XCTestCase {
         XCTAssertEqual(relaunched.displayAccounts(for: .claude).map(\.id), [b, missing, d, c, a])
         XCTAssertEqual(relaunched.comparisonAccounts(for: .claude).map(\.id), [missing, d, c, a])
         XCTAssertEqual(relaunched.displayAccounts(for: .codex).map(\.id), [codexID])
-    }
-
-    func testDropDelegateOnlyCommitsMatchingLocalDragsAndUsesTheTargetEdge() async throws {
-        let claude = FakeAccountProvider(
-            service: .claude, accounts: ["web-a", "web-b", "web-c"].map { ($0, .web) })
-        let sut = controller([claude], automatic: { false })
-        await sut.discoverAndWait()
-        let original = sut.displayAccounts(for: .claude).map(\.id)
-        XCTAssertEqual(original.count, 3)
-        let first = try XCTUnwrap(original.first)
-        let middle = try XCTUnwrap(original.dropFirst().first)
-        let last = try XCTUnwrap(original.last)
-        var changes = 0
-        sut.onChange = { changes += 1 }
-        let session = AccountOrderDrag(accountID: first)
-        var drag: AccountOrderDrag? = session
-        var insertion: Bool? = true
-
-        func target(_ targetID: String) -> AccountOrderDropDelegate {
-            AccountOrderDropDelegate(
-                type: AccountOrderDrag.type(for: .claude), targetID: targetID, height: 60,
-                drag: Binding(get: { drag }, set: { drag = $0 }),
-                insertsAfter: Binding(get: { insertion }, set: { insertion = $0 }),
-                canMove: { sut.canMoveAccount(id: $0, in: .claude, relativeTo: targetID, after: $1) },
-                onMove: { _ = sut.moveAccount(id: $0, in: .claude, relativeTo: targetID, after: $1) })
-        }
-        let lastRow = target(last)
-        lastRow.clearInsertion()
-        XCTAssertNil(insertion)
-        XCTAssertEqual(changes, 0)
-        XCTAssertNil(lastRow.acceptDrop(provider: nil, y: 50))
-        XCTAssertNil(lastRow.acceptDrop(provider: NSItemProvider(object: first as NSString), y: 50))
-        XCTAssertNil(lastRow.acceptDrop(provider: session.itemProvider(for: .codex), y: 50))
-        XCTAssertNil(target(middle).acceptDrop(provider: session.itemProvider(for: .claude), y: 10))
-        let staleSession = AccountOrderDrag(accountID: first)
-        let rejected = try XCTUnwrap(lastRow.acceptDrop(provider: staleSession.itemProvider(for: .claude), y: 50))
-        await rejected.value
-        XCTAssertEqual(sut.displayAccounts(for: .claude).map(\.id), original)
-        XCTAssertEqual(changes, 0)
-
-        drag = session
-        let provider = session.itemProvider(for: .claude)
-        let moveAfter = try XCTUnwrap(lastRow.acceptDrop(provider: provider, y: 50))
-        XCTAssertNil(lastRow.acceptDrop(provider: provider, y: 50))
-        await moveAfter.value
-        XCTAssertEqual(sut.displayAccounts(for: .claude).map(\.id), [middle, last, first])
-        XCTAssertEqual(changes, 1)
-
-        let reverseSession = AccountOrderDrag(accountID: first)
-        drag = reverseSession
-        let moveBefore = try XCTUnwrap(
-            target(middle).acceptDrop(provider: reverseSession.itemProvider(for: .claude), y: 10))
-        await moveBefore.value
-        XCTAssertEqual(sut.displayAccounts(for: .claude).map(\.id), original)
-        XCTAssertEqual(sut.comparisonAccounts(for: .claude).map(\.id), original)
-        XCTAssertEqual(changes, 2)
     }
 
     func testCodexMenuBarSelectionUsesWorkspaceAndDoesNotFollowAReusedDirectory() async throws {

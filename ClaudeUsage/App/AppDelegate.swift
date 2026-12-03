@@ -67,7 +67,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItemPlacementCheckTask: Task<Void, Never>?
     var lastObservedProviderSelectionState: ProviderSelectionState?
     var eventMonitor: Any?
-    var globalClickMonitor: Any?
+    var popoverLocalClickMonitor: Any?
+    var popoverGlobalClickMonitor: Any?
     var isPresentingPopover = false
     var isShowingStatusContextMenu = false
     let serviceStatusHover = ServiceStatusHoverController(presenter: ServiceStatusPanelWindowPresenter())

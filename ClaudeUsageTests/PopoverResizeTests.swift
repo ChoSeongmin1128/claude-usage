@@ -149,7 +149,7 @@ final class PopoverResizeTests: XCTestCase {
             coordinator.viewModel.selectService(service)
             coordinator.rebuildPopover()
         }
-        coordinator.applyBehavior(isPinned: pinned)
+        settings.popoverPinned = pinned
         let popover = coordinator.popover
         let host = try XCTUnwrap(popover.contentViewController)
         let initialSize = coordinator.viewModel.layoutSpec(for: service, settings: settings).size
@@ -573,6 +573,70 @@ final class PopoverResizeTests: XCTestCase {
             _ = try observeTransition(host: host, duration: 0.5)
             let target = coordinator.viewModel.layoutSpec(for: .claude, settings: settings).size
             assertFinalSize(host: host, popover: coordinator.popover, target: target)
+        }
+    }
+
+    func testAnchorMouseDownLeavesNativePopoverOpenForMouseUpToggleInEveryMotionMode() throws {
+        for (mode, reduceMotion, animates) in [
+            (AppMotionMode.instant, false, false), (.smooth, false, true), (.smooth, true, false),
+        ] {
+            try withNativePopover(service: .claude, reduceMotion: reduceMotion, transitionStyle: mode, pinned: false) {
+                _, coordinator, host, anchor in
+                let popover = coordinator.popover
+                let anchorWindow = try XCTUnwrap(anchor.window)
+                let popoverWindow = try XCTUnwrap(host.view.window)
+                let button = NSButton(frame: NSRect(x: 180, y: 50, width: 20, height: 20))
+                anchor.addSubview(button)
+                let anchorFrame = anchorWindow.convertToScreen(button.convert(button.bounds, to: nil))
+
+                @MainActor
+                func shouldDismiss(windowNumber: Int, location: NSPoint) throws -> Bool {
+                    let event = try XCTUnwrap(
+                        NSEvent.mouseEvent(
+                            with: .leftMouseDown, location: location, modifierFlags: [], timestamp: 0,
+                            windowNumber: windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+                    return PopoverOutsideClick.shouldDismiss(
+                        event, anchor: button, anchorScreenFrame: anchorFrame, popoverWindow: popoverWindow)
+                }
+
+                XCTAssertEqual(popover.behavior, .applicationDefined)
+                XCTAssertEqual(popover.animates, animates)
+                XCTAssertFalse(
+                    try shouldDismiss(windowNumber: anchorWindow.windowNumber, location: NSPoint(x: 190, y: 60)))
+                XCTAssertFalse(
+                    try shouldDismiss(windowNumber: 0, location: NSPoint(x: anchorFrame.midX, y: anchorFrame.midY)))
+                XCTAssertFalse(
+                    try shouldDismiss(windowNumber: popoverWindow.windowNumber, location: NSPoint(x: 4, y: 4)))
+                XCTAssertTrue(
+                    try shouldDismiss(windowNumber: anchorWindow.windowNumber, location: NSPoint(x: 203, y: 60)))
+                XCTAssertTrue(
+                    try shouldDismiss(windowNumber: 0, location: NSPoint(x: anchorFrame.maxX + 4, y: anchorFrame.midY)))
+                let primaryScreen = try XCTUnwrap(NSScreen.screens.first)
+                @MainActor
+                func shouldDismissGlobal(screenPoint: NSPoint) throws -> Bool {
+                    let globalEvent = try XCTUnwrap(
+                        CGEvent(
+                            mouseEventSource: nil, mouseType: .leftMouseDown,
+                            mouseCursorPosition: CGPoint(x: screenPoint.x, y: primaryScreen.frame.maxY - screenPoint.y),
+                            mouseButton: .left))
+                    let event = try XCTUnwrap(NSEvent(cgEvent: globalEvent))
+                    return PopoverOutsideClick.shouldDismiss(
+                        event, isGlobal: true, anchor: button, anchorScreenFrame: anchorFrame,
+                        popoverWindow: popoverWindow)
+                }
+
+                XCTAssertFalse(try shouldDismissGlobal(screenPoint: NSPoint(x: anchorFrame.midX, y: anchorFrame.midY)))
+                XCTAssertTrue(
+                    try shouldDismissGlobal(screenPoint: NSPoint(x: anchorFrame.maxX + 4, y: anchorFrame.midY)))
+                XCTAssertTrue(popover.isShown, "The button action must still see the popover shown at mouse-up")
+
+                coordinator.close()
+                let deadline = Date().addingTimeInterval(1)
+                while popover.isShown && Date() < deadline {
+                    RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+                }
+                XCTAssertFalse(popover.isShown, "Popover must close for \(mode), reduceMotion=\(reduceMotion)")
+            }
         }
     }
 

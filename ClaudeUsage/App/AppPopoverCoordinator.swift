@@ -61,10 +61,6 @@ final class AppPopoverCoordinator: NSObject, NSPopoverDelegate {
         endWindowDiagnostics()
     }
 
-    func applyBehavior(isPinned: Bool) {
-        popover.behavior = isPinned ? .applicationDefined : .transient
-    }
-
     func rebuildPopover() {
         invalidate()
 
@@ -90,6 +86,8 @@ final class AppPopoverCoordinator: NSObject, NSPopoverDelegate {
         let hostingController = NSViewController()
         hostingController.view = PopoverViewportView(rootView: popoverView)
 
+        // Keep the status button's mouse-up toggle in control of clicks on its anchor.
+        newPopover.behavior = .applicationDefined
         newPopover.contentViewController = hostingController
         newPopover.animates = animates(.popoverPresentation)
         newPopover.delegate = self

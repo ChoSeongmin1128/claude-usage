@@ -1,6 +1,5 @@
 import AppKit
 import SwiftUI
-import UniformTypeIdentifiers
 
 /// 계정 패널 맨 위의 계정 목록. 여러 계정 설정은 서비스마다 따로 정한다.
 struct UsageAccountsSection: View {
@@ -25,6 +24,10 @@ struct UsageAccountsSection: View {
     @State private var isSwitching = false
     @State private var switchResult: String?
     @State private var accountDrag: AccountOrderDrag?
+    @State private var rowFrames: [String: CGRect] = [:]
+    @State private var dragContext = AccountOrderDragContext()
+    @FocusState private var focusedAccountID: String?
+    @Namespace private var accountListSpace
 
     struct SwitchRequest: Identifiable {
         let account: UsageAccount
@@ -34,7 +37,8 @@ struct UsageAccountsSection: View {
 
     private var accounts: [UsageAccount] { controller.displayAccounts(for: service) }
     private var isMultiAccountEnabled: Bool { controller.isMultiAccountEnabled(service) }
-    private var accountDragType: UTType { AccountOrderDrag.type(for: service) }
+    private var accountIDs: [String] { accounts.map(\.id) }
+    private var rowGap: CGFloat { 2 * AppDesign.Space.row + 1 }
 
     var body: some View {
         VStack(alignment: .leading, spacing: AppDesign.Space.row) {
@@ -91,14 +95,10 @@ struct UsageAccountsSection: View {
                 Button("메뉴바에서 기본 로그인 따라가기") { controller.showDefaultCodexInMenuBar() }
                     .controlSize(.small)
             }
-            let labels = controller.tableLabels(for: accounts, includeAliases: false)
-            let lastID = accounts.last?.id
-            ForEach(accounts) { account in
-                row(account, scope: labels[account.id]?.scopeName, webLogins: webLogins)
-                if account.id != lastID { Divider() }
-            }
-
+            accountList(webLogins: webLogins)
         }
+        .onChange(of: accountIDs) { _, _ in cancelAccountDrag() }
+        .onDisappear { cancelAccountDrag() }
         .sheet(isPresented: $isAdding) {
             if let provider = controller.provider(for: service) {
                 AddUsageAccountSheet(controller: controller, provider: provider, onAdd: onAdd) { isAdding = false }
@@ -180,7 +180,105 @@ struct UsageAccountsSection: View {
         }
     }
 
-    private func row(_ account: UsageAccount, scope: String?, webLogins: [ClaudeAccount]) -> some View {
+    private func accountList(webLogins: [ClaudeAccount]) -> some View {
+        let labels = controller.tableLabels(for: accounts, includeAliases: false)
+        let displayedIDs = accountDrag?.displayedIDs ?? accountIDs
+        return VStack(alignment: .leading, spacing: rowGap) {
+            ForEach(accounts) { account in
+                let isDragging = accountDrag?.id == account.id
+                row(account, scope: labels[account.id]?.scopeName, webLogins: webLogins)
+                    .background {
+                        if isDragging {
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(Color(nsColor: .controlBackgroundColor))
+                                .shadow(color: .black.opacity(0.15), radius: 4, y: 2)
+                        }
+                    }
+                    .overlay {
+                        if isDragging {
+                            RoundedRectangle(cornerRadius: 6)
+                                .strokeBorder(Color.accentColor, lineWidth: 1)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .overlay(alignment: .top) {
+                        if !isDragging, account.id != displayedIDs.first { accountDivider }
+                    }
+                    .offset(
+                        y: isDragging
+                            ? accountDrag?.translation ?? 0
+                            : accountDrag?.offset(for: account.id, gap: rowGap) ?? 0
+                    )
+                    .background {
+                        GeometryReader { geometry in
+                            Color.clear.preference(
+                                key: AccountOrderRowFrames.self,
+                                value: [account.id: geometry.frame(in: .named(accountListSpace))])
+                        }
+                    }
+                    .zIndex(isDragging ? 1 : 0)
+            }
+        }
+        .coordinateSpace(name: accountListSpace)
+        .onPreferenceChange(AccountOrderRowFrames.self) { frames in
+            rowFrames = frames
+            if let accountDrag, accountDrag.targetFrames != frames { cancelAccountDrag() }
+        }
+        .background { AccountOrderDragAnchor(context: dragContext).allowsHitTesting(false) }
+    }
+
+    private func cancelAccountDrag() {
+        dragContext.activeSurface?.cancelDrag()
+        accountDrag = nil
+    }
+
+    private var accountDivider: some View {
+        Divider()
+            .offset(y: -rowGap / 2)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+
+    private func dragInput(for accountID: String, isHandle: Bool) -> some View {
+        AccountOrderDragInput(
+            accountID: accountID, isHandle: isHandle, context: dragContext,
+            onClick: {
+                if isHandle { focusedAccountID = accountID }
+            },
+            onBegin: { point in
+                let ids = accountIDs
+                guard let sourceFrame = rowFrames[accountID],
+                    ids.allSatisfy({ rowFrames[$0] != nil })
+                else { return false }
+                accountDrag = AccountOrderDrag(
+                    id: accountID, originalIDs: ids, sourceFrame: sourceFrame,
+                    targetFrames: rowFrames, startY: point.y)
+                return true
+            },
+            onUpdate: { point, isInside in
+                guard var drag = accountDrag, drag.id == accountID else { return }
+                drag.update(at: point.y, isInside: isInside)
+                accountDrag = drag
+            },
+            onFinish: { point, isInside in
+                guard var drag = accountDrag, drag.id == accountID else { return }
+                accountDrag = nil
+                guard drag.originalIDs == accountIDs else { return }
+                drag.update(at: point.y, isInside: isInside)
+                if let destination = drag.destination {
+                    controller.moveAccount(
+                        id: accountID, in: service, relativeTo: destination.targetID, after: destination.after)
+                }
+                focusedAccountID = accountID
+            },
+            onCancel: { accountDrag = nil }
+        )
+        .accessibilityHidden(true)
+    }
+
+    private func row(
+        _ account: UsageAccount, scope: String?, webLogins: [ClaudeAccount]
+    ) -> some View {
         let hidden = controller.isHidden(account)
         let isRuntime = controller.isMenuBarSelected(account)
         let label = SettingsAccountRowLabel(
@@ -191,29 +289,43 @@ struct UsageAccountsSection: View {
         let logins = ClaudeWebLoginOption.originals(for: account, logins: webLogins)
         return HStack(alignment: .top, spacing: AppDesign.Space.row) {
             if accounts.count > 1 {
-                Image(systemName: "line.3.horizontal")
+                let handle = Image(systemName: "line.3.horizontal")
                     .font(AppDesign.Typography.metadata)
                     .foregroundStyle(.secondary)
                     .frame(width: 24, height: 24)
                     .contentShape(Rectangle())
-                    .onDrag { beginAccountDrag(account) }
-                    .help("드래그하여 계정 순서 변경")
-                    .accessibilityLabel("\(name) 표시 순서")
-                    .accessibilityIdentifier("settings-account-order-handle")
-                    .accessibilityActions {
-                        if controller.canMoveAccount(account, by: -1) {
-                            Button("위로 이동") { controller.moveAccount(account, by: -1) }
-                        }
-                        if controller.canMoveAccount(account, by: 1) {
-                            Button("아래로 이동") { controller.moveAccount(account, by: 1) }
-                        }
+                Button {
+                    focusedAccountID = account.id
+                } label: {
+                    handle
+                }
+                .buttonStyle(.plain)
+                .focused($focusedAccountID, equals: account.id)
+                .onMoveCommand { direction in
+                    if direction == .up { controller.moveAccount(account, by: -1) }
+                    if direction == .down { controller.moveAccount(account, by: 1) }
+                }
+                .help("드래그하거나 위아래 방향키로 계정 순서 변경")
+                .accessibilityLabel("\(name) 표시 순서")
+                .accessibilityIdentifier("settings-account-order-handle")
+                .accessibilityActions {
+                    if controller.canMoveAccount(account, by: -1) {
+                        Button("위로 이동") { controller.moveAccount(account, by: -1) }
                     }
+                    if controller.canMoveAccount(account, by: 1) {
+                        Button("아래로 이동") { controller.moveAccount(account, by: 1) }
+                    }
+                }
+                .overlay { dragInput(for: account.id, isHandle: true) }
             }
             VStack(alignment: .leading, spacing: AppDesign.Space.tight) {
                 Text(name)
                     .font(AppDesign.Typography.subheadline.weight(.semibold))
                     .lineLimit(2)
                     .help(name)
+                    .overlay {
+                        if accounts.count > 1 { dragInput(for: account.id, isHandle: false) }
+                    }
                 if let detail = label.detail {
                     Text(detail).font(AppDesign.Typography.caption).foregroundStyle(AppDesign.Text.secondary)
                         .lineLimit(2).textSelection(.enabled)
@@ -282,21 +394,6 @@ struct UsageAccountsSection: View {
         }
         .opacity(hidden && isMultiAccountEnabled ? 0.5 : 1)
         .padding(.vertical, AppDesign.Space.tight)
-        .modifier(
-            AccountOrderDropTarget(
-                enabled: accounts.count > 1, type: accountDragType, targetID: account.id, drag: $accountDrag,
-                canMove: { sourceID, after in
-                    controller.canMoveAccount(id: sourceID, in: service, relativeTo: account.id, after: after)
-                },
-                onMove: { sourceID, after in
-                    _ = controller.moveAccount(id: sourceID, in: service, relativeTo: account.id, after: after)
-                }))
-    }
-
-    private func beginAccountDrag(_ account: UsageAccount) -> NSItemProvider {
-        let drag = AccountOrderDrag(accountID: account.id)
-        accountDrag = drag
-        return drag.itemProvider(for: service)
     }
 
     @ViewBuilder
@@ -409,132 +506,6 @@ struct UsageAccountsSection: View {
         case .needsPermission: return "허용 필요"
         case .executableNotFound: return "Claude Code 없음"
         case .archived: return "보관"
-        }
-    }
-}
-
-struct AccountOrderDrag {
-    let accountID: String
-    private let token = Data(UUID().uuidString.utf8)
-
-    static func type(for service: PopoverService) -> UTType {
-        UTType(exportedAs: "com.seongmin.claudeusage.account-order.\(service.rawValue)", conformingTo: .data)
-    }
-
-    static func insertsAfter(y: CGFloat, rowHeight: CGFloat) -> Bool {
-        y >= rowHeight / 2
-    }
-
-    func itemProvider(for service: PopoverService) -> NSItemProvider {
-        let provider = NSItemProvider()
-        let token = self.token
-        provider.registerDataRepresentation(
-            forTypeIdentifier: Self.type(for: service).identifier, visibility: .ownProcess
-        ) {
-            completion in
-            completion(token, nil)
-            return nil
-        }
-        return provider
-    }
-
-    func sourceID(for droppedToken: Data?) -> String? {
-        droppedToken == token ? accountID : nil
-    }
-}
-
-private struct AccountOrderDropTarget: ViewModifier {
-    let enabled: Bool
-    let type: UTType
-    let targetID: String
-    @Binding var drag: AccountOrderDrag?
-    let canMove: (String, Bool) -> Bool
-    let onMove: (String, Bool) -> Void
-    @State private var height: CGFloat = 0
-    @State private var insertsAfter: Bool?
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if enabled {
-            content
-                .contentShape(Rectangle())
-                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height = $0 }
-                .overlay(alignment: insertsAfter == true ? .bottom : .top) {
-                    if insertsAfter != nil {
-                        Rectangle().fill(Color.accentColor)
-                            .frame(height: 2)
-                            .allowsHitTesting(false)
-                            .accessibilityHidden(true)
-                    }
-                }
-                .onDrop(
-                    of: [type],
-                    delegate: AccountOrderDropDelegate(
-                        type: type, targetID: targetID, height: height, drag: $drag,
-                        insertsAfter: $insertsAfter, canMove: canMove, onMove: onMove)
-                )
-                // Native cancellation may resume hover without calling the drop delegate.
-                .onContinuousHover { phase in
-                    if case .active = phase, insertsAfter != nil, NSEvent.pressedMouseButtons == 0 {
-                        insertsAfter = nil
-                    }
-                }
-        } else {
-            content
-        }
-    }
-}
-
-struct AccountOrderDropDelegate: DropDelegate {
-    let type: UTType
-    let targetID: String
-    let height: CGFloat
-    @Binding var drag: AccountOrderDrag?
-    @Binding var insertsAfter: Bool?
-    let canMove: (String, Bool) -> Bool
-    let onMove: (String, Bool) -> Void
-
-    func validateDrop(info: DropInfo) -> Bool {
-        height > 0 && drag != nil && drag?.accountID != targetID && info.hasItemsConforming(to: [type])
-    }
-
-    func dropUpdated(info: DropInfo) -> DropProposal? {
-        let after = AccountOrderDrag.insertsAfter(y: info.location.y, rowHeight: height)
-        guard let sourceID = drag?.accountID, canMove(sourceID, after) else {
-            insertsAfter = nil
-            return DropProposal(operation: .forbidden)
-        }
-        insertsAfter = after
-        return DropProposal(operation: .move)
-    }
-
-    func dropExited(info: DropInfo) { clearInsertion() }
-
-    func performDrop(info: DropInfo) -> Bool {
-        acceptDrop(provider: info.itemProviders(for: [type]).first, y: info.location.y) != nil
-    }
-
-    func clearInsertion() { insertsAfter = nil }
-
-    func acceptDrop(provider: NSItemProvider?, y: CGFloat) -> Task<Void, Never>? {
-        insertsAfter = nil
-        guard height > 0, let source = drag, source.accountID != targetID, let provider,
-            provider.hasItemConformingToTypeIdentifier(type.identifier)
-        else {
-            return nil
-        }
-        let after = AccountOrderDrag.insertsAfter(y: y, rowHeight: height)
-        guard canMove(source.accountID, after) else { return nil }
-        drag = nil
-        let (tokens, continuation) = AsyncStream<Data?>.makeStream()
-        _ = provider.loadDataRepresentation(forTypeIdentifier: type.identifier) { token, _ in
-            continuation.yield(token)
-            continuation.finish()
-        }
-        return Task { @MainActor in
-            var iterator = tokens.makeAsyncIterator()
-            guard let token = await iterator.next(), let sourceID = source.sourceID(for: token) else { return }
-            onMove(sourceID, after)
         }
     }
 }
