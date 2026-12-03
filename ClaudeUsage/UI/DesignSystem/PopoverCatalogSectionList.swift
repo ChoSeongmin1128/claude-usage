@@ -6,10 +6,13 @@ struct PopoverCatalogSectionList: View {
     let density: PopoverDensity
 
     var body: some View {
-        VStack(spacing: density.isCompact ? PopoverLayoutMetrics.compactSectionSpacing : 0) {
+        let showsDividers = !density.isCompact || sections.first?.kind == .accountGroup
+        VStack(spacing: showsDividers ? 0 : PopoverLayoutMetrics.compactSectionSpacing) {
             ForEach(Array(sections.enumerated()), id: \.element.id) { index, section in
-                if index > 0 && !density.isCompact {
-                    Divider().padding(.vertical, AppDesign.Space.row)
+                if index > 0 && showsDividers {
+                    Divider()
+                        .frame(height: PopoverLayoutMetrics.dividerHeight)
+                        .padding(.vertical, AppDesign.Space.row)
                 }
                 PopoverDisplaySectionView(section: section, density: density)
             }

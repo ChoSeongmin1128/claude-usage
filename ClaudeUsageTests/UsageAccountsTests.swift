@@ -1,6 +1,54 @@
 import Darwin
+import SwiftUI
 import XCTest
 @testable import ClaudeUsage
+
+final class AccountOrderDragTests: XCTestCase {
+    private let frames: [String: CGRect] = [
+        "a": CGRect(x: 0, y: 0, width: 200, height: 40),
+        "b": CGRect(x: 0, y: 50, width: 200, height: 80),
+        "c": CGRect(x: 0, y: 140, width: 200, height: 60),
+    ]
+
+    func testDraggingDownMakesRoomOnlyAfterCrossingTheSiblingCenter() {
+        var drag = AccountOrderDrag(
+            id: "a", originalIDs: ["a", "b", "c"], sourceFrame: frames["a"]!, targetFrames: frames, startY: 10)
+
+        drag.update(at: 79, isInside: true)
+        XCTAssertEqual(drag.displayedIDs, ["a", "b", "c"])
+        XCTAssertNil(drag.destination)
+        XCTAssertEqual(drag.offset(for: "b", gap: 10), 0)
+
+        drag.update(at: 80, isInside: true)
+        XCTAssertEqual(drag.centerY, 90)
+        XCTAssertEqual(drag.displayedIDs, ["b", "a", "c"])
+        XCTAssertEqual(drag.destination?.targetID, "b")
+        XCTAssertEqual(drag.destination?.after, true)
+        XCTAssertEqual(drag.offset(for: "b", gap: 10), -50)
+        XCTAssertEqual(drag.offset(for: "c", gap: 10), 0)
+
+        drag.update(at: 165, isInside: true)
+        XCTAssertEqual(drag.displayedIDs, ["b", "c", "a"])
+        XCTAssertEqual(drag.destination?.targetID, "c")
+        XCTAssertEqual(drag.offset(for: "c", gap: 10), -50)
+    }
+
+    func testDraggingUpAndLeavingTheListRestoresTheOriginalRows() {
+        var drag = AccountOrderDrag(
+            id: "c", originalIDs: ["a", "b", "c"], sourceFrame: frames["c"]!, targetFrames: frames, startY: 150)
+
+        drag.update(at: 55, isInside: true)
+        XCTAssertEqual(drag.displayedIDs, ["a", "c", "b"])
+        XCTAssertEqual(drag.destination?.targetID, "b")
+        XCTAssertEqual(drag.destination?.after, false)
+        XCTAssertEqual(drag.offset(for: "b", gap: 10), 70)
+
+        drag.update(at: 55, isInside: false)
+        XCTAssertEqual(drag.displayedIDs, ["a", "b", "c"])
+        XCTAssertNil(drag.destination)
+        XCTAssertEqual(drag.offset(for: "b", gap: 10), 0)
+    }
+}
 
 final class UsageAccountsTests: XCTestCase {
     private func candidate(
@@ -49,6 +97,18 @@ final class UsageAccountsTests: XCTestCase {
         preferences.remember([account("b"), account("c")])
         XCTAssertEqual(preferences.order, ["a", "a", "b", "c"])
         XCTAssertEqual(preferences.ordered([account("c"), account("a")], service: .claude).map(\.id), ["a", "c"])
+    }
+
+    func testDisplayOrderFollowsAccountIdentityUpgradeWithoutDuplicateRows() {
+        var preferences = UsageAccountPreferences()
+        preferences[.claude].displayOrder = ["unverified", "personal", "verified"]
+        preferences[.codex].displayOrder = ["work"]
+
+        let merged = preferences.mergingAccountID(
+            from: "unverified", into: "verified", service: .claude, inheritVisibility: true, keepVisible: false)
+
+        XCTAssertEqual(merged[.claude].displayOrder, ["verified", "personal"])
+        XCTAssertEqual(merged[.codex].displayOrder, ["work"])
     }
 
     func testPickSelectionDefaultsToFirstTwoAndRemembersChoicePerService() {
@@ -189,97 +249,220 @@ final class MultiAccountPresentationTests: XCTestCase {
             fetchedAt: Date(timeIntervalSince1970: 1_800_000_000), isRuntime: runtime, basis: .used)
     }
 
-    func testSpliceReplacesOnlyTheTwoCommonQuotasAndKeepsVerifiedOwnerDetailsOnce() {
-        let rows = [row("live", runtime: true), row("a"), row("b")]
-        let multi = MultiAccountPresentation(service: .claude, rows: rows)
-        let detail = PopoverDisplaySection(
-            id: "model-1", kind: .status, importance: .primary, payload: .status(.init(title: "모델 한도", error: nil)))
-        func sections(_ presentation: MultiAccountPresentation) -> [PopoverDisplaySection] {
-            ["currentSession", "weeklyLimit", "modelUsage"].flatMap { item in
-                presentation.sections(for: item, runtimeSections: [detail], timeStyle: .h24)
-            }
-        }
-        let projected = sections(multi)
-        XCTAssertEqual(projected.map(\.id), ["currentSession", "weeklyLimit", "model-1"])
-        for (index, expected) in ["5시간 한도", "주간 한도"].enumerated() {
-            guard case .accountQuotaGroup(let group) = projected[index].payload else {
-                return XCTFail("Expected one group for each configured quota period.")
-            }
-            XCTAssertEqual(group.title, expected)
-            XCTAssertEqual(group.entries.map(\.id), rows.map(\.id))
-        }
-        XCTAssertEqual(
-            sections(.init(service: .claude, rows: [row("a"), row("b")])).map(\.id), ["currentSession", "weeklyLimit"])
-    }
-
-    func testResetCreditsUseTheQuotaLabelsAndPreserveEachAccountsInventory() throws {
-        var live = row("live", runtime: true)
-        live.scopeName = "공용"
-        live.email = "live@example.com"
-        live.resetCreditSummary = .init(items: [], availableCount: 2)
-        live.resetCreditIsNew = true
-        live.resetCreditReceipt = .init(service: .claude, accountKey: live.id, revision: 2)
-
-        var detailed = row("details", status: .stale)
-        detailed.scopeName = "공용"
-        detailed.email = "details@example.com"
-        detailed.resetCreditSummary = .init(
-            items: [.init(id: "grant", serverTitle: nil, scope: .fiveHourAndWeekly, expiresAt: nil)],
-            availableCount: 1)
-        var zero = row("zero")
-        zero.resetCreditSummary = .init(items: [], availableCount: 0)
-        let missing = row("missing", status: .failed)
-        let multi = MultiAccountPresentation(service: .claude, rows: [live, detailed, zero, missing])
-        let quota = try XCTUnwrap(multi.sections(for: "currentSession", runtimeSections: [], timeStyle: .h24).first)
-        let credits = try XCTUnwrap(
-            multi.sections(for: "claudeResetCredits", runtimeSections: [], timeStyle: .h24).first)
-        guard case .accountQuotaGroup(let quotas) = quota.payload,
-            case .accountResetCredits(let group) = credits.payload
-        else { return XCTFail("Expected quota and reset credit groups") }
-
-        XCTAssertEqual(group.entries.map(\.label), quotas.entries.map(\.label))
-        XCTAssertEqual(group.entries.map { $0.credits?.summary.availableCount }, [2, 1, 0, nil])
-        XCTAssertEqual(group.entries.map { $0.credits?.receipt }, [live.resetCreditReceipt, nil, nil, nil])
-        XCTAssertEqual(group.entries[0].credits?.rows.first?.title, "초기화권 상세 미확인")
-        XCTAssertEqual(group.entries[1].credits?.rows.first?.expiryText, "만료 정보 없음")
-        XCTAssertEqual(group.entries[1].row.fetchedAt, detailed.fetchedAt)
-        XCTAssertEqual(group.entries[1].row.status, .stale)
-        XCTAssertEqual(credits.displayRowCount, 8)
-    }
-
-    func testResetCreditGroupFollowsVisibleItemOrderAndNeverFallsBackToRuntimeCredits() {
+    private func withSettings(_ test: (AppSettings) throws -> Void) rethrows {
         let suite = "MultiAccountPresentationTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
-        let settings = AppSettings(defaults: defaults, hasExistingAccountStorage: false)
-        settings.separateCompactConfig = true
-        settings.setPopoverItems(
-            [.init(id: "claudeResetCredits", visible: true), .init(id: "currentSession", visible: true)],
-            for: .claude)
-        settings.setCompactPopoverItems(
-            [.init(id: "claudeResetCredits", visible: false), .init(id: "currentSession", visible: true)],
-            for: .claude)
+        try test(AppSettings(defaults: defaults, hasExistingAccountStorage: false))
+    }
 
-        var other = row("other")
-        other.resetCreditSummary = .init(items: [], availableCount: 3)
-        let runtime = row("runtime", runtime: true)
-        let viewModel = PopoverViewModel()
-        viewModel.multiAccount[.claude] = .init(service: .claude, rows: [runtime, other])
-        let standard = viewModel.displaySections(for: .claude, density: .standard, settings: settings).map(\.id)
-        XCTAssertLessThan(
-            standard.firstIndex(of: "claudeResetCredits") ?? Int.max,
-            standard.firstIndex(of: "currentSession") ?? 0)
-        let compact = viewModel.displaySections(for: .claude, density: .compact, settings: settings)
-        XCTAssertFalse(compact.contains(where: { $0.kind == .accountResetCredits }))
+    private func groups(
+        for rows: [PopoverAccountRowData], density: PopoverDensity = .standard, settings: AppSettings
+    ) -> [PopoverAccountGroup] {
+        let service = rows[0].service
+        let model = PopoverViewModel()
+        model.multiAccount[service] = .init(service: service, rows: rows)
+        return model.displaySections(for: service, density: density, settings: settings).compactMap {
+            guard case .accountGroup(let group) = $0.payload else { return nil }
+            return group
+        }
+    }
 
-        let activeCredits = PopoverDisplaySection(
-            id: "claudeResetCredits", kind: .resetCredits, importance: .primary,
-            payload: .resetCredits(.init(summary: .init(items: [], availableCount: 8), isNew: true)))
-        let unconfirmed = MultiAccountPresentation(service: .claude, rows: [runtime, row("unconfirmed")])
-        XCTAssertTrue(
-            unconfirmed.sections(
-                for: "claudeResetCredits", runtimeSections: [activeCredits], timeStyle: .h24
-            ).isEmpty)
+    private func credits(in group: PopoverAccountGroup) -> PopoverResetCreditsSectionData? {
+        group.sections.compactMap {
+            guard case .resetCredits(let credits) = $0.payload else { return nil }
+            return credits
+        }.first
+    }
+
+    func testVerifiedClaudePayloadKeepsEachModelLimitAndRuntimeOverageWithItsOwner() throws {
+        try withSettings { settings in
+            let overage = OverageSpendLimitResponse(
+                monthlyCreditLimitCents: 500, usedCreditsCents: 100, isEnabled: true,
+                outOfCredits: false, currency: "USD")
+            @MainActor func account(_ id: String, percent: Double, runtime: Bool) -> PopoverAccountRowData {
+                var account = row(id, runtime: runtime)
+                account.displayPayload = .claude(
+                    .init(
+                        fiveHour: .init(utilization: percent, resetsAt: nil), sevenDay: nil,
+                        scopedLimits: [
+                            .init(kind: "weekly_scoped", percent: percent, modelID: "fable", modelName: "Fable")
+                        ]))
+                account.claudeOverage = runtime ? overage : nil
+                return account
+            }
+            for selectedID in ["live", "other"] {
+                let rows = [
+                    account("live", percent: 14, runtime: selectedID == "live"),
+                    account("other", percent: 78, runtime: selectedID == "other"),
+                ]
+                let projected = groups(for: rows, settings: settings)
+                XCTAssertEqual(projected.map(\.title), ["live", "other"])
+                for (group, expected) in zip(projected, [14.0, 78.0]) {
+                    let modelLimit = try XCTUnwrap(
+                        group.sections.compactMap { section -> PopoverUsageSectionData? in
+                            guard case .usage(let usage) = section.payload, usage.title.contains("Fable") else {
+                                return nil
+                            }
+                            return usage
+                        }.first)
+                    XCTAssertEqual(modelLimit.percentage, expected)
+                    XCTAssertEqual(group.sections.contains { $0.kind == .overage }, group.row.id == selectedID)
+                }
+            }
+        }
+    }
+
+    func testCodexWorkspaceKeepsItsModelLimitAndCreditBalanceInBothViews() throws {
+        let work = try JSONDecoder().decode(
+            CodexUsageResponse.self,
+            from: Data(
+                """
+                {"rate_limit":{"primary_window":{"used_percent":22,"limit_window_seconds":18000}},
+                 "additional_rate_limits":[{"metered_feature":"spark","limit_name":"Spark",
+                   "rate_limit":{"primary_window":{"used_percent":37,"limit_window_seconds":604800}}}],
+                 "credits":{"has_credits":true,"unlimited":false,"balance":"18.50"}}
+                """.utf8))
+        let personal = try JSONDecoder().decode(
+            CodexUsageResponse.self,
+            from: Data(
+                """
+                {"rate_limit":{"primary_window":{"used_percent":6,"limit_window_seconds":18000}}}
+                """.utf8))
+        try withSettings { settings in
+            let items = ["codexPrimary", "codexModelLimits", "codexCredits"].map {
+                PopoverItemConfig(id: $0, visible: true)
+            }
+            settings.setPopoverItems(items, for: .codex)
+            settings.setCompactPopoverItems(items, for: .codex)
+            try settings.setDisplayItems(items, for: .codex, surface: .hover)
+            for selected in ["work", "personal"] {
+                let rows = [("work", work), ("personal", personal)].map { id, response in
+                    var row = PopoverAccountRowData(
+                        id: id, service: .codex, name: id, status: .current,
+                        usage: .init(codex: response), fetchedAt: Date(), isRuntime: id == selected, basis: .used)
+                    row.displayPayload = .codex(response)
+                    return row
+                }
+                for density in [PopoverDensity.compact, .standard] {
+                    let ids = PopoverViewModel.comparisonDisplayItemIDs(
+                        for: .init(service: .codex, rows: rows), density: density, settings: settings)
+                    for surface: ProviderDisplaySurface in [density.isCompact ? .compact : .standard, .hover] {
+                        let editor = try XCTUnwrap(
+                            CatalogDisplayAdapter.editorModel(
+                                service: .codex, surface: surface, settings: settings, codexUsage: personal,
+                                comparisonItemIDs: ids))
+                        XCTAssertEqual(editor.items.contains { $0.id == "codexModelLimits" }, surface != .hover)
+                        XCTAssertEqual(editor.items.contains { $0.id == "codexCredits" }, surface != .hover)
+                    }
+                    let displayed = groups(for: rows, density: density, settings: settings)
+                    XCTAssertEqual(displayed.map(\.title), ["work", "personal"])
+                    let workRows = try XCTUnwrap(displayed.first).sections
+                    XCTAssertTrue(
+                        workRows.contains { section in
+                            if case .usage(let value) = section.payload {
+                                return value.title.contains("Spark") && value.percentage == 37
+                            }
+                            return false
+                        })
+                    let balance = try XCTUnwrap(
+                        workRows.compactMap { section -> Double? in
+                            guard case .credits(let value) = section.payload else { return nil }
+                            return value.credits.balance
+                        }.first)
+                    XCTAssertEqual(balance, 18.5)
+                    XCTAssertEqual(displayed.last?.sections.filter { $0.kind == .usage }.map(\.id), ["codexPrimary"])
+                    XCTAssertFalse(displayed.last?.sections.contains { $0.kind == .credits } ?? true)
+                }
+            }
+        }
+    }
+
+    func testArchiveOnlyQuotaRemainsConfigurableWhenItIsDisplayed() {
+        withSettings { settings in
+            let archived = PopoverAccountRowData(
+                id: "archived", service: .codex, name: "보관 계정", status: .archived,
+                usage: .init(fiveHour: .init(usedPercent: 71, resetsAt: nil)),
+                fetchedAt: Date(), isRuntime: false, basis: .used)
+            let comparison = MultiAccountPresentation(service: .codex, rows: [archived])
+            let supported = PopoverViewModel.comparisonDisplayItemIDs(
+                for: comparison, density: .standard, settings: settings)
+            XCTAssertTrue(supported.contains("codexPrimary"))
+            XCTAssertFalse(supported.contains("codexModelLimits"))
+        }
+    }
+
+    func testEachAccountKeepsItsCreditInventoryAndMissingDiffersFromVerifiedZero() throws {
+        try withSettings { settings in
+            var live = row("live", runtime: true)
+            live.scopeName = "공용"
+            live.email = "live@example.com"
+            live.resetCreditSummary = .init(items: [], availableCount: 2)
+            live.resetCreditIsNew = true
+            live.resetCreditReceipt = .init(service: .claude, accountKey: live.id, revision: 2)
+
+            var detailed = row("details", status: .stale)
+            detailed.scopeName = "공용"
+            detailed.email = "details@example.com"
+            detailed.resetCreditSummary = .init(
+                items: [.init(id: "grant", serverTitle: nil, scope: .fiveHourAndWeekly, expiresAt: nil)],
+                availableCount: 1)
+            var zero = row("zero")
+            zero.resetCreditSummary = .init(items: [], availableCount: 0)
+            let missing = row("missing", status: .failed)
+            let projected = groups(for: [live, detailed, zero, missing], settings: settings)
+
+            XCTAssertEqual(
+                projected.map(\.title), ["공용 / live@example.com", "공용 / details@example.com", "zero", "missing"])
+            let data = projected.map { credits(in: $0) }
+            XCTAssertEqual(data.map { $0?.summary.availableCount }, [2, 1, 0, nil])
+            XCTAssertEqual(data.map { $0?.receipt }, [live.resetCreditReceipt, nil, nil, nil])
+            XCTAssertEqual(data[0]?.rows.first?.title, "초기화권 상세 미확인")
+            XCTAssertEqual(data[1]?.rows.first?.expiryText, "만료 정보 없음")
+            XCTAssertEqual(projected[1].row.fetchedAt, detailed.fetchedAt)
+            XCTAssertEqual(projected[1].row.status, .stale)
+            let unavailable = try XCTUnwrap(projected.last?.sections.first { $0.id == "claudeResetCredits" })
+            guard case .status(let status) = unavailable.payload else { return XCTFail("Expected unavailable credit") }
+            XCTAssertEqual(status.statusText, "미확인")
+        }
+    }
+
+    func testAllUnknownCreditsLeaveTheDisplayEmptyWhenNoOtherItemIsVisible() {
+        withSettings { settings in
+            settings.setPopoverItems(
+                ClaudeItemCatalog().defaultItems.map { .init(id: $0.id, visible: $0.id == "claudeResetCredits") },
+                for: .claude)
+            let rows = [row("first"), row("second")]
+            XCTAssertTrue(groups(for: rows, settings: settings).isEmpty)
+        }
+    }
+
+    func testCreditRowsFollowConfiguredOrderAndDensityForEitherMenuBarSelection() {
+        withSettings { settings in
+            settings.separateCompactConfig = true
+            let items: [PopoverItemConfig] = [
+                .init(id: "claudeResetCredits", visible: true), .init(id: "currentSession", visible: true),
+                .init(id: "weeklyLimit", visible: false), .init(id: "modelUsage", visible: false),
+                .init(id: "overageUsage", visible: false),
+            ]
+            settings.setPopoverItems(items, for: .claude)
+            settings.setCompactPopoverItems(
+                items.map { .init(id: $0.id, visible: $0.id == "currentSession") }, for: .claude)
+
+            for selectedID in ["runtime", "other"] {
+                var first = row("runtime", runtime: selectedID == "runtime")
+                var second = row("other", runtime: selectedID == "other")
+                first.resetCreditSummary = .init(items: [], availableCount: 8)
+                second.resetCreditSummary = .init(items: [], availableCount: 3)
+                let standard = groups(for: [first, second], settings: settings)
+                XCTAssertEqual(
+                    standard.map { $0.sections.map(\.id) },
+                    Array(repeating: ["claudeResetCredits", "currentSession"], count: 2))
+                XCTAssertEqual(standard.map { credits(in: $0)?.summary.availableCount }, [8, 3])
+                let compact = groups(for: [first, second], density: .compact, settings: settings)
+                XCTAssertEqual(compact.map { $0.sections.map(\.id) }, Array(repeating: ["currentSession"], count: 2))
+            }
+        }
     }
 
 }
@@ -299,6 +482,117 @@ final class UsageAccountsControllerTests: XCTestCase {
         return UsageAccountsController(
             providers: providers, defaults: defaults, isAutomaticRefreshEnabled: automatic,
             isServiceEnabled: { enabled.contains($0) })
+    }
+
+    func testDisplayOrderPersistsAcrossRediscoveryAndMenuBarChanges() async throws {
+        let suiteName = "UsageAccountsControllerTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let email = "owner@example.com"
+        let codex = FakeAccountProvider(
+            service: .codex, accounts: [("live", .defaultLogin), ("business", .directory), ("team", .directory)])
+        codex.identities = [
+            "live": .init(accountID: email, organizationID: "personal", email: email),
+            "business": .init(accountID: email, organizationID: "business", email: email),
+            "team": .init(accountID: email, organizationID: "team", email: email),
+        ]
+        let teamIdentity = try XCTUnwrap(codex.identities["team"])
+        var legacy = UsageAccountPreferences()
+        legacy[.codex].pinnedTop = UsageAccount.id(
+            service: .codex, identity: teamIdentity, source: .init(role: .directory, reference: "team"))
+        XCTAssertEqual(legacy.save(to: defaults), .saved)
+        let claude = FakeAccountProvider(service: .claude, accounts: [("web-1", .web), ("web-2", .web)])
+        func makeController() -> UsageAccountsController {
+            UsageAccountsController(
+                providers: [claude, codex], defaults: defaults,
+                isAutomaticRefreshEnabled: { false }, isServiceEnabled: { _ in true })
+        }
+        let sut = makeController()
+        await sut.discoverAndWait()
+        let original = sut.displayAccounts(for: .codex)
+        XCTAssertEqual(original.compactMap(\.identity.organizationID), ["team", "personal", "business"])
+        let team = try XCTUnwrap(original.first)
+        let personal = try XCTUnwrap(original.first { $0.identity.organizationID == "personal" })
+        let business = try XCTUnwrap(original.first { $0.identity.organizationID == "business" })
+        let claudeIDs = sut.displayAccounts(for: .claude).map(\.id)
+        XCTAssertFalse(sut.canMoveAccount(team, by: -1))
+        XCTAssertTrue(sut.canMoveAccount(personal, by: 1))
+        sut.moveAccount(personal, by: 1)
+        XCTAssertEqual(sut.codexMenuBarTarget, .defaultLogin)
+        let reordered = ["team", "business", "personal"]
+        XCTAssertEqual(sut.displayAccounts(for: .codex).compactMap(\.identity.organizationID), reordered)
+        XCTAssertEqual(sut.comparisonAccounts(for: .codex).compactMap(\.identity.organizationID), reordered)
+        XCTAssertEqual(sut.displayAccounts(for: .claude).map(\.id), claudeIDs)
+        sut.setArchived(true, business)
+        XCTAssertTrue(sut.isArchived(business))
+        XCTAssertEqual(sut.comparisonAccounts(for: .codex).compactMap(\.identity.organizationID), reordered)
+        sut.selectMenuBarAccount(business.id, for: .codex)
+        XCTAssertTrue(sut.isMenuBarSelected(business))
+        XCTAssertEqual(sut.displayAccounts(for: .codex).compactMap(\.identity.organizationID), reordered)
+
+        codex.accountRoles.removeAll { $0.0 == "team" }
+        codex.accountRoles.insert(("new", .directory), at: 0)
+        codex.identities["new"] = .init(accountID: email, organizationID: "new", email: email)
+        let relaunched = makeController()
+        await relaunched.discoverAndWait()
+        let remaining = ["business", "personal", "new"]
+        XCTAssertEqual(relaunched.displayAccounts(for: .codex).compactMap(\.identity.organizationID), remaining)
+        XCTAssertEqual(relaunched.comparisonAccounts(for: .codex).compactMap(\.identity.organizationID), remaining)
+        XCTAssertEqual(relaunched.displayAccounts(for: .claude).map(\.id), claudeIDs)
+        XCTAssertTrue(relaunched.isMenuBarSelected(business))
+    }
+
+    func testDisplayOrderDropMovesAcrossRowsAndKeepsUndiscoveredPositions() async throws {
+        let suiteName = "UsageAccountsControllerTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let claude = FakeAccountProvider(
+            service: .claude, accounts: ["web-a", "web-b", "web-c", "web-d"].map { ($0, .web) })
+        let codex = FakeAccountProvider(service: .codex, accounts: [("live", .defaultLogin)])
+        let a = "claude:web:web-a", b = "claude:web:web-b", c = "claude:web:web-c", d = "claude:web:web-d"
+        let missing = "claude:web:web-missing"
+        var saved = UsageAccountPreferences()
+        saved[.claude].displayOrder = [a, missing, b, c, d]
+        saved.hidden.insert(b)
+        XCTAssertEqual(saved.save(to: defaults), .saved)
+        func makeController() -> UsageAccountsController {
+            UsageAccountsController(
+                providers: [claude, codex], defaults: defaults,
+                isAutomaticRefreshEnabled: { false }, isServiceEnabled: { _ in true })
+        }
+        let sut = makeController()
+        await sut.discoverAndWait()
+        var changes = 0
+        sut.onChange = { changes += 1 }
+        let codexID = try XCTUnwrap(sut.displayAccounts(for: .codex).first?.id)
+        let before = defaults.data(forKey: UsageAccountPreferences.key)
+        XCTAssertFalse(sut.canMoveAccount(id: a, in: .claude, relativeTo: b))
+        XCTAssertFalse(sut.moveAccount(id: a, in: .claude, relativeTo: b))
+        XCTAssertFalse(sut.moveAccount(id: a, in: .claude, relativeTo: a, after: true))
+        XCTAssertFalse(sut.moveAccount(id: a, in: .claude, relativeTo: missing))
+        XCTAssertFalse(sut.moveAccount(id: missing, in: .claude, relativeTo: c))
+        XCTAssertFalse(sut.moveAccount(id: codexID, in: .claude, relativeTo: c))
+        XCTAssertFalse(sut.moveAccount(id: a, in: .claude, relativeTo: codexID))
+        XCTAssertEqual(changes, 0)
+        XCTAssertEqual(defaults.data(forKey: UsageAccountPreferences.key), before)
+
+        XCTAssertTrue(sut.canMoveAccount(id: d, in: .claude, relativeTo: a))
+        XCTAssertTrue(sut.moveAccount(id: d, in: .claude, relativeTo: a))
+        XCTAssertEqual(changes, 1)
+        XCTAssertEqual(sut.preferences[.claude].displayOrder, [d, missing, a, b, c])
+        XCTAssertTrue(sut.moveAccount(id: d, in: .claude, relativeTo: b, after: true))
+        XCTAssertEqual(sut.displayAccounts(for: .claude).map(\.id), [a, b, d, c])
+        XCTAssertTrue(sut.moveAccount(id: a, in: .claude, relativeTo: nil))
+        XCTAssertEqual(changes, 3)
+        XCTAssertEqual(sut.preferences[.claude].displayOrder, [b, missing, d, c, a])
+        XCTAssertEqual(sut.comparisonAccounts(for: .claude).map(\.id), [d, c, a])
+
+        claude.accountRoles.append(("web-missing", .web))
+        let relaunched = makeController()
+        await relaunched.discoverAndWait()
+        XCTAssertEqual(relaunched.displayAccounts(for: .claude).map(\.id), [b, missing, d, c, a])
+        XCTAssertEqual(relaunched.comparisonAccounts(for: .claude).map(\.id), [missing, d, c, a])
+        XCTAssertEqual(relaunched.displayAccounts(for: .codex).map(\.id), [codexID])
     }
 
     func testCodexMenuBarSelectionUsesWorkspaceAndDoesNotFollowAReusedDirectory() async throws {
@@ -528,20 +822,32 @@ final class UsageAccountsControllerTests: XCTestCase {
         }
         let active = comparison(at: now)
         XCTAssertEqual(active.rows.compactMap(\.comparisonExpiresAt), [reset, reset])
-        for itemID in ["codexPrimary", "codexSecondary"] {
-            let section = try XCTUnwrap(active.sections(for: itemID, runtimeSections: [], timeStyle: .h24).first)
-            guard case .accountQuotaGroup(let group) = section.payload else { return XCTFail("Expected quota group") }
-            let blocked = try XCTUnwrap(group.entries.first { $0.row.quotaAvailability.accountRestriction != nil })
-            XCTAssertFalse(blocked.row.isRuntime)
-            XCTAssertEqual(blocked.window?.usedPercent, group.weekly ? 100 : 18)
-            let quota = try XCTUnwrap(group.quota(for: blocked))
-            XCTAssertEqual(quota.isExhausted, group.weekly)
+        let defaults = UserDefaults(suiteName: #function)!
+        defer { defaults.removePersistentDomain(forName: #function) }
+        let settings = AppSettings(defaults: defaults, hasExistingAccountStorage: false)
+        let model = PopoverViewModel()
+        model.multiAccount[.codex] = active
+        let sections = model.displaySections(for: .codex, density: .standard, settings: settings)
+        let groups = sections.compactMap { section -> PopoverAccountGroup? in
+            guard case .accountGroup(let group) = section.payload else { return nil }
+            return group
+        }
+        let blocked = try XCTUnwrap(groups.first { $0.row.quotaAvailability.accountRestriction != nil })
+        XCTAssertFalse(blocked.row.isRuntime)
+        XCTAssertTrue(blocked.sections.contains { $0.id == "quota-account-restriction" })
+        for (item, expected) in [("codexPrimary", 18.0), ("codexSecondary", 100.0)] {
+            let section = try XCTUnwrap(blocked.sections.first { $0.id == item })
+            guard case .usage(let usage) = section.payload else { return XCTFail("Expected a quota row") }
+            XCTAssertEqual(usage.percentage, expected)
+            let quota = try XCTUnwrap(usage.quota)
+            XCTAssertEqual(quota.isExhausted, item == "codexSecondary")
             XCTAssertTrue(quota.status.blockers.contains { $0.limitID == nil })
             XCTAssertTrue(quota.status.blockers.contains { $0.periodSeconds == UsageWindowLength.weekly })
-            for other in group.entries where other.id != blocked.id {
-                XCTAssertNil(group.quota(for: other))
-            }
         }
+        XCTAssertTrue(
+            groups.filter { $0.row.id != blocked.row.id }.allSatisfy {
+                !$0.sections.contains { $0.id == "quota-account-restriction" }
+            })
 
         let expired = comparison(at: reset)
         XCTAssertEqual(expired.rows.filter { $0.status == .stale }.count, 2)

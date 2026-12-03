@@ -225,10 +225,6 @@ final class PopoverViewModel: ObservableObject {
         scheduleAvailabilityRefresh(for: service)
     }
 
-    func openSettings() {
-        openSettings(for: selectedService)
-    }
-
     func openSettings(for service: PopoverService) {
         openSettings(for: service, section: .connection)
     }

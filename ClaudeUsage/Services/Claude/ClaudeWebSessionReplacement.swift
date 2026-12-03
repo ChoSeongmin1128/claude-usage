@@ -89,6 +89,7 @@ nonisolated extension UsageAccountPreferences {
             }
             updated.order = remap(updated.order)
             updated[service].selected = remap(updated[service].selected)
+            updated[service].displayOrder = remap(updated[service].displayOrder)
             if updated[service].pinnedTop == oldID { updated[service].pinnedTop = destination }
         }
         if keepVisible { updated.hidden.remove(destination); updated.archived.remove(destination) }

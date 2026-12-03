@@ -155,14 +155,10 @@ extension UsageAccountsController {
         let service = provider.service
         let visible = comparisonAccounts(for: service)
         let runtimeUsage = provider.runtimeUsage(from: runtime)
+        let runtimeOwner = runtime.service == service ? runtime.lastSuccessfulMetadata?.account : nil
         let labels = tableLabels(for: visible)
         let rows = visible.map { account -> PopoverAccountRowData in
-            let candidate = runtime.lastSuccessfulMetadata?.account
-            let isRuntime =
-                self.isRuntime(account)
-                && candidate.map {
-                    account.matches($0)
-                } == true
+            let isRuntime = self.isRuntime(account) && runtimeOwner.map(account.matches) == true
             let state = self.states[account.id] ?? UsageAccountState()
             let archived = self.isArchived(account)
             let status: UsageAccountState.Status
@@ -184,8 +180,22 @@ extension UsageAccountsController {
             if !isRuntime, status == .current {
                 row.comparisonExpiresAt = state.expirationDate(maxAge: Self.refreshInterval)
             }
-            if !archived, account.identity.mergeKey != nil {
+            if !archived, account.identity.mergeKey != nil,
+                status == .current || status == .stale
+            {
                 let payload = isRuntime ? runtime.displayPayload : cachedComparisonPayload(for: account)
+                row.displayPayload = payload
+                if service == .claude, case .claude(let usage) = payload {
+                    if isRuntime, let overage = runtime.claudeOverage {
+                        row.claudeOverage = overage
+                        row.claudeOverageUpdatedAt = runtime.claudeOverageUpdatedAt ?? row.fetchedAt
+                        row.claudeOverageIsStale = runtime.claudeOverageIsStale || status == .stale
+                    } else if let overage = usage.extraUsage {
+                        row.claudeOverage = overage
+                        row.claudeOverageUpdatedAt = row.fetchedAt
+                        row.claudeOverageIsStale = status == .stale
+                    }
+                }
                 let credits = resetCreditPresentation(
                     payload: payload, service: service, accountKey: account.id, fetchedAt: row.fetchedAt,
                     status: row.status)

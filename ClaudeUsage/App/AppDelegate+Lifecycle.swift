@@ -118,6 +118,17 @@ extension AppDelegate {
         claudeRefreshController.cancel()
     }
 
+    func applicationDidResignActive(_ notification: Notification) {
+        if PopoverOutsideClick.shouldDismissOnDeactivation(
+            isShown: popover?.isShown == true, isPinned: isPopoverPinned,
+            isPrimaryOrSecondaryMousePressed: NSEvent.pressedMouseButtons & 0b11 != 0,
+            pointerLocation: NSEvent.mouseLocation,
+            anchorScreenFrame: serviceStatusHover.anchorProvider()?.itemFrame)
+        {
+            closePopover()
+        }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         if AppDataResetRequest.pending == nil || !hasRepliedToTermination {
             finishRuntimeShutdown()
@@ -152,7 +163,7 @@ extension AppDelegate {
         if let monitor = eventMonitor {
             NSEvent.removeMonitor(monitor)
         }
-        stopGlobalClickMonitor()
+        stopPopoverClickMonitors()
         stopAdaptiveRefresh()
     }
 

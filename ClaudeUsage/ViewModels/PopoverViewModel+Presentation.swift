@@ -31,7 +31,7 @@ extension PopoverViewModel {
             }
         } else {
             rowCount = phase == .content
-                ? sections.reduce(0) { $0 + Self.rowCount(for: $1, density: density) }
+                ? sections.reduce(0) { $0 + $1.displayRowCount }
                 : 0
         }
         let spec = PopoverLayoutMetrics.layoutSpec(
@@ -55,11 +55,6 @@ extension PopoverViewModel {
             phase == .content && isDesignIntroductionPresented
             && settings.menuBarDesign == .classic
         return LayoutResult(spec: showsIntroduction ? spec.includingDesignIntroduction() : spec, sections: sections)
-    }
-
-    private static func rowCount(for section: PopoverDisplaySection, density: PopoverDensity) -> Int {
-        if density.isCompact, case .accountQuotaGroup(let group) = section.payload { return group.compactRowCount }
-        return section.displayRowCount
     }
 
     private func standardBodyHeight(
@@ -169,7 +164,7 @@ extension PopoverViewModel {
                 antigravityRuntimeSnapshot
                     .quotaPresentation
         else {
-            return catalogSections.reduce(0) { $0 + Self.rowCount(for: $1, density: .compact) }
+            return catalogSections.reduce(0) { $0 + $1.displayRowCount }
         }
         return presentation.compact.metrics.count
     }
@@ -267,31 +262,134 @@ extension PopoverViewModel {
         else {
             return []
         }
-        let visibleItems = settings.effectivePopoverItems(for: service, density: density).filter(\.visible)
-        let context = makeContext(for: service, density: density, settings: settings)
+        let items = settings.effectivePopoverItems(for: service, density: density).filter(\.visible)
+        if let comparison = multiAccount[service], !comparison.rows.isEmpty {
+            return Self.accountDisplaySections(
+                for: comparison, catalog: catalog, items: items, density: density, settings: settings)
+        }
 
-        var sections: [PopoverDisplaySection] = []
-        let multi = multiAccount[service]
-        if let restriction = context.quotaAvailability.accountRestriction,
-            multi == nil || multi?.rows.contains(where: \.isRuntime) == true
-        {
-            sections.append(
-                PopoverDisplaySection(
-                    id: "quota-account-restriction", kind: .status, importance: .primary,
-                    payload: .status(PopoverStatusSectionData(title: restriction, error: nil, statusText: "한도 도달"))))
+        let context = makeContext(for: service, density: density, settings: settings)
+        let sections =
+            Self.restrictionSection(context.quotaAvailability)
+            + catalog.sections(from: items, context: context)
+        return density.isCompact ? sections.filter { $0.importance == .primary } : sections
+    }
+
+    static func accountDisplaySections(
+        for comparison: MultiAccountPresentation, catalog: any UsageItemCatalog,
+        items: [PopoverItemConfig], density: PopoverDensity, settings: AppSettings
+    ) -> [PopoverDisplaySection] {
+        let hasKnownCredits = comparison.rows.contains { $0.resetCreditSummary != nil }
+        let groups = comparison.titledRows.map { row, title in
+            let sections = accountSections(
+                for: row, catalog: catalog, items: items, density: density, settings: settings,
+                hasKnownCredits: hasKnownCredits)
+            return PopoverAccountGroup(row: row, title: title, sections: sections)
         }
-        for item in visibleItems {
-            let original = catalog.expandedSections(for: item.id, context: context)
-            let effective =
-                multi?.sections(
-                    for: item.id, runtimeSections: original,
-                    timeStyle: service == .codex ? settings.codexTimeFormat : settings.timeFormat) ?? original
-            sections.append(contentsOf: effective)
+        guard groups.contains(where: { !$0.sections.isEmpty }) else { return [] }
+        return groups.filter { !$0.sections.isEmpty || $0.row.status != .current }.map {
+            PopoverDisplaySection(
+                id: $0.row.id, kind: .accountGroup, importance: .primary, payload: .accountGroup($0))
         }
-        if density == .compact {
-            sections = sections.filter { $0.importance == .primary }
+    }
+
+    static func comparisonDisplayItemIDs(
+        for comparison: MultiAccountPresentation, density: PopoverDensity, settings: AppSettings
+    ) -> Set<String> {
+        guard let catalog = UsageItemCatalogRegistry.catalog(for: comparison.service) else { return [] }
+        return Set(
+            catalog.defaultItems.filter { item in
+                comparison.rows.contains { row in
+                    accountSections(
+                        for: row, catalog: catalog, items: [item], density: density, settings: settings,
+                        hasKnownCredits: row.resetCreditSummary != nil
+                    ).contains { $0.kind != .status }
+                }
+            }.map(\.id))
+    }
+
+    private static func accountSections(
+        for row: PopoverAccountRowData, catalog: any UsageItemCatalog, items: [PopoverItemConfig],
+        density: PopoverDensity, settings: AppSettings, hasKnownCredits: Bool
+    ) -> [PopoverDisplaySection] {
+        let claude: ClaudeUsageResponse?
+        let codex: CodexUsageResponse?
+        switch row.displayPayload {
+        case .claude(let usage): (claude, codex) = (usage, nil)
+        case .codex(let usage): (claude, codex) = (nil, usage)
+        case nil: (claude, codex) = (nil, nil)
         }
-        return sections
+        let context = UsageItemContext(
+            density: density, settings: settings,
+            claudeUsage: claude, claudeOverage: row.claudeOverage,
+            codexUsage: codex, codexError: nil,
+            claudeOverageUpdatedAt: row.claudeOverageUpdatedAt, claudeOverageIsStale: row.claudeOverageIsStale,
+            resetCreditNewness: [row.service: row.resetCreditIsNew],
+            resetCreditReceipts: row.resetCreditReceipt.map { [row.service: $0] } ?? [:],
+            quotaAvailability: row.quotaAvailability)
+        let sections =
+            restrictionSection(context.quotaAvailability)
+            + items.flatMap { item -> [PopoverDisplaySection] in
+                switch (row.service, item.id) {
+                case (.claude, "claudeResetCredits"), (.codex, "codexResetCredits"):
+                    guard hasKnownCredits else { return [] }
+                    let section =
+                        context.resetCreditsSection(id: item.id, service: row.service, summary: row.resetCreditSummary)
+                        ?? unavailableSection(id: item.id, title: "초기화권")
+                    return [section]
+                case (.claude, "currentSession"), (.claude, "weeklyLimit"),
+                    (.codex, "codexPrimary"), (.codex, "codexSecondary"):
+                    if row.displayPayload == nil {
+                        let weekly = item.id == "weeklyLimit" || item.id == "codexSecondary"
+                        return fallbackQuota(for: row, id: item.id, weekly: weekly, context: context)
+                    }
+                default:
+                    break
+                }
+                let sections = catalog.expandedSections(for: item.id, context: context)
+                // All comparison rows have their own status in the account title.
+                return sections.filter { $0.kind != .status }
+            }
+        return density.isCompact ? sections.filter { $0.importance == .primary } : sections
+    }
+
+    private static func fallbackQuota(
+        for row: PopoverAccountRowData, id: String, weekly: Bool, context: UsageItemContext
+    ) -> [PopoverDisplaySection] {
+        let expected = weekly ? UsageWindowLength.weekly : UsageWindowLength.fiveHour
+        let fallback = weekly ? "주간" : "5시간"
+        guard let window = weekly ? row.usage?.weekly : row.usage?.fiveHour else {
+            return row.usage == nil ? [unavailableSection(id: id, title: fallback + " 한도")] : []
+        }
+        let length = window.lengthSeconds ?? expected
+        let label = length == expected ? fallback : UsageLimitCatalog.periodTitle(length)
+        let timeStyle = row.service == .codex ? context.settings.codexTimeFormat : context.settings.timeFormat
+        let pace = UsagePaceWindow(resetAt: window.resetsAt, lengthSeconds: length)
+        return [
+            .init(
+                id: id, kind: .usage, importance: .primary,
+                payload: .usage(
+                    .init(
+                        title: label + " 한도", compactLabel: label, percentage: window.usedPercent,
+                        resetAt: window.resetsAt.map { ISO8601DateFormatter().string(from: $0) },
+                        isWeekly: weekly, timeFormatStyle: timeStyle, basis: row.basis, pace: pace,
+                        quota: row.quota(weekly: weekly))))
+        ]
+    }
+
+    private static func unavailableSection(id: String, title: String) -> PopoverDisplaySection {
+        .init(
+            id: id, kind: .status, importance: .primary,
+            payload: .status(.init(title: title, error: nil, statusText: "미확인")))
+    }
+
+    private static func restrictionSection(_ availability: QuotaAvailability) -> [PopoverDisplaySection] {
+        guard let restriction = availability.accountRestriction else { return [] }
+        return [
+            .init(
+                id: "quota-account-restriction", kind: .status, importance: .primary,
+                payload: .status(.init(title: restriction, error: nil, statusText: "한도 도달")))
+        ]
     }
 
     // MARK: - Context 조립

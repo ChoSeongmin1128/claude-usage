@@ -382,6 +382,7 @@ extension AppDelegate {
         serviceStatusHover.hide()
         // VoiceOver can invoke the primary action without a mouse event.
         if NSApp.currentEvent?.type == .rightMouseUp {
+            if popover?.isShown == true, !isPopoverPinned { closePopover() }
             showUnifiedContextMenu()
         } else {
             toggleUnifiedPopover()

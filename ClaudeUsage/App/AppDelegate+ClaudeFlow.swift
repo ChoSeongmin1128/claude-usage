@@ -152,6 +152,14 @@ extension AppDelegate {
             codexLastUsage: { [weak self] in
                 self?.currentCodexUsage
             },
+            accountComparison: { [weak self] service in
+                guard let self, self.usageAccountsController.isMultiAccount(service),
+                    let provider = self.usageAccountsController.provider(for: service)
+                else { return nil }
+                return self.usageAccountsController.comparisonPresentation(
+                    provider: provider, runtime: self.runtimeProviderSnapshot(for: service),
+                    basis: AppSettings.shared.usageValueBasis(for: service))
+            },
             codexLastError: { [weak self] in
                 self?.runtimeProviderState(for: .codex).error
             },
@@ -199,6 +207,7 @@ extension AppDelegate {
     }
 
     func showSettingsWindow(settingsPanelRawValue: String? = nil, section: SettingsSection? = nil) {
+        if popover?.isShown == true, !isPopoverPinned { closePopover() }
         let settings = AppSettings.shared
         if settingsPanelRawValue == nil && settings.welcomeState == .pending {
             settings.settingsLastTab = SettingsProviderPanel.welcome.rawValue

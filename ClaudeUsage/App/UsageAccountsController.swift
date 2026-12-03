@@ -179,9 +179,71 @@ final class UsageAccountsController: ObservableObject {
         orderedAccounts(for: service).filter { !preferences.hidden.contains($0.id) }
     }
 
-    /// A menu bar selection does not move the row under the pointer.
+    /// 설정과 팝오버는 메뉴바 계정과 관계없이 같은 순서를 쓴다.
+    func displayAccounts(for service: PopoverService) -> [UsageAccount] {
+        preferences.displayOrdered(accounts[service] ?? [], service: service)
+    }
+
     func comparisonAccounts(for service: PopoverService) -> [UsageAccount] {
-        preferences.ordered(accounts[service] ?? [], service: service).filter { !isHidden($0) }
+        displayAccounts(for: service).filter { !isHidden($0) }
+    }
+
+    func canMoveAccount(_ account: UsageAccount, by offset: Int) -> Bool {
+        adjacentAccount(to: account, by: offset, in: displayAccounts(for: account.service)) != nil
+    }
+
+    func moveAccount(_ account: UsageAccount, by offset: Int) {
+        guard let adjacent = adjacentAccount(to: account, by: offset, in: displayAccounts(for: account.service))
+        else { return }
+        moveAccount(id: account.id, in: account.service, relativeTo: adjacent.id, after: offset == 1)
+    }
+
+    func canMoveAccount(id: String, in service: PopoverService, relativeTo targetID: String?, after: Bool = false)
+        -> Bool
+    {
+        movedDisplayOrder(id: id, in: service, relativeTo: targetID, after: after) != nil
+    }
+
+    /// 대상 ID가 없으면 발견된 계정 중 맨 끝으로 옮긴다.
+    @discardableResult
+    func moveAccount(id: String, in service: PopoverService, relativeTo targetID: String?, after: Bool = false) -> Bool
+    {
+        guard let ids = movedDisplayOrder(id: id, in: service, relativeTo: targetID, after: after),
+            changeUserPreferences({ $0[service].displayOrder = ids })
+        else { return false }
+        onChange?()
+        return true
+    }
+
+    private func movedDisplayOrder(id: String, in service: PopoverService, relativeTo targetID: String?, after: Bool)
+        -> [String]?
+    {
+        let current = displayAccounts(for: service).map(\.id)
+        guard let source = current.firstIndex(of: id) else { return nil }
+        var moved = current
+        moved.remove(at: source)
+        if let targetID {
+            guard let target = moved.firstIndex(of: targetID) else { return nil }
+            moved.insert(id, at: after ? target + 1 : target)
+        } else {
+            moved.append(id)
+        }
+        guard moved != current else { return nil }
+
+        // Keep recorded positions for accounts that discovery could not find.
+        let discovered = Set(current)
+        var seen = Set<String>()
+        var reordered = moved.makeIterator()
+        return (preferences[service].displayOrder + current)
+            .filter { seen.insert($0).inserted }
+            .map { discovered.contains($0) ? (reordered.next() ?? $0) : $0 }
+    }
+
+    private func adjacentAccount(to account: UsageAccount, by offset: Int, in rows: [UsageAccount]) -> UsageAccount? {
+        guard offset == -1 || offset == 1, let index = rows.firstIndex(where: { $0.id == account.id }),
+            rows.indices.contains(index + offset)
+        else { return nil }
+        return rows[index + offset]
     }
 
     var codexMenuBarTarget: CodexMenuBarTarget {
@@ -227,15 +289,17 @@ final class UsageAccountsController: ObservableObject {
         now: Date = Date(), payload: RuntimeProviderPayload? = nil, metadata: RuntimeProviderFetchMetadata? = nil,
         credentialRevision: String? = nil
     ) {
-        guard account.identity.mergeKey != nil,
+        guard account.identity.mergeKey != nil, metadata == nil || metadata?.account == account,
             let row = accounts[service]?.first(where: { $0.matches(account) })
         else { return }
-        // Store only quota for the verified owner. No credential or folder-based identity is cached.
+        // Keep quota and its display payload together for the verified owner.
         states[row.id] = UsageAccountState(usage: usage, fetchedAt: now, attemptedAt: now)
         if let payload {
             displayObservations[row.id] = DisplayObservation(
                 payload: payload, metadata: metadata ?? .init(account: account), fetchedAt: now,
                 credentialRevision: credentialRevision)
+        } else {
+            displayObservations[row.id] = nil
         }
     }
 
@@ -266,7 +330,8 @@ final class UsageAccountsController: ObservableObject {
     }
 
     func cachedComparisonPayload(for account: UsageAccount) -> RuntimeProviderPayload? {
-        guard !isRuntime(account), !isArchived(account),
+        // The selected row can still display its own comparison observation while the runtime catches up.
+        guard !isArchived(account),
             let observation = displayObservations[account.id], let owner = observation.metadata.account,
             owner.identity.mergeKey != nil, account.matches(owner),
             let state = states[account.id], state.issue == nil, state.fetchedAt == observation.fetchedAt
@@ -453,14 +518,6 @@ final class UsageAccountsController: ObservableObject {
     func setMultiAccountEnabled(_ enabled: Bool, for service: PopoverService) {
         guard changeUserPreferences({ $0[service].isMultiAccountEnabled = enabled }) else { return }
         if enabled { refreshIfNeeded(force: true) }
-        onChange?()
-    }
-
-    func isPinned(_ account: UsageAccount) -> Bool { preferences[account.service].pinnedTop == account.id }
-
-    func togglePinned(_ account: UsageAccount) {
-        let pin = isPinned(account) ? nil : account.id
-        guard changeUserPreferences({ $0[account.service].pinnedTop = pin }) else { return }
         onChange?()
     }
 

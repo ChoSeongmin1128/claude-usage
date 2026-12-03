@@ -29,12 +29,11 @@ enum PopoverDisplaySectionKind: Equatable {
     case overage
     case account
     case status
-    case accountQuotaGroup
-    case accountResetCredits
+    case accountGroup
 }
 
 /// 여러 계정 화면의 한 계정 줄. 숫자는 게이지에만, 줄에는 상태와 시간만 쓴다.
-struct PopoverAccountRowData: Identifiable, Equatable {
+struct PopoverAccountRowData: Identifiable {
     let id: String
     let service: PopoverService
     let name: String
@@ -49,6 +48,10 @@ struct PopoverAccountRowData: Identifiable, Equatable {
     var resetCreditIsNew = false
     var resetCreditReceipt: ResetCreditSeenReceipt?
     var comparisonExpiresAt: Date?
+    var displayPayload: RuntimeProviderPayload?
+    var claudeOverage: OverageSpendLimitResponse?
+    var claudeOverageUpdatedAt: Date?
+    var claudeOverageIsStale = false
     var quotaAvailability: QuotaAvailability = .empty
     var codexSessionSlot: String?
     var codexWeeklySlot: String?
@@ -66,108 +69,29 @@ struct PopoverAccountRowData: Identifiable, Equatable {
     }
 }
 
-/// 여러 계정을 켜고 계정이 2개 이상일 때 팝오버에 넘기는 계정 목록
-struct MultiAccountPresentation: Equatable {
+/// 여러 계정을 켜고 계정이 2개 이상일 때 팝오버에 넘기는 계정 목록.
+struct MultiAccountPresentation {
     let service: PopoverService
     let rows: [PopoverAccountRowData]
 
-    func sections(
-        for itemID: String, runtimeSections: [PopoverDisplaySection], timeStyle: TimeFormatStyle
-    ) -> [PopoverDisplaySection] {
-        let weekly: Bool
-        switch (service, itemID) {
-        case (.claude, "currentSession"), (.codex, "codexPrimary"): weekly = false
-        case (.claude, "weeklyLimit"), (.codex, "codexSecondary"): weekly = true
-        case (.claude, "claudeResetCredits"), (.codex, "codexResetCredits"):
-            return resetCreditSections(for: itemID)
-        default: return rows.contains(where: \.isRuntime) ? runtimeSections : []
-        }
-        let runtimeMetric = runtimeSections.compactMap { section -> PopoverUsageSectionData? in
-            if case .usage(let metric) = section.payload { return metric }
-            return nil
-        }.first
-        let entries = labeledRows.map { row, label in
-            AccountQuotaGroup.Entry(
-                row: row, label: label, window: weekly ? row.usage?.weekly : row.usage?.fiveHour)
-        }
-        guard entries.contains(where: { $0.window != nil || $0.row.usage == nil }) else { return [] }
-        let group = AccountQuotaGroup(
-            service: service, weekly: weekly, entries: entries, timeStyle: timeStyle, runtimeMetric: runtimeMetric)
-        return [.init(id: itemID, kind: .accountQuotaGroup, importance: .primary, payload: .accountQuotaGroup(group))]
-    }
-
-    private var labeledRows: [(PopoverAccountRowData, String)] {
+    var titledRows: [(row: PopoverAccountRowData, title: String)] {
         let names = Dictionary(grouping: rows, by: { $0.scopeName ?? $0.name })
         return rows.map { row in
-            let name = row.scopeName ?? row.name
-            if (names[name]?.count ?? 0) > 1, let email = row.email {
-                return (row, name + " / " + email)
+            let title = row.scopeName ?? row.name
+            if (names[title]?.count ?? 0) > 1, let email = row.email {
+                return (row, title + " / " + email)
             }
-            return (row, name)
+            return (row, title)
         }
-    }
-
-    private func resetCreditSections(for itemID: String) -> [PopoverDisplaySection] {
-        guard rows.contains(where: { $0.resetCreditSummary != nil }) else { return [] }
-        let entries = labeledRows.map { row, label in
-            let credits = row.resetCreditSummary.map {
-                PopoverResetCreditsSectionData(
-                    summary: $0, isNew: row.resetCreditIsNew, receipt: row.resetCreditReceipt,
-                    availability: row.quotaAvailability)
-            }
-            return AccountResetCreditGroup.Entry(row: row, label: label, credits: credits)
-        }
-        return [
-            .init(
-                id: itemID, kind: .accountResetCredits, importance: .primary,
-                payload: .accountResetCredits(AccountResetCreditGroup(entries: entries)))
-        ]
     }
 }
 
-struct AccountQuotaGroup {
-    struct Entry: Identifiable {
-        let row: PopoverAccountRowData
-        let label: String
-        let window: UsageAccountUsage.Window?
-        var id: String { row.id }
-    }
-    let service: PopoverService
-    let weekly: Bool
-    let entries: [Entry]
-    let timeStyle: TimeFormatStyle
-    let runtimeMetric: PopoverUsageSectionData?
+struct PopoverAccountGroup {
+    let row: PopoverAccountRowData
+    let title: String
+    let sections: [PopoverDisplaySection]
 
-    var compactRowCount: Int {
-        1
-            + entries.reduce(0) { rows, entry in
-                rows + (entry.window != nil && entry.row.status != .current ? 2 : 1)
-            }
-    }
-
-    func quota(for entry: Entry) -> QuotaAvailability.Row? {
-        entry.row.isRuntime ? runtimeMetric?.quota : entry.row.quota(weekly: weekly)
-    }
-
-    var expectedSeconds: Int { weekly ? UsageWindowLength.weekly : UsageWindowLength.fiveHour }
-    var periods: Set<Int> { Set(entries.compactMap { $0.window.map { $0.lengthSeconds ?? expectedSeconds } }) }
-    var title: String {
-        if periods.count > 1 { return weekly ? "장기 한도" : "세션 한도" }
-        return UsageLimitCatalog.periodTitle(periods.first ?? expectedSeconds) + " 한도"
-    }
-}
-
-struct AccountResetCreditGroup {
-    struct Entry: Identifiable {
-        let row: PopoverAccountRowData
-        let label: String
-        let credits: PopoverResetCreditsSectionData?
-        var id: String { row.id }
-        var creditRowCount: Int { credits?.rows.count ?? 0 }
-    }
-
-    let entries: [Entry]
-    var displayRowCount: Int { 1 + entries.reduce(0) { $0 + 1 + $1.creditRowCount } }
+    var displayRowCount: Int { 1 + sections.reduce(0) { $0 + $1.displayRowCount } }
 }
 
 struct PopoverUsageSectionData {
@@ -246,14 +170,12 @@ enum PopoverDisplayPayload {
     case overage(PopoverOverageSectionData)
     case account(PopoverAccountSectionData)
     case status(PopoverStatusSectionData)
-    case accountQuotaGroup(AccountQuotaGroup)
-    case accountResetCredits(AccountResetCreditGroup)
+    case accountGroup(PopoverAccountGroup)
 }
 
 struct PopoverDisplaySection: Identifiable {
     var displayRowCount: Int {
-        if case .accountQuotaGroup(let group) = payload { return 1 + group.entries.count }
-        if case .accountResetCredits(let group) = payload { return group.displayRowCount }
+        if case .accountGroup(let group) = payload { return group.displayRowCount }
         if case .resetCredits(let data) = payload { return data.rows.count }
         return 1
     }

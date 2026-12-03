@@ -7,7 +7,8 @@ enum CatalogDisplayAdapter {
         surface: ProviderDisplaySurface,
         settings: AppSettings,
         unavailableItemIDs: Set<String> = [],
-        codexUsage: CodexUsageResponse? = nil
+        codexUsage: CodexUsageResponse? = nil,
+        comparisonItemIDs: Set<String>? = nil
     ) -> ProviderDisplayEditorModel? {
         guard UsageItemCatalogRegistry.catalog(
             for: service
@@ -17,9 +18,14 @@ enum CatalogDisplayAdapter {
 
         let storedItems = settings.displayItems(for: service, surface: surface)
 
-        let items =
-            service == .codex
-            ? CodexItemCatalog().settingsItems(from: storedItems, usage: codexUsage) : storedItems
+        let items: [PopoverItemConfig]
+        if service != .codex {
+            items = storedItems
+        } else if surface != .hover, let comparisonItemIDs {
+            items = storedItems.filter { comparisonItemIDs.contains($0.id) }
+        } else {
+            items = CodexItemCatalog().settingsItems(from: storedItems, usage: codexUsage)
+        }
 
         return ProviderDisplayEditorModel(
             surface: surface,
@@ -30,7 +36,8 @@ enum CatalogDisplayAdapter {
                     groupTitle: nil,
                     isVisible: item.visible,
                     isAvailable:
-                        service == .codex || !unavailableItemIDs.contains(item.id)
+                    (surface != .hover ? comparisonItemIDs : nil)?.contains(item.id)
+                        ?? (service == .codex || !unavailableItemIDs.contains(item.id))
                 )
             },
             showsGroupHeadings: false,

@@ -207,6 +207,7 @@ nonisolated struct UsageAccountPreferences: Codable, Equatable, Sendable {
         /// 골라 보기에서 고른 계정
         var selected: [String] = []
         var pinnedTop: String?
+        var displayOrder: [String] = []
         /// 선택한 Codex 계정의 사용자/워크스페이스 ID. nil이면 기본 로그인을 따른다.
         var menuBarAccountID: String?
         /// 사용자가 추가한 CLI 폴더
@@ -226,6 +227,7 @@ nonisolated struct UsageAccountPreferences: Codable, Equatable, Sendable {
             selected = container.value(.selected, default: defaults.selected)
             menuBarAccountID = container.value(.menuBarAccountID, default: defaults.menuBarAccountID)
             pinnedTop = container.value(.pinnedTop, default: defaults.pinnedTop)
+            displayOrder = container.value(.displayOrder, default: defaults.displayOrder)
             directories = container.value(.directories, default: defaults.directories)
             expectedDefault = container.value(.expectedDefault, default: defaults.expectedDefault)
             isMenuBarAccountChosen = container.value(.isMenuBarAccountChosen, default: defaults.isMenuBarAccountChosen)
@@ -268,6 +270,7 @@ nonisolated struct UsageAccountPreferences: Codable, Equatable, Sendable {
             _ = persistence.read([String].self, at: base + ["selected"], fallback: [])
             _ = persistence.read(String?.self, at: base + ["menuBarAccountID"], fallback: nil)
             _ = persistence.read(String?.self, at: base + ["pinnedTop"], fallback: nil)
+            _ = persistence.read([String].self, at: base + ["displayOrder"], fallback: [])
             _ = persistence.read([String].self, at: base + ["directories"], fallback: [])
             _ = persistence.read(UsageAccountIdentity?.self, at: base + ["expectedDefault"], fallback: nil)
             _ = persistence.read(Bool.self, at: base + ["isMenuBarAccountChosen"], fallback: false)
@@ -312,6 +315,7 @@ nonisolated struct UsageAccountPreferences: Codable, Equatable, Sendable {
             ]
             if let accountID = service.menuBarAccountID { value["menuBarAccountID"] = accountID }
             if let pin = service.pinnedTop { value["pinnedTop"] = pin }
+            if !service.displayOrder.isEmpty { value["displayOrder"] = service.displayOrder }
             if let expected = service.expectedDefault { value["expectedDefault"] = Self.identityJSON(expected) }
             entries[id] = value
         }
@@ -371,6 +375,14 @@ nonisolated struct UsageAccountPreferences: Codable, Equatable, Sendable {
             if (lhs.id == pinned) != (rhs.id == pinned) { return lhs.id == pinned }
             return (rank[lhs.id] ?? Int.max) < (rank[rhs.id] ?? Int.max)
         }
+    }
+
+    func displayOrdered(_ accounts: [UsageAccount], service: PopoverService) -> [UsageAccount] {
+        let fallback = ordered(accounts, service: service)
+        let order = self[service].displayOrder
+        guard !order.isEmpty else { return fallback }
+        let rank = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+        return fallback.sorted { (rank[$0.id] ?? Int.max) < (rank[$1.id] ?? Int.max) }
     }
 
     mutating func remember(_ accounts: [UsageAccount]) {

@@ -146,10 +146,8 @@ struct PopoverDisplaySectionView: View {
             AccountSectionView(account: account, density: density)
         case .status(let status):
             ProviderStatusSectionView(status: status, density: density)
-        case .accountQuotaGroup(let group):
-            AccountQuotaGroupView(group: group, density: density)
-        case .accountResetCredits(let group):
-            AccountResetCreditGroupView(group: group, density: density)
+        case .accountGroup(let group):
+            PopoverAccountGroupView(group: group, density: density)
         }
     }
 }
@@ -221,6 +219,7 @@ struct PopoverDisplayItemsListView: View {
     /// 프로바이더 응답은 정상인데 현재 표시할 데이터가 없는 항목 (설정 목록에 안내 표시)
     var unavailableItemIDs: Set<String> = []
     var codexUsage: CodexUsageResponse? = nil
+    var comparisonItemIDs: Set<String>? = nil
     private var items: [PopoverItemConfig] {
         settings.displayItems(for: service, surface: editingSurface)
     }
@@ -234,18 +233,20 @@ struct PopoverDisplayItemsListView: View {
                 settings: settings,
                 unavailableItemIDs:
                     unavailableItemIDs,
-                codexUsage: codexUsage
+                codexUsage: codexUsage,
+                comparisonItemIDs: comparisonItemIDs
             )
         {
+            let projectedIDs = model.items.map(\.id)
             DisplayItemList(
                 model: model,
                 onToggleVisibility: {
                     toggleVisibility(id: $0)
                 },
                 onMoveByOffset: {
-                    moveItem(id: $0, offset: $1)
+                    moveItem(id: $0, offset: $1, projectedIDs: projectedIDs)
                 },
-                onMoveToItem: moveItem
+                onMoveToItem: { moveItem(sourceID: $0, targetID: $1, projectedIDs: projectedIDs) }
             )
         }
         if let saveError { Text(saveError).font(AppDesign.Typography.caption).foregroundStyle(.red) }
@@ -260,19 +261,12 @@ struct PopoverDisplayItemsListView: View {
         }
     }
 
-    private var projectedIDs: [String] {
-        let projected =
-            service == .codex
-            ? CodexItemCatalog().settingsItems(from: items, usage: codexUsage) : items
-        return projected.map(\.id)
-    }
-
-    private func moveItem(id: String, offset: Int) {
+    private func moveItem(id: String, offset: Int, projectedIDs: [String]) {
         let updated = CatalogDisplayAdapter.moveItems(items, sourceID: id, offset: offset, projectedIDs: projectedIDs)
         applyReorderedItems(updated)
     }
 
-    private func moveItem(sourceID: String, targetID: String) {
+    private func moveItem(sourceID: String, targetID: String, projectedIDs: [String]) {
         let updated = CatalogDisplayAdapter.moveItems(
             items, sourceID: sourceID, targetID: targetID, projectedIDs: projectedIDs)
         applyReorderedItems(updated)
@@ -331,7 +325,7 @@ struct ProviderStatusRow: View {
     private var statusColor: Color { status.compactStatusColor }
 }
 
-private extension PopoverStatusSectionData {
+extension PopoverStatusSectionData {
     /// 상태 행의 짧은 문구와 색. 오류가 있으면 오류를, 없으면 상태 문구를 쓴다.
     var compactStatusText: String { error?.compactStatusText ?? statusText ?? "데이터 없음" }
     var compactStatusColor: Color { error?.compactStatusColor ?? (statusText == nil ? .secondary : .orange) }

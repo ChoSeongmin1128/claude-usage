@@ -260,6 +260,7 @@ extension SettingsView {
                 claudeOverage: provider == .claude ? claudeLastOverage?() : nil,
 
                 codexUsage: provider == .codex ? codexLastUsage?() : nil,
+                accountComparison: accountComparison?(service),
                 codexError: provider == .codex ? codexLastError?() : nil
             )
         }
@@ -302,6 +303,7 @@ private struct ProviderPopoverDisplaySection: View {
     let claudeUsage: ClaudeUsageResponse?
     let claudeOverage: OverageSpendLimitResponse?
     let codexUsage: CodexUsageResponse?
+    let accountComparison: MultiAccountPresentation?
     let codexError: APIError?
     @State private var selectedMode: PopoverDisplayEditorMode = .standard
 
@@ -318,6 +320,7 @@ private struct ProviderPopoverDisplaySection: View {
                 claudeOverage: claudeOverage,
 
                 codexUsage: codexUsage,
+                accountComparison: accountComparison,
                 codexError: codexError
             )
         } controls: {
@@ -326,7 +329,8 @@ private struct ProviderPopoverDisplaySection: View {
                 service: service,
                 surface: selectedMode,
                 unavailableItemIDs: unavailableItemIDs,
-                codexUsage: codexUsage
+                codexUsage: codexUsage,
+                comparisonItemIDs: comparisonItemIDs
             )
             .frame(maxWidth: 420, alignment: .leading)
 
@@ -334,6 +338,12 @@ private struct ProviderPopoverDisplaySection: View {
                 .font(AppDesign.Typography.caption)
                 .foregroundStyle(AppDesign.Text.secondary)
         }
+    }
+
+    private var comparisonItemIDs: Set<String>? {
+        guard selectedMode != .hover, let accountComparison else { return nil }
+        return PopoverViewModel.comparisonDisplayItemIDs(
+            for: accountComparison, density: selectedMode.isCompact ? .compact : .standard, settings: settings)
     }
 
     /// 응답은 정상인데 표시할 데이터가 없는 항목 ID. 목록에 "데이터 없음"을 붙인다(예: 주간 전용 Codex 플랜의 5시간 한도).
@@ -358,13 +368,14 @@ private struct ProviderPopoverDisplaySection: View {
     }
 }
 
-private struct ProviderPopoverPreviewView: View {
+struct ProviderPopoverPreviewView: View {
     @ObservedObject var settings: AppSettings
     let service: PopoverService
     let mode: PopoverDisplayEditorMode
     let claudeUsage: ClaudeUsageResponse?
     let claudeOverage: OverageSpendLimitResponse?
     let codexUsage: CodexUsageResponse?
+    let accountComparison: MultiAccountPresentation?
     let codexError: APIError?
 
     @ViewBuilder
@@ -447,6 +458,7 @@ private struct ProviderPopoverPreviewView: View {
 
     @ViewBuilder
     private var previewBody: some View {
+        let sections = self.sections
         if sections.isEmpty {
             StatusPanelView(
                 density: density,
@@ -460,6 +472,7 @@ private struct ProviderPopoverPreviewView: View {
                 action: nil
             )
         } else {
+            // The settings pane scrolls the entire preview with its editing controls.
             PopoverCatalogSectionList(sections: sections, density: density)
         }
     }
@@ -488,6 +501,11 @@ private struct ProviderPopoverPreviewView: View {
             return []
         }
         let items = settings.displayItems(for: service, surface: mode)
+        if let accountComparison {
+            return PopoverViewModel.accountDisplaySections(
+                for: accountComparison, catalog: catalog, items: items.filter(\.visible), density: density,
+                settings: settings)
+        }
         return catalog.sections(from: items, context: context)
     }
 

@@ -170,9 +170,6 @@ struct PopoverView: View {
                 isLoading: currentServiceLoading,
                 isEnabled: viewModel.canRefresh(service: selectedService)
             ) { viewModel.refresh() }
-            IconActionButton(symbol: "person.crop.circle", label: "\(selectedService.displayName) 계정 관리") {
-                viewModel.openSettings(for: selectedService)
-            }
             IconActionButton(
                 symbol: isCompact ? "rectangle.expand.vertical" : "rectangle.compress.vertical",
                 label: isCompact ? "일반 보기로 전환" : "간소화 보기로 전환"
@@ -493,18 +490,23 @@ struct PopoverView: View {
             sections: sections,
             onOpenDisplaySettings: openPopoverSettings
         )
+        .padding(.leading, layoutSpec.bodyInsets.leading)
+        .padding(
+            .trailing,
+            layoutSpec.scrollsBody
+                ? max(layoutSpec.bodyInsets.trailing, NSScroller.scrollerWidth(for: .regular, scrollerStyle: .overlay))
+                : layoutSpec.bodyInsets.trailing)
     }
 
     @ViewBuilder
     private func compactMainSection(layoutSpec: PopoverLayoutSpec, sections: [PopoverDisplaySection]) -> some View {
         PopoverStateContainer(layoutSpec: layoutSpec) {
             if layoutSpec.scrollsBody {
-                ScrollView(.vertical, showsIndicators: false) {
+                ScrollView(.vertical) {
                     bodyContent(layoutSpec: layoutSpec, sections: sections)
                         .frame(maxWidth: .infinity, alignment: .topLeading)
                 }
-                .scrollIndicators(.never)
-
+                .scrollIndicatorsFlash(onAppear: true)
             } else {
                 bodyContent(layoutSpec: layoutSpec, sections: sections)
             }
@@ -519,6 +521,7 @@ struct PopoverView: View {
             ScrollView(.vertical) {
                 standardMainSection(layoutSpec: layoutSpec, sections: sections)
             }
+            .scrollIndicatorsFlash(onAppear: true)
             .frame(
                 maxWidth: .infinity,
                 minHeight:

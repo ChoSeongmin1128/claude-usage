@@ -266,6 +266,10 @@ extension SettingsView {
                 profileMetadata = metadata
             }
         }
+            .onReceive((usageAccounts?.objectWillChange ?? ObservableObjectPublisher()).receive(on: RunLoop.main)) {
+                _ in
+                runtimeEnvironmentRefreshTick &+= 1
+            }
         .onReceive(NotificationCenter.default.publisher(for: .runtimeProviderStateUpdated).receive(on: RunLoop.main)) { notification in
             guard notification.object as? PopoverService != nil else { return }
             // Claude/Codex 미리보기도 AppDelegate의 최신 runtime payload closure를
