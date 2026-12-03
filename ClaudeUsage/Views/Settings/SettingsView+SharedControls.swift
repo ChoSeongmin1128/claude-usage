@@ -409,16 +409,19 @@ struct ProviderPopoverPreviewView: View {
 
     @ViewBuilder
     private var popoverFrame: some View {
+        let sections = self.sections
         VStack(alignment: .leading, spacing: 0) {
             previewHeader
                 .padding(.horizontal, previewEdgeInset)
                 .padding(.top, previewEdgeInset)
                 .frame(
                     height: mode.isCompact
-                        ? PopoverLayoutMetrics.compactHeaderHeight : PopoverLayoutMetrics.standardHeaderContainerHeight,
+                        ? PopoverLayoutMetrics.compactHeaderHeight
+                        : PopoverLayoutMetrics.standardHeaderHeight(
+                            hasAccountGroups: sections.contains { $0.kind == .accountGroup }),
                     alignment: .top)
 
-            previewBody
+            previewBody(sections: sections)
                 .padding(
                     mode.isCompact ? PopoverLayoutMetrics.compactBodyInsets : PopoverLayoutMetrics.standardBodyInsets)
 
@@ -463,8 +466,7 @@ struct ProviderPopoverPreviewView: View {
     }
 
     @ViewBuilder
-    private var previewBody: some View {
-        let sections = self.sections
+    private func previewBody(sections: [PopoverDisplaySection]) -> some View {
         if sections.isEmpty {
             StatusPanelView(
                 density: density,

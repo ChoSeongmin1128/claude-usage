@@ -877,6 +877,41 @@ private func makePopoverItems(_ items: (String, Bool)...) -> [PopoverItemConfig]
 
 @MainActor
 extension PopoverViewLayoutTests {
+    func testStandardAccountGroupsOnlyRemoveTheStatusRailFromPopoverHeight() throws {
+        let suite = "AccountGroupHeader.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = AppSettings(defaults: defaults)
+        settings.popoverCompact = false
+        let viewModel = PopoverViewModel()
+        let rows = (0..<2).map { index in
+            PopoverAccountRowData(
+                id: "account-\(index)", service: .claude, name: "Organization \(index)", status: .current,
+                usage: .init(fiveHour: .init(usedPercent: 25, resetsAt: nil)), fetchedAt: nil,
+                isRuntime: index == 0, basis: .remaining, menuBarSelection: index == 0 ? .selected : .available)
+        }
+        viewModel.multiAccount[.claude] = MultiAccountPresentation(service: .claude, rows: rows)
+        let layout = viewModel.layoutWithSections(for: .claude, settings: settings)
+        let spec = layout.spec
+        let withStatusRail = PopoverLayoutMetrics.layoutSpec(
+            density: .standard, phase: .content, sections: [], rowCount: 1,
+            preferredStandardBodyHeight: spec.bodyContentHeight)
+
+        XCTAssertEqual(layout.sections.map(\.kind), [.accountGroup, .accountGroup])
+        XCTAssertFalse(spec.showsStandardStatusRail)
+        XCTAssertTrue(withStatusRail.showsStandardStatusRail)
+        XCTAssertEqual(withStatusRail.headerHeight - spec.headerHeight, 12)
+        XCTAssertEqual(withStatusRail.size.height - spec.size.height, 12)
+        XCTAssertEqual(spec.bodyRegionHeight, withStatusRail.bodyRegionHeight)
+        XCTAssertEqual(spec.scrollsBody, withStatusRail.scrollsBody)
+        XCTAssertEqual(spec.fittingViewport(spec.size).headerHeight, spec.headerHeight)
+        XCTAssertEqual(spec.includingDesignIntroduction().headerHeight, spec.headerHeight)
+
+        settings.popoverCompact = true
+        let compact = viewModel.layoutSpec(for: .claude, settings: settings)
+        XCTAssertEqual(compact.headerHeight, PopoverLayoutMetrics.compactHeaderHeight)
+    }
+
     func testMenuBarAccountNamesStayVisibleWithoutMatchingUsageItems() throws {
         let suiteName = "AccountSelection.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))

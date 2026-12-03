@@ -226,6 +226,7 @@ struct PopoverLayoutSpec: Equatable {
     let sectionSpacing: CGFloat
     var compactIdentityHeight: CGFloat = 0
     var designIntroductionHeight: CGFloat = 0
+    var hasAccountGroups = false
 
     var isCompact: Bool {
         density.isCompact
