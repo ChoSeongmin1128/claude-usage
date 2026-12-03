@@ -4,6 +4,7 @@ import SwiftUI
 struct PopoverCatalogSectionList: View {
     let sections: [PopoverDisplaySection]
     let density: PopoverDensity
+    var onSelectMenuBarAccount: ((String, PopoverService) -> Void)? = nil
 
     var body: some View {
         let showsDividers = !density.isCompact || sections.first?.kind == .accountGroup
@@ -14,7 +15,9 @@ struct PopoverCatalogSectionList: View {
                         .frame(height: PopoverLayoutMetrics.dividerHeight)
                         .padding(.vertical, AppDesign.Space.row)
                 }
-                PopoverDisplaySectionView(section: section, density: density)
+                PopoverDisplaySectionView(
+                    section: section, density: density, onSelectMenuBarAccount: onSelectMenuBarAccount
+                )
             }
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)

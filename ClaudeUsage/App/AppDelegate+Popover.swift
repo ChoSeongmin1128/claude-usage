@@ -9,6 +9,9 @@ extension AppDelegate {
             self.popoverViewModel.multiAccount = self.multiAccountPresentations()
             self.refreshVisiblePopoverSizeForCurrentState()
         }
+        popoverViewModel.onSelectMenuBarAccount = { [weak self] id, service in
+            self?.usageAccountsController.selectMenuBarAccount(id, for: service)
+        }
         popoverViewModel.onResetCreditVisible = { [weak self] receipt in self?.recordVisibleResetCredits(receipt) }
         popoverCoordinator.configure(
             initialService: resolvedPopoverService(),

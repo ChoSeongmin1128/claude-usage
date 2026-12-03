@@ -89,6 +89,7 @@ final class PopoverViewModel: ObservableObject {
 
     @Published var resetCreditReceipts: [PopoverService: ResetCreditSeenReceipt] = [:]
     @Published var resetCreditNewness: [PopoverService: Bool] = [:]
+    var onSelectMenuBarAccount: ((String, PopoverService) -> Void)?
     var onResetCreditVisible: ((ResetCreditVisibility.SeenRow) -> Void)?
 
     var onRefreshService: ((PopoverService) -> Void)?

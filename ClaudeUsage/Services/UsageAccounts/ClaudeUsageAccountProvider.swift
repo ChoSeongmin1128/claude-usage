@@ -448,6 +448,12 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
             store.activateTrackedOrganization(
                 String(target[target.index(after: separator)...]), for: String(target[..<separator]))
         } else {
+            if target == ClaudeAccountStore.claudeCodeExternalAccountID,
+                !store.accounts().contains(where: { $0.id == target })
+            {
+                guard store.canUseAccountID(target) else { return }
+                store.upsertClaudeCodeExternalAccount(setActiveIfMissing: false)
+            }
             store.setActiveAccountID(target)
         }
     }

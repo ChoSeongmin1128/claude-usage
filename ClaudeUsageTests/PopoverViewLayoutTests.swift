@@ -874,6 +874,30 @@ private func makePopoverItems(_ items: (String, Bool)...) -> [PopoverItemConfig]
 
 @MainActor
 extension PopoverViewLayoutTests {
+    func testMenuBarAccountNamesStayVisibleWithoutMatchingUsageItems() throws {
+        let suiteName = "AccountSelection.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = AppSettings(defaults: defaults)
+        let catalog = try XCTUnwrap(UsageItemCatalogRegistry.catalog(for: .claude))
+        let rows = (0..<4).map { index in
+            PopoverAccountRowData(
+                id: "account-\(index)", service: .claude, name: "Account \(index)", status: .current,
+                usage: .init(fiveHour: .init(usedPercent: 25, resetsAt: nil)),
+                fetchedAt: Date(), isRuntime: index == 0, basis: .remaining,
+                menuBarSelection: index == 0 ? .selected : .available)
+        }
+        let comparison = MultiAccountPresentation(service: .claude, rows: rows)
+
+        for density in [PopoverDensity.standard, .compact] {
+            let sections = PopoverViewModel.accountDisplaySections(
+                for: comparison, catalog: catalog, items: makePopoverItems(("weeklyLimit", true)),
+                density: density, settings: settings)
+            XCTAssertEqual(sections.map(\.id), rows.map(\.id))
+            XCTAssertEqual(sections.map(\.displayRowCount), [1, 1, 1, 1])
+        }
+    }
+
     func testAccountPreviewKeepsItsWidthAndGrowsToFitEveryAccount() throws {
         let suiteName = "AccountPreview.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))

@@ -361,7 +361,7 @@ final class UsageAccountBindingTests: XCTestCase {
         let store = ClaudeAccountStore(
             defaults: defaults, keychainVault: BindingEmptyVault(), postsNotifications: false)
         let key = "fixture-session"
-        let primary = store.upsertWebSessionAccount(sessionKey: key, preferredOrganizationID: "personal")
+        let primary = store.upsertWebSessionAccount(sessionKey: key)
         let provider = ClaudeUsageAccountProvider(
             store: store, keychain: .none,
             session: session { request in
@@ -391,20 +391,20 @@ final class UsageAccountBindingTests: XCTestCase {
         input.trackedClaudeOrganizations = saved.trackedClaudeOrganizations
         let rows = UsageAccount.merge(ClaudeUsageAccountProvider.webCandidates(input), service: .claude)
         XCTAssertEqual(rows.count, 2)
+        let originalPrimary = try XCTUnwrap(rows.first { $0.identity == personal })
         let secondary = try XCTUnwrap(rows.first { $0.identity == work })
-        XCTAssertFalse(provider.isRuntime(secondary))
+        XCTAssertEqual(rows.filter(provider.isRuntime).map(\.id), [originalPrimary.id])
         let menuTarget = try XCTUnwrap(provider.target(for: secondary))
         let data = try await provider.fetchUsage(for: secondary, interactive: false)
         XCTAssertEqual(data.binding.account.source.organizationID, "work")
         XCTAssertTrue(data.binding.matchesOwner(of: work))
         XCTAssertNil(data.learnedIdentity)
         XCTAssertEqual(data.usage.fiveHour?.usedPercent, 42)
-        XCTAssertEqual(store.activeWebAccount()?.userSelectedPreferredOrganizationID, "personal")
+        XCTAssertNil(store.activeWebAccount()?.userSelectedPreferredOrganizationID)
 
         provider.show(menuTarget)
         XCTAssertEqual(store.activeWebAccount()?.userSelectedPreferredOrganizationID, "work")
         XCTAssertEqual(store.trackedOrganization("personal", for: primary.id), personal)
-        let originalPrimary = try XCTUnwrap(rows.first { $0.identity == personal })
         XCTAssertTrue(provider.isRuntime(secondary))
         XCTAssertFalse(provider.isRuntime(originalPrimary))
         XCTAssertNotEqual(provider.target(for: originalPrimary), provider.currentTarget)
@@ -462,6 +462,10 @@ final class UsageAccountBindingTests: XCTestCase {
         XCTAssertEqual(store.activeWebAccount()?.id, primary.id)
         XCTAssertNil(store.activeWebAccount()?.userSelectedPreferredOrganizationID)
         XCTAssertEqual(store.trackedOrganization("work", for: primary.id), work)
+        var automatic = provider.discoveryInput(directories: [], knownIdentities: updated.knownIdentities)
+        automatic.trackedClaudeOrganizations = updated.trackedClaudeOrganizations
+        let restoredRows = UsageAccount.merge(ClaudeUsageAccountProvider.webCandidates(automatic), service: .claude)
+        XCTAssertEqual(restoredRows.filter(provider.isRuntime).map(\.id), [originalPrimary.id])
         await strict.reloadActiveAccount()
         let restored = try await strict.fetchUsageOutcome()
         XCTAssertEqual(restored.identity?.organizationID, "personal")
@@ -474,6 +478,37 @@ final class UsageAccountBindingTests: XCTestCase {
             previousAccountID: rows[0].id, identity: personal)
         XCTAssertNil(moved.trackedClaudeOrganizations[primary.id])
         XCTAssertEqual(moved.trackedClaudeOrganizations["new-login"]?["work"], work)
+    }
+
+    func testSelectingDiscoveredDefaultClaudeCodeLoginRegistersAndActivatesIt() throws {
+        let suite = "ClaudeDefaultLoginSelection-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ClaudeAccountStore(
+            defaults: defaults, keychainVault: BindingEmptyVault(), postsNotifications: false)
+        let web = store.upsertWebSessionAccount(sessionKey: "fixture-web")
+        let provider = ClaudeUsageAccountProvider(store: store, keychain: .none)
+        let cli = UsageAccountCandidate(
+            source: .init(role: .defaultLogin, reference: "/fixture/.claude"),
+            identity: .init(accountID: "cli", organizationID: "work"))
+        let row = try XCTUnwrap(UsageAccount.merge([cli], service: .claude).first)
+        let target = try XCTUnwrap(provider.target(for: row))
+
+        XCTAssertEqual(provider.currentTarget, web.id)
+        XCTAssertFalse(provider.discoveryInput(directories: [], knownIdentities: [:]).hasRegisteredDefaultLogin)
+        XCTAssertFalse(provider.isRuntime(row))
+
+        provider.show(target)
+
+        XCTAssertEqual(provider.currentTarget, target)
+        XCTAssertEqual(store.activeAccount()?.kind, .claudeCodeExternal)
+        XCTAssertEqual(store.activeAccount()?.lastValidationState, .detected)
+        XCTAssertTrue(provider.isRuntime(row))
+
+        store.updateValidationState(.verified, for: target)
+        provider.show(web.id)
+        provider.show(target)
+        XCTAssertEqual(store.activeAccount()?.lastValidationState, .verified)
     }
 
     func testOrganizationPickerUsesOrganizationsEndpointForIncompleteProfileOnlyWhenCredentialAndOwnerMatch()

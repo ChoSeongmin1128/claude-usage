@@ -45,7 +45,11 @@ struct ProviderPopoverContentHost: View {
                     .emptySelectionSummary()
             )
         } else {
-            PopoverCatalogSectionList(sections: sections, density: layoutSpec.density)
+            PopoverCatalogSectionList(
+                sections: sections,
+                density: layoutSpec.density,
+                onSelectMenuBarAccount: viewModel.onSelectMenuBarAccount
+            )
         }
     }
 
