@@ -311,7 +311,7 @@ extension UpdateServiceTests {
         XCTAssertEqual(model.contentPhase(for: .claude, settings: settings), .content)
         XCTAssertTrue(
             model.displaySections(for: .claude, density: .standard, settings: settings).contains {
-                $0.kind == .accountQuotaGroup
+                $0.kind == .accountGroup
             })
         model.multiAccount.removeAll()
         XCTAssertEqual(model.contentPhase(for: .claude, settings: settings), .authRequired)

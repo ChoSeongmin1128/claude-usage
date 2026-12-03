@@ -73,138 +73,76 @@ nonisolated struct OtherAccountStatusPresentation: Equatable {
         let confirmation = lastSuccessAge.map { "마지막 성공 확인 \($0)" } ?? "마지막 성공 확인 시각 미확인"
         return "\(stateLabel), \(confirmation)"
     }
-
-
 }
 
-/// The existing single-account meters are also used for each scope of a shared limit.
-struct AccountQuotaGroupView: View {
-    let group: AccountQuotaGroup
+struct PopoverAccountGroupView: View {
+    let group: PopoverAccountGroup
     let density: PopoverDensity
 
     var body: some View {
-        VStack(
-            alignment: .leading,
-            spacing: density.isCompact
-                ? PopoverLayoutMetrics.compactSectionSpacing : PopoverLayoutMetrics.standardLaneSpacing
-        ) {
-            Text(group.title)
-                .font(AppDesign.Typography.subheadline.weight(.semibold))
-                .frame(height: PopoverLayoutMetrics.standardGroupHeaderHeight)
-                .accessibilityAddTraits(.isHeader)
-            ForEach(group.entries) { entry in
-                meter(entry)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    @ViewBuilder
-    private func meter(_ entry: AccountQuotaGroup.Entry) -> some View {
-        let row = entry.row
-        let pace = row.isRuntime ? group.runtimeMetric?.pace : nil
-        let quota = group.quota(for: entry)
-        let reset = entry.window?.resetsAt.flatMap(TimeFormatter.validatedResetDate)?.ISO8601Format()
-        let status = OtherAccountStatusPresentation(status: row.status, fetchedAt: row.fetchedAt)
-        let state = row.status == .current ? nil : (status.compactText ?? status.stateLabel)
-        let resetText = reset.flatMap {
-            TimeFormatter.formatCompactUsageReset(from: $0, isWeekly: group.weekly, style: group.timeStyle)
-        }
-        let detail = [state, resetText].compactMap { $0 }.joined(separator: " / ")
-        let title =
-            if group.periods.count > 1, let window = entry.window {
-                entry.label + " / " + UsageLimitCatalog.periodTitle(window.lengthSeconds ?? group.expectedSeconds)
-            } else {
-                entry.label
-            }
-        let a11y = [row.email, title, group.title].compactMap { $0 }.joined(separator: ", ")
-        let absent = row.usage == nil ? (state ?? "미확인") : "미제공"
-        let spoken = [
-            entry.window.map { row.basis.spokenValue(fromUsed: $0.usedPercent) } ?? absent,
-            status.accessibilityState, resetText,
-        ].compactMap { $0 }.joined(separator: ", ")
-        if density.isCompact {
-            VStack(alignment: .leading, spacing: 0) {
-                if let window = entry.window {
-                    CompactUsageRow(
-                        label: title, percentage: window.usedPercent, resetAt: reset, isWeekly: group.weekly,
-                        timeFormatStyle: group.timeStyle, showsResetDetail: false,
-                        tooltip: [a11y, detail].joined(separator: " / "), accessibilityLabel: a11y,
-                        accessibilityValue: spoken,
-                        basis: row.basis, pace: pace, quota: quota)
+        VStack(alignment: .leading, spacing: PopoverLayoutMetrics.accountGroupSpacing(density: density)) {
+            heading
+            ForEach(group.sections) { section in
+                if case .status(let status) = section.payload {
+                    unavailableRow(status)
                 } else {
-                    HStack {
-                        Text(title).lineLimit(1); Spacer(); Text(absent)
-                    }
-                    .font(AppDesign.Typography.caption).foregroundStyle(.secondary)
-                    .frame(height: PopoverLayoutMetrics.compactUsageRowHeight)
+                    PopoverDisplaySectionView(section: section, density: density)
                 }
-                if let state, entry.window != nil {
-                    Text(state).font(AppDesign.Typography.metadata).foregroundStyle(.secondary)
-                        .frame(height: PopoverLayoutMetrics.compactUsageRowHeight)
-                }
-            }
-        } else {
-            StandardUsageRow(
-                title: title, percentage: entry.window?.usedPercent, detailText: detail.isEmpty ? nil : detail,
-                unavailableText: absent, accessibilityLabel: a11y, accessibilityValue: spoken, basis: row.basis,
-                pace: pace, quota: quota, timeFormatStyle: group.timeStyle)
-        }
-    }
-}
-
-struct AccountResetCreditGroupView: View {
-    let group: AccountResetCreditGroup
-    let density: PopoverDensity
-
-    private var spacing: CGFloat {
-        density.isCompact ? PopoverLayoutMetrics.compactSectionSpacing : PopoverLayoutMetrics.standardLaneSpacing
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: spacing) {
-            Text("초기화권")
-                .font(AppDesign.Typography.subheadline.weight(.semibold))
-                .frame(height: PopoverLayoutMetrics.standardGroupHeaderHeight)
-                .accessibilityAddTraits(.isHeader)
-            ForEach(group.entries) { entry in
-                VStack(alignment: .leading, spacing: spacing) {
-                    accountHeading(entry)
-                    if let credits = entry.credits {
-                        ResetCreditsView(data: credits, density: density)
-                    }
-                }
-                .accessibilityElement(children: .contain)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .contain)
     }
 
-    private func accountHeading(_ entry: AccountResetCreditGroup.Entry) -> some View {
-        let status = OtherAccountStatusPresentation(status: entry.row.status, fetchedAt: entry.row.fetchedAt)
-        let state = entry.row.status == .current ? nil : status.stateLabel
-        let detail = [
-            entry.credits == nil ? "미확인" : nil,
-            state,
-            entry.credits == nil ? nil : status.lastSuccessAge,
-        ].compactMap { $0 }.joined(separator: " / ")
-        return HStack {
-            Text(entry.label)
+    private var heading: some View {
+        let status = OtherAccountStatusPresentation(status: group.row.status, fetchedAt: group.row.fetchedAt)
+        let detail = group.row.status == .current ? nil : (status.compactText ?? status.stateLabel)
+        let email = group.row.email.flatMap { group.title.localizedCaseInsensitiveContains($0) ? nil : $0 }
+        let accountDescription = [email, status.accessibilityState].compactMap { $0 }.joined(separator: ", ")
+        return HStack(spacing: AppDesign.Space.control) {
+            Text(group.title)
+                .font(
+                    (density.isCompact ? AppDesign.Typography.caption : AppDesign.Typography.subheadline)
+                        .weight(.semibold)
+                )
                 .lineLimit(1)
-            Spacer()
-            if !detail.isEmpty {
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if let detail {
                 Text(detail)
                     .font(AppDesign.Typography.metadata)
                     .foregroundStyle(AppDesign.Text.secondary)
                     .lineLimit(1)
+                    .layoutPriority(1)
             }
         }
-        .font(AppDesign.Typography.caption.weight(.semibold))
         .frame(height: PopoverLayoutMetrics.standardGroupHeaderHeight)
-        .help(entry.credits == nil ? "초기화권 미확인" : status.accessibilityState)
+        .help([group.title, accountDescription].joined(separator: "\n"))
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(entry.label)
-        .accessibilityValue(entry.credits == nil ? detail : status.accessibilityState)
+        .accessibilityLabel(group.title)
+        .accessibilityValue(accountDescription)
         .accessibilityAddTraits(.isHeader)
+    }
+
+    private func unavailableRow(_ status: PopoverStatusSectionData) -> some View {
+        let value = status.compactStatusText
+        let accessibilityValue = [value, status.message].compactMap { $0 }.joined(separator: ", ")
+        return HStack(spacing: AppDesign.Space.control) {
+            Text(status.title)
+                .font(density.isCompact ? AppDesign.Typography.caption : AppDesign.Typography.subheadline)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Text(value)
+                .font(AppDesign.Typography.caption)
+                .foregroundStyle(AppDesign.Text.secondary)
+                .lineLimit(1)
+                .layoutPriority(1)
+        }
+        .frame(height: PopoverLayoutMetrics.accountUnavailableRowHeight(density: density))
+        .help([status.title, accessibilityValue].joined(separator: "\n"))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(status.title)
+        .accessibilityValue(accessibilityValue)
     }
 }

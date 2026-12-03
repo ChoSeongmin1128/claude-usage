@@ -642,7 +642,7 @@ final class PopoverResizeTests: XCTestCase {
                         : layout.bodyContentHeight + layout.bodyInsets.top + layout.bodyInsets.bottom
                             + PopoverLayoutMetrics.standardMainSectionBottomSpacing
                     XCTAssertEqual(document.bounds.height, expectedContentHeight, accuracy: 1)
-                    if !compact { XCTAssertTrue(scroll.hasVerticalScroller) }
+                    XCTAssertTrue(scroll.hasVerticalScroller)
                     let bottom =
                         document.isFlipped
                         ? document.bounds.maxY - scroll.contentView.bounds.height : document.bounds.minY

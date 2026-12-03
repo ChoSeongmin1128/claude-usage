@@ -105,6 +105,149 @@ final class RuntimeOwnershipReviewTests: XCTestCase {
 }
 
 extension RuntimeOwnershipReviewTests {
+    func testGroupedClaudeModelsAndSupplementalOverageUseTheObservedOrganization() async throws {
+        let suite = "RuntimeOwnershipReviewTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let provider = FakeAccountProvider(
+            service: .claude, accounts: [("cli", .defaultLogin), ("web-team", .web), ("web-other", .web)],
+            menuBarTarget: "cli")
+        provider.identities = [
+            "cli": .init(accountID: "me", organizationID: "personal", email: "me@example.com"),
+            "web-team": .init(accountID: "me", organizationID: "team", email: "me@example.com"),
+            "web-other": .init(accountID: "other", organizationID: "other", email: "other@example.com"),
+        ]
+        let controller = UsageAccountsController(
+            providers: [provider], defaults: defaults, isAutomaticRefreshEnabled: { false },
+            isServiceEnabled: { $0 == .claude })
+        await controller.discoverAndWait()
+        let accounts = controller.comparisonAccounts(for: .claude)
+        let personal = try XCTUnwrap(accounts.first(where: \.isDefaultLogin))
+        let team = try XCTUnwrap(accounts.first { $0.identity.organizationID == "team" })
+        let unrelated = try XCTUnwrap(accounts.first { $0.identity.organizationID == "other" })
+        let personalOwner = UsageAccountCandidate(
+            source: try XCTUnwrap(personal.sources.first), identity: personal.identity)
+        let teamOwner = UsageAccountCandidate(source: try XCTUnwrap(team.sources.first), identity: team.identity)
+        let unrelatedOwner = UsageAccountCandidate(
+            source: try XCTUnwrap(unrelated.sources.first), identity: unrelated.identity)
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let teamFetchedAt = now.addingTimeInterval(-10)
+        func overage(usedCents: Double) -> OverageSpendLimitResponse {
+            .init(
+                monthlyCreditLimitCents: 2_000, usedCreditsCents: usedCents, isEnabled: true,
+                outOfCredits: false, currency: "USD", decimalPlaces: 2)
+        }
+        let personalUsage = ClaudeUsageResponse(
+            fiveHour: nil, sevenDay: nil, sevenDaySonnet: .init(utilization: 12, resetsAt: nil),
+            extraUsage: overage(usedCents: 200))
+        let teamUsage = ClaudeUsageResponse(
+            fiveHour: nil, sevenDay: nil,
+            scopedLimits: [.init(kind: "weekly_scoped", percent: 43, modelID: "fable", modelName: "Fable")],
+            extraUsage: overage(usedCents: 500))
+        let unrelatedUsage = ClaudeUsageResponse(fiveHour: nil, sevenDay: nil)
+        for (owner, usage, fetchedAt) in [
+            (personalOwner, personalUsage, now), (teamOwner, teamUsage, teamFetchedAt),
+            (unrelatedOwner, unrelatedUsage, now),
+        ] {
+            controller.rememberRuntimeUsage(
+                .init(claude: usage), account: owner, for: .claude, now: fetchedAt, payload: .claude(usage))
+        }
+        let runtime = RuntimeProviderSnapshot(
+            service: .claude, payload: .claude(personalUsage), lastUpdated: now,
+            credentialState: .usable, isDetected: true, canAttemptRefresh: true, hasAuthError: false,
+            lastSuccessfulMetadata: .init(account: personalOwner), claudeOverage: overage(usedCents: 100),
+            claudeOverageUpdatedAt: now)
+        let presenter = ClaudeUsageAccountProvider(store: .init(defaults: defaults, postsNotifications: false))
+        func comparison(at date: Date) -> [PopoverAccountRowData] {
+            controller.comparisonPresentation(provider: presenter, runtime: runtime, basis: .remaining, now: date).rows
+        }
+        let before = comparison(at: now)
+        XCTAssertEqual(before.first { $0.id == personal.id }?.claudeOverage?.usedCredits, 1)
+        let teamRow = try XCTUnwrap(before.first { $0.id == team.id })
+        guard case .claude(let ownUsage) = teamRow.displayPayload else { return XCTFail("Missing team payload") }
+        XCTAssertEqual(ownUsage.modelWeeklyWindows.map(\.modelName), ["Fable"])
+        XCTAssertEqual(teamRow.claudeOverage?.usedCredits, 5)
+        XCTAssertEqual(teamRow.claudeOverageUpdatedAt, teamFetchedAt)
+        XCTAssertFalse(teamRow.claudeOverageIsStale)
+        let unrelatedRow = try XCTUnwrap(before.first { $0.id == unrelated.id })
+        XCTAssertNotNil(unrelatedRow.displayPayload)
+        XCTAssertNil(unrelatedRow.claudeOverage)
+        XCTAssertNil(unrelatedRow.claudeOverageUpdatedAt)
+
+        controller.selectMenuBarAccount(team.id, for: .claude)
+        let cacheExpiration = teamFetchedAt.addingTimeInterval(UsageAccountsController.refreshInterval)
+        let after = comparison(at: cacheExpiration)
+        XCTAssertEqual(after.map(\.id), before.map(\.id))
+        XCTAssertEqual(after.first { $0.id == personal.id }?.claudeOverage?.usedCredits, 2)
+        let staleTeam = try XCTUnwrap(after.first { $0.id == team.id })
+        XCTAssertEqual(staleTeam.claudeOverage?.usedCredits, 5)
+        XCTAssertEqual(staleTeam.claudeOverageUpdatedAt, teamFetchedAt)
+        XCTAssertTrue(staleTeam.claudeOverageIsStale)
+        XCTAssertNil(after.first { $0.id == unrelated.id }?.claudeOverage)
+    }
+
+    func testGroupedCodexPayloadsStayWithTheirWorkspacesWhileSelectionChanges() async throws {
+        let suite = "RuntimeOwnershipReviewTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let provider = FakeAccountProvider(
+            service: .codex, accounts: [("live", .defaultLogin), ("work", .directory), ("other", .directory)])
+        let email = "me@example.com"
+        provider.identities = [
+            "live": .init(accountID: email, organizationID: "personal", email: email),
+            "work": .init(accountID: email, organizationID: "work", email: email),
+            "other": .init(accountID: "other@example.com", organizationID: "other", email: "other@example.com"),
+        ]
+        let controller = UsageAccountsController(
+            providers: [provider], defaults: defaults, isAutomaticRefreshEnabled: { false },
+            isServiceEnabled: { $0 == .codex })
+        await controller.discoverAndWait()
+        let accounts = controller.comparisonAccounts(for: .codex)
+        let personal = try XCTUnwrap(accounts.first(where: \.isDefaultLogin))
+        let work = try XCTUnwrap(accounts.first { $0.identity.organizationID == "work" })
+        let other = try XCTUnwrap(accounts.first { $0.identity.organizationID == "other" })
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let candidates = try [personal, work].map { account in
+            UsageAccountCandidate(source: try XCTUnwrap(account.sources.first), identity: account.identity)
+        }
+        func usage(for workspace: String) throws -> CodexUsageResponse {
+            try JSONDecoder().decode(CodexUsageResponse.self, from: Data("{\"account_id\":\"\(workspace)\"}".utf8))
+        }
+        let personalUsage = try usage(for: "personal")
+        let workUsage = try usage(for: "work")
+        for (owner, payload) in zip(candidates, [personalUsage, workUsage]) {
+            controller.rememberRuntimeUsage(
+                .init(codex: payload), account: owner, for: .codex, now: now, payload: .codex(payload))
+        }
+        controller.rename(work, to: "업무")
+        let runtime = RuntimeProviderSnapshot(
+            service: .codex, payload: .codex(personalUsage), lastUpdated: now,
+            credentialState: .usable, isDetected: true, canAttemptRefresh: true, hasAuthError: false,
+            lastSuccessfulMetadata: .init(account: candidates[0]))
+        let presenter = CodexUsageAccountProvider()
+        func comparison(at date: Date) -> [PopoverAccountRowData] {
+            controller.comparisonPresentation(provider: presenter, runtime: runtime, basis: .remaining, now: date).rows
+        }
+        XCTAssertTrue(comparison(at: now).first { $0.id == personal.id }?.isRuntime == true)
+        controller.selectMenuBarAccount(work.id, for: .codex)
+        let rows = comparison(at: now)
+        XCTAssertEqual(rows.map(\.id), accounts.map(\.id))
+        XCTAssertFalse(rows.contains(where: \.isRuntime))
+        XCTAssertEqual(rows.first { $0.id == work.id }?.name, "업무")
+        for account in [personal, work] {
+            let row = try XCTUnwrap(rows.first { $0.id == account.id })
+            guard case .codex(let payload) = row.displayPayload else { return XCTFail("Missing owned payload") }
+            XCTAssertEqual(payload.accountID, account.identity.organizationID)
+        }
+        XCTAssertNil(rows.first { $0.id == other.id }?.displayPayload)
+        let expired = comparison(at: now.addingTimeInterval(UsageAccountsController.refreshInterval))
+        let stale = try XCTUnwrap(expired.first { $0.id == work.id })
+        XCTAssertEqual(stale.status, .stale)
+        XCTAssertNotNil(stale.displayPayload)
+        XCTAssertNil(stale.resetCreditReceipt)
+        XCTAssertNil(stale.quota(weekly: false))
+    }
+
     func testClaudeWebIdentityMustMatchLoginReferenceAndResolvedOrganization() {
         let known = UsageAccountIdentity(accountID: "user", organizationID: "team", email: "a@example.com")
         let provenance = ClaudeFetchProvenance(source: .webSession, accountID: "web-a", attemptedSources: [.webSession])

@@ -62,9 +62,9 @@ final class CompactAccountStatusTests: XCTestCase {
 
     func testSixNativeGaugeFillsAndAccountAliasesRenderAtBothPopoverWidths() throws {
         let rows = [
-            gaugeRow(id: "team", name: "A 팀", five: 32, weekly: 58, state: .current),
-            gaugeRow(id: "home", name: "A 개인", five: 7, weekly: 24, state: .current),
-            gaugeRow(id: "other", name: "B 개인", five: 72, weekly: 86, state: .stale),
+            gaugeRow(id: "team", name: "Atlas", five: 32, weekly: 58, state: .current),
+            gaugeRow(id: "home", name: "Beacon", five: 7, weekly: 24, state: .current),
+            gaugeRow(id: "other", name: "Cedar", five: 72, weekly: 86, state: .stale),
         ]
         let sections = gaugeSections(rows)
         for density in [PopoverDensity.compact, .standard] {
@@ -86,7 +86,7 @@ final class CompactAccountStatusTests: XCTestCase {
             let image = NSImage(cgImage: pixels, size: CGSize(width: spec.size.width, height: height))
             attach(image, name: "Grouped-account-gauges-\(Int(spec.size.width))pt")
             let text = Self.normalized(try recognize(pixels))
-            for marker in ["5시간", "주간", "개인", "68", "42", "93", "76", "28", "14"] {
+            for marker in ["5시간", "주간", "atlas", "beacon", "cedar", "68", "42", "93", "76", "28", "14"] {
                 XCTAssertTrue(text.contains(marker), "Missing \(marker) at \(spec.size.width)pt: \(text)")
             }
             // Sample the left interior of the meter, away from its rounded edge and the value label.
@@ -115,14 +115,31 @@ final class CompactAccountStatusTests: XCTestCase {
         }
     }
 
-    func testResetCreditInventoryRendersAtBothPopoverWidths() throws {
+    func testAccountGroupsRenderQuotaModelAndResetCreditsTogetherAtBothPopoverWidths() throws {
         var available = gaugeRow(id: "team", name: "Atlas", five: 32, weekly: 58, state: .current)
         available.resetCreditSummary = .init(items: [], availableCount: 27)
         var empty = gaugeRow(id: "home", name: "Beacon", five: 7, weekly: 24, state: .stale)
         empty.resetCreditSummary = .init(items: [], availableCount: 0)
-        let unconfirmed = gaugeRow(id: "other", name: "Cedar", five: 72, weekly: 86, state: .failed)
-        let multi = MultiAccountPresentation(service: .claude, rows: [available, empty, unconfirmed])
-        let sections = multi.sections(for: "claudeResetCredits", runtimeSections: [], timeStyle: .h24)
+        let unconfirmed = gaugeRow(
+            id: "other", name: "Cedar International Workspace for Account Layout and Verification",
+            five: 72, weekly: 86, state: .failed)
+        let rows = [available, empty, unconfirmed]
+        let sections = accountSections(rows) { row in
+            let credits: PopoverDisplaySection
+            if let summary = row.resetCreditSummary {
+                credits = .init(
+                    id: "claudeResetCredits", kind: .resetCredits, importance: .primary,
+                    payload: .resetCredits(.init(summary: summary, isNew: false)))
+            } else {
+                credits = .init(
+                    id: "claudeResetCredits", kind: .status, importance: .primary,
+                    payload: .status(.init(title: "초기화권", error: nil, statusText: "미확인")))
+            }
+            return quotaSections(row) + [
+                usageSection(id: "opus", title: "Opus", used: 65, reset: nil, isWeekly: true),
+                credits,
+            ]
+        }
 
         for density in [PopoverDensity.compact, .standard] {
             let spec = PopoverLayoutMetrics.layoutSpec(
@@ -139,22 +156,69 @@ final class CompactAccountStatusTests: XCTestCase {
             let height = CGFloat(pixels.height) / renderer.scale
             XCTAssertEqual(CGFloat(pixels.width) / renderer.scale, spec.size.width, accuracy: 1)
             XCTAssertEqual(height, spec.bodyContentHeight + spec.bodyInsets.top + spec.bodyInsets.bottom, accuracy: 1)
-            let name = "Grouped-reset-credits-\(Int(spec.size.width))pt"
+            XCTAssertTrue(spec.scrollsBody)
+            XCTAssertLessThan(spec.bodyViewportHeight, spec.bodyContentHeight)
+            let name = "Grouped-account-details-\(Int(spec.size.width))pt"
             attach(NSImage(cgImage: pixels, size: CGSize(width: spec.size.width, height: height)), name: name)
 
             let ocr = try recognize(pixels)
             let text = Self.normalized(ocr)
-            for marker in ["atlas", "beacon", "cedar", "27개", "0개", "미확인", "확인실패", "이전값"] {
+            let accounts = [("atlas", "27개"), ("beacon", "0개"), ("cedar", "미확인")]
+            var remainingText = text[...]
+            for (index, account) in accounts.enumerated() {
+                let (alias, resetStatus) = account
+                XCTAssertEqual(text.components(separatedBy: alias).count, 2, ocr)
+                let aliasRange = try XCTUnwrap(remainingText.range(of: alias), ocr)
+                remainingText = remainingText[aliasRange.upperBound...]
+                let nextAlias = accounts.indices.contains(index + 1) ? accounts[index + 1].0 : nil
+                let groupText = remainingText[
+                    ..<(nextAlias.flatMap { remainingText.range(of: $0)?.lowerBound }
+                        ?? remainingText.endIndex)]
+                for marker in ["5시간", "주간", "opus", resetStatus] {
+                    XCTAssertTrue(groupText.contains(marker), "Missing \(marker) for \(alias) in \(name): \(ocr)")
+                }
+            }
+            for marker in ["확인실패", "이전값"] {
                 XCTAssertTrue(text.contains(marker), "Missing \(marker) in \(name): \(ocr)")
             }
         }
     }
 
     private func gaugeSections(_ rows: [PopoverAccountRowData]) -> [PopoverDisplaySection] {
-        let data = MultiAccountPresentation(service: .claude, rows: rows)
-        return ["currentSession", "weeklyLimit"].flatMap {
-            data.sections(for: $0, runtimeSections: [], timeStyle: .h24)
+        accountSections(rows, sections: quotaSections)
+    }
+
+    private func accountSections(
+        _ rows: [PopoverAccountRowData], sections: (PopoverAccountRowData) -> [PopoverDisplaySection]
+    ) -> [PopoverDisplaySection] {
+        rows.map { row in
+            .init(
+                id: row.id, kind: .accountGroup, importance: .primary,
+                payload: .accountGroup(.init(row: row, title: row.name, sections: sections(row))))
         }
+    }
+
+    private func quotaSections(_ row: PopoverAccountRowData) -> [PopoverDisplaySection] {
+        [
+            (id: "session", title: "5시간", window: row.usage?.fiveHour, isWeekly: false),
+            (id: "weekly", title: "주간", window: row.usage?.weekly, isWeekly: true),
+        ].compactMap { metric in
+            guard let window = metric.window else { return nil }
+            return usageSection(
+                id: metric.id, title: metric.title, used: window.usedPercent, reset: window.resetsAt,
+                isWeekly: metric.isWeekly)
+        }
+    }
+
+    private func usageSection(
+        id: String, title: String, used: Double, reset: Date?, isWeekly: Bool
+    ) -> PopoverDisplaySection {
+        .init(
+            id: id, kind: .usage, importance: .primary,
+            payload: .usage(
+                .init(
+                    title: title, compactLabel: title, percentage: used, resetAt: reset?.ISO8601Format(),
+                    isWeekly: isWeekly, timeFormatStyle: .h24, basis: .remaining)))
     }
 
     private func gaugeRow(
@@ -233,12 +297,12 @@ final class CompactAccountStatusTests: XCTestCase {
                         $0.text.contains("주간") && !$0.text.contains("5시간") && $0.text.contains("82퍼센트 남음")
                     }, "The weekly quota must remain independently accessible.")
                 XCTAssertNotEqual(fiveHour.id, weekly.id)
-                for node in [fiveHour, weekly] {
-                    XCTAssertTrue(node.text.contains(data.name))
-                    XCTAssertTrue(node.text.contains(label))
-                    XCTAssertTrue(node.text.contains("마지막 성공 확인"))
-                    XCTAssertTrue(Self.normalized(node.text).contains("분전"))
-                }
+                let heading = try XCTUnwrap(readable.first { $0.text.contains(data.name) })
+                XCTAssertNotEqual(heading.id, fiveHour.id)
+                XCTAssertNotEqual(heading.id, weekly.id)
+                XCTAssertTrue(heading.text.contains(label))
+                XCTAssertTrue(heading.text.contains("마지막 성공 확인"))
+                XCTAssertTrue(Self.normalized(heading.text).contains("분전"))
                 XCTAssertFalse(window.isVisible)
                 XCTAssertFalse(window.isKeyWindow)
             }
@@ -488,7 +552,10 @@ final class CompactAccountStatusTests: XCTestCase {
         request.recognitionLanguages = ["ko-KR", "en-US"]
         request.usesLanguageCorrection = false
         try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
-        return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+        return (request.results ?? [])
+            .sorted { $0.boundingBox.midY > $1.boundingBox.midY }
+            .compactMap { $0.topCandidates(1).first?.string }
+            .joined(separator: "\n")
     }
 
     private func attach(_ image: NSImage, name: String) {

@@ -227,15 +227,17 @@ final class UsageAccountsController: ObservableObject {
         now: Date = Date(), payload: RuntimeProviderPayload? = nil, metadata: RuntimeProviderFetchMetadata? = nil,
         credentialRevision: String? = nil
     ) {
-        guard account.identity.mergeKey != nil,
+        guard account.identity.mergeKey != nil, metadata == nil || metadata?.account == account,
             let row = accounts[service]?.first(where: { $0.matches(account) })
         else { return }
-        // Store only quota for the verified owner. No credential or folder-based identity is cached.
+        // Keep quota and its display payload together for the verified owner.
         states[row.id] = UsageAccountState(usage: usage, fetchedAt: now, attemptedAt: now)
         if let payload {
             displayObservations[row.id] = DisplayObservation(
                 payload: payload, metadata: metadata ?? .init(account: account), fetchedAt: now,
                 credentialRevision: credentialRevision)
+        } else {
+            displayObservations[row.id] = nil
         }
     }
 
@@ -266,7 +268,8 @@ final class UsageAccountsController: ObservableObject {
     }
 
     func cachedComparisonPayload(for account: UsageAccount) -> RuntimeProviderPayload? {
-        guard !isRuntime(account), !isArchived(account),
+        // The selected row can still display its own comparison observation while the runtime catches up.
+        guard !isArchived(account),
             let observation = displayObservations[account.id], let owner = observation.metadata.account,
             owner.identity.mergeKey != nil, account.matches(owner),
             let state = states[account.id], state.issue == nil, state.fetchedAt == observation.fetchedAt

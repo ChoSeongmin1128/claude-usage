@@ -199,6 +199,7 @@ struct SettingsView: View {
     var claudeLastUsage: (() -> ClaudeUsageResponse?)?
     var claudeLastOverage: (() -> OverageSpendLimitResponse?)?
     var codexLastUsage: (() -> CodexUsageResponse?)?
+    var accountComparison: ((PopoverService) -> MultiAccountPresentation?)?
     var resetCreditsAreNew: (PopoverService) -> Bool
     var codexLastError: (() -> APIError?)?
 
@@ -223,6 +224,7 @@ struct SettingsView: View {
         claudeLastUsage: (() -> ClaudeUsageResponse?)? = nil,
         claudeLastOverage: (() -> OverageSpendLimitResponse?)? = nil,
         codexLastUsage: (() -> CodexUsageResponse?)? = nil,
+        accountComparison: ((PopoverService) -> MultiAccountPresentation?)? = nil,
         codexLastError: (() -> APIError?)? = nil,
         initialPanel: SettingsProviderPanel? = nil,
         initialSection: SettingsSection? = nil,
@@ -277,6 +279,7 @@ struct SettingsView: View {
         self.claudeLastUsage = claudeLastUsage
         self.claudeLastOverage = claudeLastOverage
         self.codexLastUsage = codexLastUsage
+        self.accountComparison = accountComparison
         self.codexLastError = codexLastError
     }
 

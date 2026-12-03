@@ -499,12 +499,11 @@ struct PopoverView: View {
     private func compactMainSection(layoutSpec: PopoverLayoutSpec, sections: [PopoverDisplaySection]) -> some View {
         PopoverStateContainer(layoutSpec: layoutSpec) {
             if layoutSpec.scrollsBody {
-                ScrollView(.vertical, showsIndicators: false) {
+                ScrollView(.vertical) {
                     bodyContent(layoutSpec: layoutSpec, sections: sections)
                         .frame(maxWidth: .infinity, alignment: .topLeading)
                 }
-                .scrollIndicators(.never)
-
+                .scrollIndicatorsFlash(onAppear: true)
             } else {
                 bodyContent(layoutSpec: layoutSpec, sections: sections)
             }
@@ -519,6 +518,7 @@ struct PopoverView: View {
             ScrollView(.vertical) {
                 standardMainSection(layoutSpec: layoutSpec, sections: sections)
             }
+            .scrollIndicatorsFlash(onAppear: true)
             .frame(
                 maxWidth: .infinity,
                 minHeight:
