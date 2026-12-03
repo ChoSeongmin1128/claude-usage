@@ -700,7 +700,7 @@ extension AppDelegate {
                 appearance: appearance, availability: runtimeSnapshot.quotaAvailability(),
                 accountSwitchReservedWidth: isRefreshing || isIdleWithoutUsage ? (previousWidth ?? 0) : nil,
                 isIdleWithoutUsage: isIdleWithoutUsage
-            ).withResetCreditBadge(resetCreditBadge(for: .claude))
+            ).withResetCreditBadge(resetCreditBadge(for: .claude, snapshot: runtimeSnapshot))
         case .codex:
             let runtimeSnapshot = runtimeProviderSnapshot(for: service)
             guard let config = AppSettings.shared.menuBarDisplayConfig(for: .codex) else { return nil }
@@ -722,7 +722,7 @@ extension AppDelegate {
                 systemStatus: providerSystemStatus(for: .codex),
                 renderImages: renderImages,
                 appearance: appearance, availability: runtimeSnapshot.quotaAvailability()
-            ).withResetCreditBadge(resetCreditBadge(for: .codex))
+            ).withResetCreditBadge(resetCreditBadge(for: .codex, snapshot: runtimeSnapshot))
         case .antigravity:
             guard case .content(let presentation) =
                     currentAntigravityRuntimeSnapshot

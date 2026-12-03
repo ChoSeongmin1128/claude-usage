@@ -202,6 +202,7 @@ struct ProviderStatusSectionView: View {
             )
         } else {
             ProviderStatusRow(status: status)
+                .frame(height: status.usesMetricRowHeight ? PopoverLayoutMetrics.standardSecondaryUsageRowHeight : nil)
         }
     }
 

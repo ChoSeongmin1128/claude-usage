@@ -39,7 +39,11 @@ extension AppDelegate {
             if reconnect {
                 usageAccountsController.requestReconnect(service: .claude, accountID: target.id)
             } else {
-                _ = usageAccountsController.refreshManagedClaudeSelection(force: true, interactive: true)
+                if usageAccountsController.refreshManagedClaudeAccount(target, interactive: true) != nil,
+                    usageAccountsController.isMenuBarSelected(target)
+                {
+                    consumeResetFollowUp(for: .claude)
+                }
             }
             return
         }

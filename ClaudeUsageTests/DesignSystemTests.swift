@@ -211,7 +211,7 @@ final class DesignSystemTests: XCTestCase {
         try withSettings { settings in
             let model = makeModel(settings: settings)
             let sections = model.displaySections(for: .claude, density: .compact, settings: settings)
-            XCTAssertEqual(sections.count, 3)
+            XCTAssertEqual(sections.count, 4)
             let image = try render(
                 PopoverCatalogSectionList(sections: sections, density: .compact).frame(
                     width: contentWidth(compact: true)))

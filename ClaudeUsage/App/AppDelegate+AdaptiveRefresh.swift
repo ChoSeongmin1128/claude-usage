@@ -55,7 +55,9 @@ extension AppDelegate {
 
     private func usageLimits(for service: PopoverService) -> [UsageLimit] {
         if service == .antigravity { return currentAntigravityRuntimeSnapshot.adaptiveUsageLimits }
-        switch runtimeProviderSnapshot(for: service).displayPayload {
+        let snapshot = runtimeProviderSnapshot(for: service)
+        if snapshot.isClaudeDisplayPreviewUnverified { return [] }
+        switch snapshot.displayPayload {
         case .claude(let usage): return UsageLimitCatalog.claude(usage)
         case .codex(let usage): return UsageLimitCatalog.codex(usage)
         case nil: return []
@@ -105,7 +107,8 @@ extension AppDelegate {
         }
 
         if service == .claude, let managed = usageAccountsController.managedClaudeSnapshot() {
-            guard !managed.isLoading, !managed.hasAuthError else { return nil }
+            guard usageAccountsController.managedClaudeSelection != nil, !managed.isLoading, !managed.hasAuthError
+            else { return nil }
             return AdaptiveRefreshPolicy.resetFollowUpFireDate(
                 due: due, now: now, retryAllowedAt: managed.nextRefreshAllowedAt)
         }
@@ -137,8 +140,8 @@ extension AppDelegate {
             return
         }
         if service == .claude, usageAccountsController.hasManagedClaudeSelection {
-            consumeResetFollowUp(for: service, now: now)
-            _ = usageAccountsController.refreshManagedClaudeSelection(force: true)
+            // A deferral leaves the due date intact. Re-arm after the next state change.
+            guard refreshUsage(force: true) != nil else { return }
         } else {
             performRuntimeAction(.refresh(service: service, force: false))
         }

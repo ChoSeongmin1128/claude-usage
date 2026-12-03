@@ -432,6 +432,7 @@ extension PopoverViewModel {
             codexError: snapshot(for: .codex)?.error,
             claudeOverageUpdatedAt: snapshot(for: .claude)?.claudeOverageUpdatedAt,
             claudeOverageIsStale: snapshot(for: .claude)?.claudeOverageIsStale ?? false,
+            claudeResetCredits: claudeResetCredits,
             resetCreditNewness: resetCreditNewness,
             resetCreditReceipts: resetCreditReceipts,
             quotaAvailability: snapshot(for: service)?.quotaAvailability() ?? .empty

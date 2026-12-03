@@ -24,7 +24,10 @@ extension AppDelegate {
     }
 
     var isClaudeMenuBarAccountSwitchRefreshing: Bool {
-        claudeCredentialRefreshRequest != nil || runtimeProviderSnapshot(for: .claude).isLoading
+        let snapshot = runtimeProviderSnapshot(for: .claude)
+        let isLegacySwitch = !usageAccountsController.hasManagedClaudeSelection && claudeCredentialRefreshRequest != nil
+        return (snapshot.isLoading || isLegacySwitch)
+            && (!snapshot.hasContent || snapshot.isClaudeDisplayPreviewUnverified)
     }
 
     func runtimePresentationState(for service: PopoverService) -> RuntimeProviderPresentationState {
@@ -119,7 +122,12 @@ extension AppDelegate {
                 self.handleProviderSelectionTransition(from: previous, to: selectionState)
             },
             onClaudeCredentialContextChanged: { [weak self] in
-                self?.handleClaudeCredentialContextChanged()
+                guard let self else { return }
+                if usageAccountsController.hasManagedClaudeSelection {
+                    usageAccountsController.rediscover()
+                } else {
+                    handleClaudeCredentialContextChanged()
+                }
             },
             onAntigravityDisabled: { [weak self] in
                 self?.cancelAntigravityRefresh()
@@ -191,6 +199,7 @@ extension AppDelegate {
             candidatePreview
             ?? selected.flatMap { usageAccountsController.historicalClaudeDisplayState(for: $0) }
         immediatePreview?.cachedAccountObservation = .stale
+        immediatePreview?.isClaudeDisplayPreviewUnverified = true
         resetClaudeRuntimeAfterAccountBoundaryChange(refreshHealthSnapshot: false, preview: immediatePreview)
 
         let task = Task { [weak self] in
@@ -206,6 +215,7 @@ extension AppDelegate {
             let preview = await usageAccountsController.verifiedDisplay(candidatePreview, for: .claude)
             guard !Task.isCancelled, generation == claudeCredentialRefreshGeneration else { return }
             if let preview {
+                usageAccountsController.bindRuntimeAccount(preview.lastSuccessfulMetadata?.account, for: .claude)
                 setRuntimeProviderState(preview, for: .claude)
                 syncRuntimePresentation()
             }
@@ -241,7 +251,13 @@ extension AppDelegate {
                 if providerEnabled {
                     self.syncRefreshTimerState()
                 }
-                if keepPreview, let preview { self.observeAcceptedAccountPreview(preview, for: .claude) }
+                if keepPreview, let preview {
+                    // The health snapshot resets the old account's runtime state on an account switch.
+                    if self.runtimeProviderState(for: .claude).lastSuccessfulPayload == nil {
+                        self.setRuntimeProviderState(preview, for: .claude)
+                    }
+                    self.observeAcceptedAccountPreview(preview, for: .claude)
+                }
                 if !keepPreview,
                     ClaudeCredentialRefreshRequest.shouldAttemptUsage(
                     activeAccount: accountState.activeAccount,
@@ -401,6 +417,10 @@ extension AppDelegate {
     func resetClaudeRuntimeAfterAccountBoundaryChange(
         refreshHealthSnapshot: Bool = true, preview: RuntimeProviderState? = nil
     ) {
+        if !usageAccountsController.hasManagedClaudeSelection {
+            NotificationManager.shared.updateAccountBoundary(.claude, accountID: nil)
+            resetFollowUpDueDates[.claude] = nil
+        }
         claudeWebRecovery.cancel()
         withRuntimeState { $0.invalidateClaudeRequestContext() }
         popoverViewModel.nextUsageRetryAt = nil
@@ -493,7 +513,9 @@ extension AppDelegate {
         force: Bool = false, syncHealthAfterCompletion: Bool = true, allowWhenDisabled: Bool = false
     ) -> Task<Void, Never>? {
         if usageAccountsController.hasManagedClaudeSelection {
-            return usageAccountsController.refreshManagedClaudeSelection(force: force)
+            guard let task = usageAccountsController.refreshManagedClaudeSelection(force: force) else { return nil }
+            consumeResetFollowUp(for: .claude)
+            return task
         }
         return claudeRefreshController.refresh(
             force: force, syncHealthAfterCompletion: syncHealthAfterCompletion, allowWhenDisabled: allowWhenDisabled)
@@ -571,13 +593,23 @@ extension AppDelegate {
         RuntimeProviderRefreshCoordinator.applySuccess(
             state: &state, payload: .claude(result.usage), metadata: scopedMetadata, updatedAt: result.fetchedAt)
         setRuntimeProviderState(state, for: .claude)
-        observeResetCredits(for: .claude)
+        observeResetCredits(for: .claude, credentialRevision: result.credentialRevision)
         popoverViewModel.nextUsageRetryAt = state.nextRefreshAllowedAt
         syncRuntimePresentation()
         if syncHealth { syncUsageHealthSnapshotToUI() }
         NotificationManager.shared.checkClaude(
             result.usage, accountID: scopedMetadata.notificationAccountKey(for: .claude),
             policy: currentClaudeNotificationPolicy)
+        if let candidate = scopedMetadata.account, let read = result.readResetCredits {
+            let binding = UsageAccountFetchBinding(account: candidate, credentialRevision: result.credentialRevision)
+            usageAccountsController.scheduleClaudeCreditRead(
+                usage: result.usage, binding: binding, fetchedAt: result.fetchedAt, read: read,
+                isLegacyCurrent: { [weak self] in
+                    guard let self, !self.usageAccountsController.hasManagedClaudeSelection else { return false }
+                    let current = self.runtimeProviderSnapshot(for: .claude)
+                    return current.lastSuccessfulMetadata?.account == candidate && current.error == nil
+                })
+        }
     }
 
     private func applyClaudeFailure(_ error: APIError, metadata: RuntimeProviderFetchMetadata?, syncHealth: Bool) {

@@ -144,10 +144,15 @@ extension AppDelegate {
                 self.updatePopoverViewModel()
             },
             claudeLastUsage: { [weak self] in
-                self?.currentUsage
+                self?.runtimeProviderSnapshot(for: .claude).claudeUsage
             },
             claudeLastOverage: { [weak self] in
-                self?.currentOverage
+                self?.runtimeProviderSnapshot(for: .claude).claudeOverage
+            },
+            claudeResetCredits: { [weak self] in
+                guard let self else { return .unknown }
+                return usageAccountsController.selectedClaudeResetCredits(for: runtimeProviderSnapshot(for: .claude))
+                    .presentation
             },
             codexLastUsage: { [weak self] in
                 self?.currentCodexUsage

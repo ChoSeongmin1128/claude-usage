@@ -583,6 +583,151 @@ final class UsageAccountsControllerTests: XCTestCase {
         XCTAssertTrue(controller.isMenuBarSelected(personal))
     }
 
+    func testConnectingTheSelectedLegacyOrganizationUsesTheNewManagedSlot() async throws {
+        let path = AppStoragePaths.claudeAccountsDirectory().appendingPathComponent(UUID().uuidString).path
+        let owner = UsageAccountIdentity(accountID: "a", organizationID: "personal", email: "a@example.com")
+        let provider = FakeAccountProvider(
+            service: .claude, accounts: [("cli", .defaultLogin)], menuBarTarget: "cli")
+        provider.identities = ["cli": owner, path: owner]
+        provider.displayPayload = .claude(.init(fiveHour: .init(utilization: 17, resetsAt: nil), sevenDay: nil))
+        let sut = controller([provider], automatic: { false })
+        await sut.discoverAndWait()
+        let legacy = try XCTUnwrap(sut.accounts[.claude]?.first)
+        var legacyCancellations = 0
+        var acceptedSources: [String] = []
+        sut.onEnterManagedClaudeDisplay = { legacyCancellations += 1 }
+        sut.onSelectedManagedClaudeUsage = { _, metadata in
+            if let reference = metadata.account?.source.reference { acceptedSources.append(reference) }
+        }
+
+        provider.accountRoles.append((path, .directory))
+        sut.commitManagedClaudeLogin(.init(source: .init(role: .directory, reference: path), identity: owner))
+        try await waitUntil { !acceptedSources.isEmpty }
+
+        XCTAssertEqual(sut.managedClaudeSelection?.id, legacy.id)
+        XCTAssertEqual(sut.managedClaudeSelection?.roles, [.defaultLogin, .directory])
+        XCTAssertEqual(provider.menuBarTarget, "cli")
+        XCTAssertEqual(legacyCancellations, 1)
+        XCTAssertEqual(provider.fetches, [path])
+        XCTAssertEqual(acceptedSources, [path])
+    }
+
+    func testAComparisonResponseCannotOverwriteTheRuntimeReadingAfterSwitchBack() async throws {
+        for fails in [false, true] {
+            let personal = UsageAccountIdentity(accountID: "a", organizationID: "personal")
+            let company = UsageAccountIdentity(accountID: "a", organizationID: "company")
+            let provider = FakeAccountProvider(
+                service: .claude, accounts: [("cli", .defaultLogin), ("web", .web), ("sentinel", .directory)],
+                menuBarTarget: "cli")
+            provider.identities = ["cli": personal, "web": company]
+            let sut = controller([provider], automatic: { false })
+            await sut.discoverAndWait()
+            var prefs = sut.preferences
+            prefs[.claude].isMultiAccountEnabled = true
+            XCTAssertTrue(sut.commitPreferences(prefs, intent: .user).accepted)
+            let a = try XCTUnwrap(sut.accounts[.claude]?.first { $0.identity == personal })
+            let b = try XCTUnwrap(sut.accounts[.claude]?.first { $0.identity == company })
+            let sentinel = try XCTUnwrap(sut.accounts[.claude]?.first { $0.source(.directory) != nil })
+            let bCandidate = UsageAccountCandidate(source: try XCTUnwrap(b.source(.web)), identity: company)
+            let gate = UsageAccountFetchGate()
+            provider.beforeFetch = { reference in if reference == "web" { await gate.wait() } }
+            if fails { provider.failuresByReference["web"] = UsageAccountFetchError.loginExpired }
+
+            sut.refresh(soon: b)
+            try await waitUntil { provider.fetches == ["web"] }
+            sut.showInMenuBar(b)
+            let verifiedAt = Date()
+            let verified = ClaudeUsageResponse(fiveHour: .init(utilization: 42, resetsAt: nil), sevenDay: nil)
+            sut.rememberRuntimeUsage(
+                .init(claude: verified), account: bCandidate, for: .claude, now: verifiedAt,
+                payload: .claude(verified), credentialRevision: "fresh")
+            sut.showInMenuBar(a)
+            sut.refresh(soon: sentinel)
+            await gate.resume()
+            try await waitUntil { sut.states[sentinel.id]?.fetchedAt != nil }
+
+            XCTAssertEqual(sut.states[b.id]?.fetchedAt, verifiedAt)
+            XCTAssertEqual(sut.states[b.id]?.usage?.fiveHour?.usedPercent, 42)
+            XCTAssertNil(sut.states[b.id]?.issue)
+        }
+    }
+
+    func testASelectionMadeDuringManagedDisconnectWinsOverTheFallback() async throws {
+        let suite = "managed-disconnect-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let path = AppStoragePaths.claudeAccountsDirectory().appendingPathComponent(UUID().uuidString).path
+        let owner = UsageAccountIdentity(accountID: "a", organizationID: "managed")
+        let source = UsageAccountSource(role: .directory, reference: path)
+        let provider = FakeAccountProvider(
+            service: .claude,
+            accounts: [("cli", .defaultLogin), ("web", .web), ("web-next", .web), (path, .directory)],
+            menuBarTarget: "cli")
+        provider.identities = [path: owner]
+        var prefs = UsageAccountPreferences()
+        prefs.managedClaudeLogins = [path: owner]
+        prefs[.claude].menuBarAccountID = UsageAccount.id(service: .claude, identity: owner, source: source)
+        XCTAssertTrue(prefs.save(to: defaults).accepted)
+        let sut = UsageAccountsController(
+            providers: [provider], defaults: defaults, isAutomaticRefreshEnabled: { false },
+            isServiceEnabled: { _ in true })
+        await sut.discoverAndWait()
+        let managed = try XCTUnwrap(sut.managedClaudeSelection)
+        let next = try XCTUnwrap(sut.accounts[.claude]?.first { $0.source(.web)?.reference == "web-next" })
+        provider.accountRoles.removeAll { $0.0 == path }
+        var switched = false
+        sut.onChange = {
+            guard !switched, !sut.hasManagedClaudeSelection else { return }
+            switched = true
+            sut.showInMenuBar(next)
+        }
+        let disconnected = await sut.disconnectManagedClaude(managed)
+
+        XCTAssertTrue(disconnected)
+        XCTAssertTrue(switched)
+        XCTAssertEqual(provider.menuBarTarget, "web-next")
+        XCTAssertTrue(sut.isMenuBarSelected(next))
+        sut.onChange = nil
+    }
+
+    func testExplicitManagedRefreshCanPassUnrelatedComparisonAndWaitsForItsOwnSlot() async throws {
+        let suite = "managed-manual-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let root = AppStoragePaths.claudeAccountsDirectory()
+        let first = root.appendingPathComponent(UUID().uuidString).path
+        let second = root.appendingPathComponent(UUID().uuidString).path
+        let person = UsageAccountIdentity(accountID: "a", organizationID: "personal")
+        let company = UsageAccountIdentity(accountID: "a", organizationID: "company")
+        let provider = FakeAccountProvider(
+            service: .claude, accounts: [("cli", .defaultLogin), (first, .directory), (second, .directory)],
+            menuBarTarget: "cli")
+        provider.identities = [first: person, second: company]
+        var prefs = UsageAccountPreferences()
+        prefs.managedClaudeLogins = [first: person, second: company]
+        XCTAssertTrue(prefs.save(to: defaults).accepted)
+        let sut = UsageAccountsController(
+            providers: [provider], defaults: defaults, isServiceEnabled: { _ in true })
+        let gate = UsageAccountFetchGate()
+        provider.beforeFetch = { reference in if reference == first { await gate.wait() } }
+        await sut.discoverAndWait()
+        let firstRow = try XCTUnwrap(sut.accounts[.claude]?.first { $0.identity == person })
+        let secondRow = try XCTUnwrap(sut.accounts[.claude]?.first { $0.identity == company })
+        sut.refreshIfNeeded()
+        try await waitUntil { provider.fetches == [first] }
+
+        let firstRecheck = sut.refreshManagedClaudeAccount(firstRow, interactive: true)
+        let secondRecheck = sut.refreshManagedClaudeAccount(secondRow, interactive: true)
+        await secondRecheck?.value
+        XCTAssertEqual(provider.fetches, [first, second])
+        XCTAssertEqual(provider.interactiveFetches, [false, true])
+        await gate.resume()
+        await firstRecheck?.value
+
+        XCTAssertEqual(provider.fetches, [first, second, first])
+        XCTAssertEqual(provider.interactiveFetches, [false, true, true])
+    }
+
     func testRapidClaudeSwitchUsesEachOrganizationsVerifiedCacheAndRejectsAnOldVerification() async throws {
         let provider = FakeAccountProvider(
             service: .claude, accounts: [("cli", .defaultLogin), ("web", .web)], menuBarTarget: "cli")
@@ -885,6 +1030,46 @@ final class UsageAccountsControllerTests: XCTestCase {
         XCTAssertTrue(sut.isMenuBarSelected(destination))
         XCTAssertEqual(reportedSelections, [destination.id])
         XCTAssertNil(sut.preferenceSaveError)
+    }
+
+    func testRejectedLegacyMenuBarSwitchKeepsTheManagedClaudeSelection() async throws {
+        let suite = "managed-rejected-switch-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let path = AppStoragePaths.claudeAccountsDirectory().appendingPathComponent(UUID().uuidString).path
+        let owner = UsageAccountIdentity(accountID: "owner", organizationID: "managed")
+        let source = UsageAccountSource(role: .directory, reference: path)
+        let selectedID = UsageAccount.id(service: .claude, identity: owner, source: source)
+        let provider = FakeAccountProvider(
+            service: .claude, accounts: [("cli", .defaultLogin), ("web", .web), (path, .directory)],
+            menuBarTarget: "cli")
+        provider.identities[path] = owner
+        var prefs = UsageAccountPreferences()
+        prefs.managedClaudeLogins = [path: owner]
+        prefs[.claude].menuBarAccountID = selectedID
+        prefs[.claude].isMenuBarAccountChosen = true
+        XCTAssertTrue(prefs.save(to: defaults).accepted)
+        let sut = UsageAccountsController(
+            providers: [provider], defaults: defaults, isAutomaticRefreshEnabled: { false },
+            isServiceEnabled: { _ in true })
+        await sut.discoverAndWait()
+        let web = try XCTUnwrap(sut.accounts[.claude]?.first { $0.source(.web) != nil })
+        var displaySelections: [String?] = []
+        sut.onClaudeDisplaySelection = { displaySelections.append($0?.id) }
+
+        provider.rejectMenuBarSwitch = true
+        sut.selectMenuBarAccount(web.id, for: .claude)
+        await sut.discoverAndWait()
+        XCTAssertEqual(sut.managedClaudeSelection?.id, selectedID)
+        XCTAssertEqual(UsageAccountPreferences.load(from: defaults)[.claude].menuBarAccountID, selectedID)
+        XCTAssertEqual(provider.menuBarTarget, "cli")
+        XCTAssertEqual(displaySelections, [])
+
+        provider.rejectMenuBarSwitch = false
+        sut.selectMenuBarAccount(web.id, for: .claude)
+        XCTAssertNil(sut.managedClaudeSelection)
+        XCTAssertTrue(sut.isMenuBarSelected(web))
+        XCTAssertEqual(displaySelections, [web.id])
     }
 
     func testConnectingClaudeWebLoginPublishesValidatedUsageWithoutAnotherFetch() async throws {
@@ -1667,11 +1852,13 @@ final class FakeAccountProvider: UsageAccountProvider, UsageAccountMenuBarPolicy
     var menuBarTarget: String?
     var preferredDefault: String?
     var fetches: [String] = []
+    var interactiveFetches: [Bool] = []
     var displayPayload: RuntimeProviderPayload?
     var revision: String?
     var fetchDelay: Duration?
     var beforeFetch: (@MainActor (String) async -> Void)?
     var failure: Error?
+    var failuresByReference: [String: Error] = [:]
     var returnedIdentities: [String: UsageAccountIdentity] = [:]
     var learnedIdentities: [String: UsageAccountIdentity] = [:]
     var validateBinding: (@MainActor (UsageAccountFetchBinding) async throws -> Void)?
@@ -1721,10 +1908,11 @@ final class FakeAccountProvider: UsageAccountProvider, UsageAccountMenuBarPolicy
 
     func fetchUsage(for account: UsageAccount, interactive: Bool) async throws -> UsageAccountFetchResult {
         fetches.append(account.sources[0].reference)
+        interactiveFetches.append(interactive)
         await beforeFetch?(account.sources[0].reference)
         if let fetchDelay { try await Task.sleep(for: fetchDelay) }
-        if let failure { throw failure }
         let source = account.sources[0]
+        if let failure = failuresByReference[source.reference] ?? failure { throw failure }
         let identity = returnedIdentities[source.reference] ?? account.identity
         return UsageAccountFetchResult(
             usage: UsageAccountUsage(fiveHour: .init(usedPercent: 10, resetsAt: nil)),

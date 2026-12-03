@@ -100,21 +100,26 @@ extension AppDelegate {
     }
 
     func updatePopoverViewModel() {
+        let snapshots = runtimeProviderSnapshots()
+        let claude = snapshots.first { $0.service == .claude }
+        let claudeCredits = claude.map {
+            usageAccountsController.selectedClaudeResetCredits(for: $0)
+        }
         for service in [PopoverService.claude, .codex] {
-            let receipt = currentResetCreditReceipt(for: service)
+            let receipt = service == .claude ? claudeCredits?.receipt : currentResetCreditReceipt(for: service)
             popoverViewModel.resetCreditReceipts[service] = receipt
             popoverViewModel.resetCreditNewness[service] = receipt != nil
         }
-        let snapshots = runtimeProviderSnapshots()
         var owners: [PopoverService: PopoverViewModel.DisplayedAccount] = [:]
         for snapshot in snapshots { owners[snapshot.service] = displayedAccount(for: snapshot) }
         popoverViewModel.displayedAccounts = owners
         popoverViewModel.update(
             snapshots: snapshots,
-            claudeHasReadyCredential: hasReadyClaudeCredential
+            claudeHasReadyCredential: hasReadyClaudeCredential,
+            claudeResetCredits: claudeCredits?.presentation ?? .unknown
         )
         popoverViewModel.systemStatus = systemStatus
-        popoverViewModel.nextUsageRetryAt = nextUsageRefreshAllowedAt
+        popoverViewModel.nextUsageRetryAt = claude?.nextRefreshAllowedAt
         popoverViewModel.multiAccount = multiAccountPresentations()
         refreshVisiblePopoverSizeForCurrentState()
     }

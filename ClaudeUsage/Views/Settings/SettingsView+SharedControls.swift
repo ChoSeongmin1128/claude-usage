@@ -258,6 +258,7 @@ extension SettingsView {
                 service: service,
                 claudeUsage: provider == .claude ? claudeLastUsage?() : nil,
                 claudeOverage: provider == .claude ? claudeLastOverage?() : nil,
+                claudeResetCredits: provider == .claude ? claudeResetCredits?() ?? .unknown : .unknown,
 
                 codexUsage: provider == .codex ? codexLastUsage?() : nil,
                 accountComparison: accountComparison?(service),
@@ -302,6 +303,7 @@ private struct ProviderPopoverDisplaySection: View {
     let service: PopoverService
     let claudeUsage: ClaudeUsageResponse?
     let claudeOverage: OverageSpendLimitResponse?
+    let claudeResetCredits: ClaudeResetCreditPresentation
     let codexUsage: CodexUsageResponse?
     let accountComparison: MultiAccountPresentation?
     let codexError: APIError?
@@ -318,6 +320,7 @@ private struct ProviderPopoverDisplaySection: View {
                 mode: selectedMode,
                 claudeUsage: claudeUsage,
                 claudeOverage: claudeOverage,
+                claudeResetCredits: claudeResetCredits,
 
                 codexUsage: codexUsage,
                 accountComparison: accountComparison,
@@ -362,7 +365,8 @@ private struct ProviderPopoverDisplaySection: View {
             claudeOverage: claudeOverage,
 
             codexUsage: codexUsage,
-            codexError: codexError
+            codexError: codexError,
+            claudeResetCredits: claudeResetCredits
         )
         return catalog.unavailableItemIDs(context: context)
     }
@@ -374,6 +378,7 @@ struct ProviderPopoverPreviewView: View {
     let mode: PopoverDisplayEditorMode
     let claudeUsage: ClaudeUsageResponse?
     let claudeOverage: OverageSpendLimitResponse?
+    var claudeResetCredits: ClaudeResetCreditPresentation = .unknown
     let codexUsage: CodexUsageResponse?
     let accountComparison: MultiAccountPresentation?
     let codexError: APIError?
@@ -388,7 +393,8 @@ struct ProviderPopoverPreviewView: View {
                 service: service, payload: payload, error: codexError,
                 credentialState: .usable, isDetected: true, canAttemptRefresh: true,
                 hasAuthError: codexError?.isDefinitiveAuthFailure == true, claudeOverage: claudeOverage)
-            let provider = MenuBarHoverUsageContent.catalogProvider(snapshot: snapshot, settings: settings)
+            let provider = MenuBarHoverUsageContent.catalogProvider(
+                snapshot: snapshot, settings: settings, claudeResetCredits: claudeResetCredits)
             MenuBarHoverUsageView(content: MenuBarHoverUsageContent(providers: provider.map { [$0] } ?? []))
                 .padding(AppDesign.Hover.inset).frame(width: AppDesign.Hover.width)
                 .background(.regularMaterial).clipShape(RoundedRectangle(cornerRadius: AppDesign.Radius.panel))
@@ -517,7 +523,8 @@ struct ProviderPopoverPreviewView: View {
             claudeOverage: claudeOverage,
 
             codexUsage: codexUsage,
-            codexError: codexError
+            codexError: codexError,
+            claudeResetCredits: claudeResetCredits
         )
     }
 

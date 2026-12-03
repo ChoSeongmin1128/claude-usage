@@ -285,6 +285,9 @@ enum PopoverLayoutMetrics {
         if case .accountGroup(let group) = section.payload {
             return accountGroupHeight(group, density: .standard)
         }
+        if case .status(let status) = section.payload, status.usesMetricRowHeight {
+            return standardSecondaryUsageRowHeight
+        }
         let count = section.displayRowCount
         return CGFloat(count) * standardSectionHeight(for: section.kind)
             + CGFloat(max(count - 1, 0)) * standardLaneSpacing

@@ -59,6 +59,7 @@ enum RuntimeProviderRefreshCoordinator {
         updatedAt: Date = Date()
     ) {
         state.cachedAccountObservation = nil
+        state.isClaudeDisplayPreviewUnverified = false
         state.lastSuccessfulPayload = payload
         state.lastSuccessfulAt = updatedAt
         state.consecutiveFailures = 0

@@ -805,11 +805,13 @@ actor ClaudeAPIService {
                             await self?.refreshClaudeCodeAccountProfile()
                         }
                     }
-                    return makeFetchOutcome(
+                    var outcome = makeFetchOutcome(
                         usage: usage,
                         source: .oauth,
                         accountID: requestAccountID,
                         attemptedSources: attemptedSources)
+                    outcome.readResetCredits = result.readResetCredits
+                    return outcome
                 } catch let apiError as APIError {
                     guard oauthRequestGeneration == claudeCodeCredentialGeneration else {
                         throw CancellationError()
@@ -1543,7 +1545,7 @@ actor ClaudeAPIService {
 
     private func fetchUsageViaOAuth(
         accessToken: String, requestGeneration: inout Int
-    ) async throws -> (usage: ClaudeUsageResponse, generation: Int) {
+    ) async throws -> (usage: ClaudeUsageResponse, generation: Int, readResetCredits: ClaudeOAuthResetCreditRead?) {
         // 첫 시도: 주어진 access token 으로 호출.
         // 401 (unauthorized) 가 오면 토큰이 만료되었을 가능성이 높으므로
         // refresh 를 1회 강제 시도하고 새 토큰으로 재호출한다. 같은 단일 fetchUsage 흐름
@@ -1565,7 +1567,7 @@ actor ClaudeAPIService {
     }
 
     private func performOAuthUsageRequest(accessToken: String) async throws -> (
-        usage: ClaudeUsageResponse, generation: Int
+        usage: ClaudeUsageResponse, generation: Int, readResetCredits: ClaudeOAuthResetCreditRead?
     ) {
         let generation = claudeCodeCredentialGeneration
         let requestAccountID = activeAccount?.id
@@ -1600,23 +1602,52 @@ actor ClaudeAPIService {
             throw apiError
         }
 
-        guard var usage = try? JSONDecoder().decode(ClaudeUsageResponse.self, from: data) else {
+        guard let usage = try? JSONDecoder().decode(ClaudeUsageResponse.self, from: data) else {
             let apiError = APIError.parseError
             health.recordFailure(.oauth, error: apiError)
             throw apiError
         }
-        if !queryRejected {
-            let creditsTransport = ClaudeHTTPTransport(
-                runner: transport.runner, timeout: ClaudeOAuthResetCreditLookup.timeout)
-            usage = await ClaudeOAuthResetCreditLookup.shared.supplement(usage, accessToken: accessToken) {
-                try await creditsTransport.send($0)
-            }
-            try Task.checkCancellation()
-            try validateOAuthCredential(accessToken: accessToken, generation: generation)
-            guard activeAccount?.id == requestAccountID else { throw CancellationError() }
-        }
         health.recordSuccess(.oauth)
-        return (usage, generation)
+        guard !queryRejected, usage.resetGrants?.availableCount() == nil,
+            let owner = currentRuntimeUsageAccountIdentity()?.mergeKey
+        else { return (usage, generation, nil) }
+        let context = sessionContextRevision
+        let read: ClaudeOAuthResetCreditRead = { [weak self] authorize in
+            guard let self else { return .skipped }
+            return await self.readOAuthResetCredits(
+                owner: owner, accessToken: accessToken, generation: generation, context: context, authorize: authorize)
+        }
+        return (usage, generation, read)
+    }
+
+    private func readOAuthResetCredits(
+        owner: String, accessToken: String, generation: Int, context: Int, authorize: ClaudeOAuthCreditAuthorization
+    ) async -> ClaudeOAuthResetCreditLookup.Outcome {
+        guard isCurrentOAuthCreditRead(owner: owner, generation: generation, context: context) else { return .skipped }
+        let result = await ClaudeOAuthResetCreditLookup.shared.read(owner: owner, accessToken: accessToken) { request in
+            guard await authorize() else { throw ClaudeOAuthResetCreditLookup.NotDispatched() }
+            return try await self.sendOAuthResetCreditRequest(
+                request, owner: owner, generation: generation, context: context)
+        }
+        return isCurrentOAuthCreditRead(owner: owner, generation: generation, context: context) ? result : .skipped
+    }
+
+    private func isCurrentOAuthCreditRead(owner: String, generation: Int, context: Int) -> Bool {
+        reloadActiveAccount()
+        return !Task.isCancelled && activeAccount?.kind == .claudeCodeExternal
+            && generation == claudeCodeCredentialGeneration
+            && context == sessionContextRevision && currentRuntimeUsageAccountIdentity()?.mergeKey == owner
+    }
+
+    private func sendOAuthResetCreditRequest(
+        _ request: URLRequest, owner: String, generation: Int, context: Int
+    ) async throws -> (Data, URLResponse) {
+        guard isCurrentOAuthCreditRead(owner: owner, generation: generation, context: context) else {
+            throw ClaudeOAuthResetCreditLookup.NotDispatched()
+        }
+        let creditsTransport = ClaudeHTTPTransport(
+            runner: transport.runner, timeout: ClaudeOAuthResetCreditLookup.timeout)
+        return try await creditsTransport.send(request)
     }
 
     private func readSystemOAuthAccessToken() async throws -> String? {

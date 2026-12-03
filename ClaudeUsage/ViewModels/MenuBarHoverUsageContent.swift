@@ -46,7 +46,10 @@ struct MenuBarHoverUsageContent: Equatable {
 
     var hasMixedBasis: Bool { Set(providers.map(\.basis)).count > 1 }
 
-    static func catalogProvider(snapshot: RuntimeProviderSnapshot, settings: AppSettings) -> Provider? {
+    static func catalogProvider(
+        snapshot: RuntimeProviderSnapshot, settings: AppSettings,
+        claudeResetCredits: ClaudeResetCreditPresentation = .unknown
+    ) -> Provider? {
         guard let catalog = UsageItemCatalogRegistry.catalog(for: snapshot.service) else { return nil }
         let selected = settings.displayItems(for: snapshot.service, surface: .hover).filter(\.visible)
         guard !selected.isEmpty else { return nil }
@@ -56,9 +59,17 @@ struct MenuBarHoverUsageContent: Equatable {
             claudeUsage: snapshot.claudeUsage, claudeOverage: snapshot.claudeOverage,
             codexUsage: snapshot.codexUsage, codexError: snapshot.error,
             claudeOverageUpdatedAt: snapshot.claudeOverageUpdatedAt,
-            claudeOverageIsStale: snapshot.claudeOverageIsStale, quotaAvailability: quota)
+            claudeOverageIsStale: snapshot.claudeOverageIsStale,
+            claudeResetCredits: claudeResetCredits, quotaAvailability: quota)
         let items = selected.flatMap { config -> [Item] in
             let sections = catalog.expandedSections(for: config.id, context: context)
+            if snapshot.service == .claude, config.id == "claudeResetCredits",
+                case .lastConfirmed = claudeResetCredits,
+                var historical = sections.first.flatMap(item)
+            {
+                historical.isUnknown = false
+                return [historical]
+            }
             if !sections.isEmpty { return sections.compactMap(item) }
             // A selected field that is not reported stays visible as unknown.
             let title = catalog.displayName(for: config.id) ?? config.displayName

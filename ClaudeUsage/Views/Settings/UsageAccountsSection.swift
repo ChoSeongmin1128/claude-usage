@@ -598,6 +598,7 @@ struct UsageAccountsSection: View {
         if controller.recoveryNotice(for: account) != nil { return "다시 연결 필요" }
         let issue = controller.states[account.id]?.issue
         if issue == .loginExpired { return "로그인 만료" }
+        if issue == .manualRefreshRequired { return "사용량 다시 확인 필요" }
         if issue == .needsPermission { return "조회 권한 필요" }
         guard isMultiAccountEnabled else { return "" }
         if hidden { return "숨김" }
@@ -609,6 +610,7 @@ struct UsageAccountsSection: View {
         case .stale: return UsageStatusLabel.previousValue
         case .failed: return "확인 실패"
         case .loginExpired: return "로그인 만료"
+        case .manualRefreshRequired: return "사용량 다시 확인 필요"
         case .needsPermission: return "허용 필요"
         case .executableNotFound: return "Claude Code 없음"
         case .archived: return "보관"

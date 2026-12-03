@@ -15,6 +15,8 @@ nonisolated enum ClaudeWebUsageFetcher {
     struct Result: Sendable {
         let identity: UsageAccountIdentity
         let usage: ClaudeUsageResponse
+        var readResetCredits: ClaudeOAuthResetCreditRead? = nil
+        var profileMetadata: ClaudeProfileMetadata? = nil
     }
 
     static func fetch(
@@ -75,8 +77,8 @@ nonisolated enum ClaudeWebUsageFetcher {
     }
 
     static func fetchOAuthUsage(
-        accessToken: String, session: URLSession = .shared, creditLookup: ClaudeOAuthResetCreditLookup = .shared
-    ) async throws -> ClaudeUsageResponse {
+        accessToken: String, session: URLSession = .shared
+    ) async throws -> (usage: ClaudeUsageResponse, allowsCreditRead: Bool) {
         var request = URLRequest(
             url: ClaudeEndpoints.oauthUsageURL, cachePolicy: .reloadIgnoringLocalCacheData,
             timeoutInterval: ClaudeEndpoints.requestTimeout)
@@ -92,17 +94,19 @@ nonisolated enum ClaudeWebUsageFetcher {
         guard let usage = try? JSONDecoder().decode(ClaudeUsageResponse.self, from: data) else {
             throw UsageAccountFetchError.unavailable
         }
-        guard !queryRejected else { return usage }
-        let result = await creditLookup.supplement(usage, accessToken: accessToken) {
-            try await session.data(for: $0)
-        }
         try Task.checkCancellation()
-        return result
+        return (usage, !queryRejected && usage.resetGrants?.availableCount() == nil)
     }
 
     /// 토큰 주인. 서버가 계정 UUID와 조직 UUID를 주지 않으면 확인하지 못한 것으로 본다.
     static func fetchOAuthOwner(accessToken: String, session: URLSession = .shared) async throws
         -> UsageAccountIdentity
+    {
+        try await fetchOAuthOwnerProfile(accessToken: accessToken, session: session).identity
+    }
+
+    private static func fetchOAuthOwnerProfile(accessToken: String, session: URLSession) async throws
+        -> (identity: UsageAccountIdentity, metadata: ClaudeProfileMetadata)
     {
         var request = URLRequest(
             url: ClaudeEndpoints.oauthProfileURL, cachePolicy: .reloadIgnoringLocalCacheData,
@@ -113,9 +117,16 @@ nonisolated enum ClaudeWebUsageFetcher {
             let accountID = nonEmpty(profile.account?.uuid),
             let organizationID = nonEmpty(profile.organization?.uuid)
         else { throw UsageAccountFetchError.unavailable }
-        return UsageAccountIdentity(
+        let identity = UsageAccountIdentity(
             accountID: accountID, organizationID: organizationID, email: nonEmpty(profile.account?.email),
             organizationName: nonEmpty(profile.organization?.name))
+        let metadata = ClaudeProfileMetadata(
+            organizationUUID: organizationID,
+            subscriptionType: profile.organization?.organizationType,
+            rateLimitTier: profile.organization?.rateLimitTier,
+            hasExtraUsageEnabled: profile.organization?.hasExtraUsageEnabled,
+            billingType: profile.organization?.billingType, lastUpdatedAt: Date())
+        return (identity, metadata)
     }
 
     /// 캐시를 거치는 토큰 주인 조회. 확인하지 못하면 nil이다.
@@ -130,12 +141,23 @@ nonisolated enum ClaudeWebUsageFetcher {
     static func fetchOAuthUsageWithOwner(
         accessToken: String, expectedIdentity: UsageAccountIdentity? = nil, session: URLSession = .shared
     ) async throws -> Result {
-        let identity = try await fetchOAuthOwner(accessToken: accessToken, session: session)
+        let (identity, metadata) = try await fetchOAuthOwnerProfile(accessToken: accessToken, session: session)
         if let expectedIdentity, !UsageAccountFetchBinding.matches(expected: expectedIdentity, observed: identity) {
             throw UsageAccountFetchError.accountChanged
         }
-        let usage = try await fetchOAuthUsage(accessToken: accessToken, session: session)
-        return Result(identity: identity, usage: usage)
+        let result = try await fetchOAuthUsage(accessToken: accessToken, session: session)
+        let read: ClaudeOAuthResetCreditRead?
+        if result.allowsCreditRead, let owner = identity.mergeKey {
+            read = { authorize in
+                await ClaudeOAuthResetCreditLookup.shared.read(owner: owner, accessToken: accessToken) {
+                    guard await authorize() else { throw ClaudeOAuthResetCreditLookup.NotDispatched() }
+                    return try await session.data(for: $0)
+                }
+            }
+        } else {
+            read = nil
+        }
+        return Result(identity: identity, usage: result.usage, readResetCredits: read, profileMetadata: metadata)
     }
 
     private static func nonEmpty(_ value: String?) -> String? {
