@@ -3,7 +3,10 @@ import AppKit
 extension AppDelegate {
     func resetCreditSummary(for service: PopoverService) -> ResetCreditSummary? {
         switch service {
-        case .claude: return ResetCreditSummary.claude(runtimeProviderSnapshot(for: .claude).claudeUsage)
+        case .claude:
+            let snapshot = runtimeProviderSnapshot(for: .claude)
+            return usageAccountsController.freshClaudeCredits(
+                snapshot.lastSuccessfulMetadata?.account, fetchedAt: snapshot.lastUpdated)?.summary
         case .codex: return ResetCreditSummary.codex(runtimeProviderSnapshot(for: .codex).codexUsage)
         case .antigravity: return nil
         }
@@ -11,13 +14,7 @@ extension AppDelegate {
 
     func resetCreditBadge(for kind: AppProviderKind) -> MenuBarResetCreditBadge? {
         guard let service = kind.runtimeService else { return nil }
-        if service == .claude {
-            let snapshot = runtimeProviderSnapshot(for: .claude)
-            guard snapshot.freshness == .fresh,
-                usageAccountsController.canDisplayFreshClaudeCredits(
-                    snapshot.lastSuccessfulMetadata?.account, fetchedAt: snapshot.lastUpdated)
-            else { return nil }
-        }
+        if service == .claude, runtimeProviderSnapshot(for: .claude).freshness != .fresh { return nil }
         return MenuBarResetCreditBadge.resolve(
             summary: resetCreditSummary(for: service),
             isNew: currentResetCreditReceipt(for: service) != nil,
@@ -48,11 +45,12 @@ extension AppDelegate {
 
     func currentResetCreditReceipt(for service: PopoverService) -> ResetCreditSeenReceipt? {
         let snapshot = runtimeProviderSnapshot(for: service)
-        if service == .claude,
-            !usageAccountsController.canDisplayFreshClaudeCredits(
-                snapshot.lastSuccessfulMetadata?.account, fetchedAt: snapshot.lastUpdated)
-        {
-            return nil
+        if service == .claude {
+            guard snapshot.freshness == .fresh,
+                let credits = usageAccountsController.freshClaudeCredits(
+                    snapshot.lastSuccessfulMetadata?.account, fetchedAt: snapshot.lastUpdated)
+            else { return nil }
+            return usageAccountsController.claudeCreditReceipt(for: credits.account, summary: credits.summary)
         }
         return usageAccountsController.resetCreditPresentation(
             payload: snapshot.displayPayload, service: service,

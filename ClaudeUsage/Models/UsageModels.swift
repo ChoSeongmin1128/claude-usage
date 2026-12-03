@@ -15,7 +15,7 @@ nonisolated struct ClaudeUsageResponse: Codable, Sendable {
     let sevenDayOpus: UsageWindow?    // 레거시 필드 (limits[]로 대체 중)
     let scopedLimits: [ClaudeScopedLimit]
     let extraUsage: OverageSpendLimitResponse?
-    let resetGrants: ClaudeResetGrants?
+    var resetGrants: ClaudeResetGrants?
     /// 5시간 창이 왔지만 읽지 못한 경우. 이때는 주간 값으로 대신 채우지 않는다.
     let hasMalformedSessionWindow: Bool
     /// 추가 사용량 항목이 왔지만 읽지 못한 경우. 항목이 없을 때와 달리 '꺼짐'으로 보지 않는다.

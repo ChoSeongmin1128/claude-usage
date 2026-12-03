@@ -74,15 +74,16 @@ nonisolated enum ClaudeWebUsageFetcher {
             usage: usage)
     }
 
-    static func fetchOAuthUsage(accessToken: String, session: URLSession = .shared) async throws
-        -> ClaudeUsageResponse
-    {
+    static func fetchOAuthUsage(
+        accessToken: String, session: URLSession = .shared, creditLookup: ClaudeOAuthResetCreditLookup = .shared
+    ) async throws -> ClaudeUsageResponse {
         var request = URLRequest(
             url: ClaudeEndpoints.oauthUsageURL, cachePolicy: .reloadIgnoringLocalCacheData,
             timeoutInterval: ClaudeEndpoints.requestTimeout)
         ClaudeEndpoints.applyOAuthHeaders(to: &request, accessToken: accessToken)
         var (data, response) = try await session.data(for: request)
-        if ClaudeResetCreditDiagnostics.recordOAuthQueryResponse(data, response: response) {
+        let queryRejected = ClaudeResetCreditDiagnostics.recordOAuthQueryResponse(data, response: response)
+        if queryRejected {
             request.url = ClaudeEndpoints.oauthUsageURLWithoutResetCredits
             (data, response) = try await session.data(for: request)
             ClaudeResetCreditDiagnostics.record(data, response: response, route: .oauth, query: .withoutQueryFallback)
@@ -91,7 +92,12 @@ nonisolated enum ClaudeWebUsageFetcher {
         guard let usage = try? JSONDecoder().decode(ClaudeUsageResponse.self, from: data) else {
             throw UsageAccountFetchError.unavailable
         }
-        return usage
+        guard !queryRejected else { return usage }
+        let result = await creditLookup.supplement(usage, accessToken: accessToken) {
+            try await session.data(for: $0)
+        }
+        try Task.checkCancellation()
+        return result
     }
 
     /// 토큰 주인. 서버가 계정 UUID와 조직 UUID를 주지 않으면 확인하지 못한 것으로 본다.

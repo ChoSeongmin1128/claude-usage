@@ -431,8 +431,14 @@ final class UsageAccountsController: ObservableObject {
         return preview
     }
     private var resetCreditObservations: [String: (fetchedAt: Date, summary: ResetCreditSummary?)] = [:]
-    private var claudeCreditReadings: [String: (source: UsageAccountSource, date: Date, summary: ResetCreditSummary?)] =
-        [:]
+    private struct ClaudeCreditReading {
+        let source: UsageAccountSource
+        let date: Date
+        let usage: ClaudeUsageResponse?
+        let primary: (source: UsageAccountSource, date: Date)?
+    }
+    private var claudeCreditReadings: [String: ClaudeCreditReading] = [:]
+    private var nextClaudeWebCreditAttempt: [ServerRetryScope: Date] = [:]
 
     private func matchesClaudeCreditSource(_ source: UsageAccountSource, account: UsageAccount) -> Bool {
         account.identity.mergeKey != nil
@@ -444,7 +450,8 @@ final class UsageAccountsController: ObservableObject {
     }
 
     func recordClaudeCreditReading(
-        _ candidate: UsageAccountCandidate, payload: RuntimeProviderPayload?, now: Date
+        _ candidate: UsageAccountCandidate, payload: RuntimeProviderPayload?, now: Date,
+        supplementing primary: (source: UsageAccountSource, date: Date)? = nil
     ) {
         guard let owner = candidate.identity.mergeKey,
             let account = accounts[.claude]?.first(where: {
@@ -453,7 +460,9 @@ final class UsageAccountsController: ObservableObject {
             claudeCreditReadings[account.id].map({ $0.date <= now }) ?? true
         else { return }
         let summary = ResetCreditSummary.observed(payload, now: now)
-        claudeCreditReadings[account.id] = (candidate.source, now, summary)
+        let usage: ClaudeUsageResponse?
+        if summary != nil, case .claude(let response) = payload { usage = response } else { usage = nil }
+        claudeCreditReadings[account.id] = .init(source: candidate.source, date: now, usage: usage, primary: primary)
         observeResetCredits(
             payload: payload, accountKey: account.id, fetchedAt: now,
             claudeObservation: summary.map {
@@ -466,7 +475,8 @@ final class UsageAccountsController: ObservableObject {
     {
         if let reading = claudeCreditReadings[account.id], reading.date <= now,
             now.timeIntervalSince(reading.date) <= Self.refreshInterval,
-            matchesClaudeCreditSource(reading.source, account: account), let current = reading.summary
+            matchesClaudeCreditSource(reading.source, account: account),
+            let current = ResetCreditSummary.claude(reading.usage, now: now)
         {
             return (current, nil)
         }
@@ -483,16 +493,26 @@ final class UsageAccountsController: ObservableObject {
         return ResetCreditSeenStore.receipt(service: .claude, accountKey: account.id, defaults: defaults)
     }
 
-    func canDisplayFreshClaudeCredits(_ candidate: UsageAccountCandidate?, fetchedAt: Date?) -> Bool {
+    func freshClaudeCredits(_ candidate: UsageAccountCandidate?, fetchedAt: Date?, now: Date = Date())
+        -> (account: UsageAccount, summary: ResetCreditSummary)?
+    {
         guard let candidate, let fetchedAt,
             let account = accounts[.claude]?.first(where: {
                 $0.identity.mergeKey == candidate.identity.mergeKey
                     && matchesClaudeCreditSource(candidate.source, account: $0)
             }),
-            let reading = claudeCreditReadings[account.id], reading.date == fetchedAt, reading.summary != nil
-        else { return false }
-        return matchesClaudeCreditSource(reading.source, account: account)
-            && reading.source.role == candidate.source.role && reading.source.reference == candidate.source.reference
+            let reading = claudeCreditReadings[account.id],
+            let summary = ResetCreditSummary.claude(reading.usage, now: now),
+            reading.date <= now, now.timeIntervalSince(reading.date) <= Self.refreshInterval,
+            matchesClaudeCreditSource(reading.source, account: account)
+        else { return nil }
+        let primary = reading.primary ?? (reading.source, reading.date)
+        guard primary.source.role == candidate.source.role, primary.source.reference == candidate.source.reference,
+            (primary.source.organizationID ?? account.identity.organizationID)
+                == (candidate.source.organizationID ?? account.identity.organizationID),
+            primary.date == fetchedAt
+        else { return nil }
+        return (account, summary)
     }
     var onClaudeDisplaySelection: ((UsageAccount?) -> Void)?
     private var successfulBindings: [String: UsageAccountFetchBinding] = [:]
@@ -1512,11 +1532,12 @@ final class UsageAccountsController: ObservableObject {
 
     @discardableResult
     private func enqueueRefresh(
+        waitsForUsage: Bool = true,
         _ operation: @escaping @MainActor (UsageAccountsController) async -> Void
     ) -> Task<Void, Never>? {
         guard !isStopped else { return nil }
         let id = UUID()
-        let previous = refreshTask
+        let previous = waitsForUsage ? refreshTask : nil
         let task = Task { [weak self] in
             await previous?.value
             guard let self else { return }
@@ -1524,7 +1545,7 @@ final class UsageAccountsController: ObservableObject {
             guard !self.isStopped, !Task.isCancelled else { return }
             await operation(self)
         }
-        refreshTask = task
+        if waitsForUsage { refreshTask = task }
         refreshTasks[id] = task
         return task
     }
@@ -1643,6 +1664,17 @@ final class UsageAccountsController: ObservableObject {
             let learned = rememberLearnedIdentity(result)
             onChange?()
             if learned { rediscover() }
+            if let managedSource, result.binding.account.source == managedSource,
+                let claude = provider as? ClaudeUsageAccountProvider,
+                let webSource = claude.webResetCreditSource(for: destination),
+                ResetCreditSummary.observed(result.displayPayload, now: fetchedAt) == nil
+            {
+                enqueueRefresh(waitsForUsage: false) { controller in
+                    await controller.refreshManagedClaudeWebCredits(
+                        for: destination, oauthBinding: result.binding, webSource: webSource,
+                        oauthFetchedAt: fetchedAt, provider: claude)
+                }
+            }
             return
         } catch UsageAccountFetchError.accountChanged {
             guard !Task.isCancelled, managedSource == nil || managedClaudeSource(for: account) == managedSource else {
@@ -1691,6 +1723,61 @@ final class UsageAccountsController: ObservableObject {
         if state.issue != nil, !isAppManagedClaude(account) { displayObservations[account.id] = nil }
         states[account.id] = state
         onChange?()
+    }
+
+    func refreshManagedClaudeWebCredits(
+        for account: UsageAccount, oauthBinding: UsageAccountFetchBinding, webSource: UsageAccountSource,
+        oauthFetchedAt: Date, provider: ClaudeUsageAccountProvider
+    ) async {
+        guard let organization = account.identity.organizationID, let oauthProvider = self.provider(for: .claude),
+            let owner = account.identity.mergeKey, oauthBinding.account.identity.mergeKey == owner
+        else { return }
+        let scope = ServerRetryScope.claudeWeb(reference: webSource.reference, organization: organization)
+        let isCurrent: @MainActor @Sendable () -> Bool = { [self] in
+            guard !isStopped, !Task.isCancelled,
+                let current = self.accounts[.claude]?.first(where: { $0.id == account.id }),
+                current.identity.mergeKey == owner, current.sources.contains(webSource),
+                self.managedClaudeSource(for: current) == oauthBinding.account.source, self.canRefresh(current),
+                self.states[account.id]?.fetchedAt == oauthFetchedAt, self.states[account.id]?.issue == nil,
+                self.claudeCreditReadings[account.id]?.date == oauthFetchedAt,
+                self.claudeCreditReadings[account.id]?.usage == nil
+            else { return false }
+            return true
+        }
+        let now = Date()
+        nextClaudeWebCreditAttempt = nextClaudeWebCreditAttempt.filter { $0.value > now }
+        guard isCurrent(), serverRetryDeadline(for: scope) == nil, nextClaudeWebCreditAttempt[scope] == nil else {
+            return
+        }
+        nextClaudeWebCreditAttempt[scope] = now.addingTimeInterval(3 * Self.refreshInterval)
+        do {
+            guard
+                let web = try await provider.fetchWebResetCredits(
+                    for: account, source: webSource,
+                    beforeUsageRequest: {
+                        guard isCurrent() else { throw CancellationError() }
+                        if let deadline = self.serverRetryDeadline(for: scope) {
+                            throw ClaudeWebUsageDeferred(deadline: deadline, scope: scope)
+                        }
+                    })
+            else { return }
+            let payload = RuntimeProviderPayload.claude(web.usage)
+            let observedAt = Date()
+            guard ResetCreditSummary.observed(payload, now: observedAt) != nil else { return }
+            try await oauthProvider.validateFetchBinding(oauthBinding)
+            guard isCurrent(), provider.isCurrentWebResetCreditBinding(web.binding) else { return }
+            recordClaudeCreditReading(
+                web.binding.account, payload: payload, now: observedAt,
+                supplementing: (oauthBinding.account.source, oauthFetchedAt))
+            onChange?()
+        } catch let rateLimit as ClaudeWebUsageRateLimit {
+            if isCurrent(), let retryAfter = rateLimit.retryAfter {
+                recordServerRetry(
+                    retryAfter, for: .claudeWeb(reference: webSource.reference, organization: rateLimit.organizationID))
+            }
+        } catch {
+            // The OAuth quota and previous credit history survive an optional web failure.
+        }
     }
 
     private func canRefresh(_ account: UsageAccount, isCLIRecheck: Bool = false) -> Bool {
