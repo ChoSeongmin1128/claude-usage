@@ -384,6 +384,52 @@ final class UsageAccountsController: ObservableObject {
         let credentialRevision: String?
     }
     private var displayObservations: [String: DisplayObservation] = [:]
+    // A row may combine multiple login sources. Preserve each verified reading for the display path.
+    private var claudeDisplayObservations: [String: [UsageAccountSource: DisplayObservation]] = [:]
+
+    private func saveDisplayObservation(_ observation: DisplayObservation, for account: UsageAccount) {
+        displayObservations[account.id] = observation
+        if account.service == .claude, let source = observation.metadata.account?.source {
+            claudeDisplayObservations[account.id, default: [:]][source] = observation
+        }
+    }
+
+    private func matchesClaudeObservation(_ observation: DisplayObservation, account: UsageAccount) -> Bool {
+        guard let binding = observation.metadata.account, let owner = account.identity.mergeKey else { return false }
+        return binding.identity.mergeKey == owner && matchesClaudeCreditSource(binding.source, account: account)
+    }
+
+    private func claudeDisplayObservation(
+        for account: UsageAccount, preferredSource: UsageAccountSource?, allowOtherSources: Bool,
+        now: Date
+    ) -> DisplayObservation? {
+        let readings = (claudeDisplayObservations[account.id] ?? [:]).values.filter {
+            $0.fetchedAt <= now && matchesClaudeObservation($0, account: account)
+        }
+        if let preferredSource,
+            let exact = readings.filter({
+                $0.metadata.account?.source == preferredSource
+            }).max(by: { $0.fetchedAt < $1.fetchedAt })
+        {
+            return exact
+        }
+        guard allowOtherSources else { return nil }
+        return readings.max(by: { $0.fetchedAt < $1.fetchedAt })
+    }
+
+    private func claudeDisplayState(
+        _ observation: DisplayObservation, account: UsageAccount, now: Date, historical: Bool
+    ) -> RuntimeProviderState {
+        let state = states[account.id]
+        var preview = RuntimeProviderState(
+            payload: observation.payload, lastUpdated: observation.fetchedAt,
+            lastSuccessfulMetadata: observation.metadata)
+        let recent =
+            state?.fetchedAt == observation.fetchedAt && state?.issue == nil
+            && state?.consecutiveFailures == 0 && state?.isExpired(at: now, maxAge: Self.refreshInterval) == false
+        preview.cachedAccountObservation = !historical && recent ? .recent : .stale
+        return preview
+    }
     private var resetCreditObservations: [String: (fetchedAt: Date, summary: ResetCreditSummary?)] = [:]
     private var claudeCreditReadings: [String: (source: UsageAccountSource, date: Date, summary: ResetCreditSummary?)] =
         [:]
@@ -619,9 +665,11 @@ final class UsageAccountsController: ObservableObject {
         // Keep quota and its display payload together for the verified owner.
         states[row.id] = UsageAccountState(usage: usage, fetchedAt: now, attemptedAt: now)
         if let payload {
-            displayObservations[row.id] = DisplayObservation(
-                payload: payload, metadata: metadata ?? .init(account: account), fetchedAt: now,
-                credentialRevision: credentialRevision)
+            saveDisplayObservation(
+                .init(
+                    payload: payload, metadata: metadata ?? .init(account: account), fetchedAt: now,
+                    credentialRevision: credentialRevision),
+                for: row)
         } else {
             displayObservations[row.id] = nil
         }
@@ -694,6 +742,7 @@ final class UsageAccountsController: ObservableObject {
     /// CLI folders are mutable even while the discovered list is unchanged. Never publish their
     /// cached numbers until the local credential has been checked against the original observation.
     func verifiedDisplay(_ preview: RuntimeProviderState?, for service: PopoverService) async -> RuntimeProviderState? {
+        if service == .claude { return await verifiedClaudeDisplay(preview) }
         guard let preview, let candidate = preview.lastSuccessfulMetadata?.account,
             let row = accounts[service]?.first(where: { $0.matches(candidate) }), isMenuBarSelected(row),
             let provider = provider(for: service), let observation = displayObservations[row.id],
@@ -720,6 +769,27 @@ final class UsageAccountsController: ObservableObject {
         return rechecked
     }
 
+    private func verifiedClaudeDisplay(_ preview: RuntimeProviderState?) async -> RuntimeProviderState? {
+        guard let candidate = preview?.lastSuccessfulMetadata?.account,
+            let row = accounts[.claude]?.first(where: { $0.matches(candidate) }),
+            let provider = provider(for: .claude),
+            let observation = claudeDisplayObservations[row.id]?[candidate.source],
+            let revision = observation.credentialRevision, observation.fetchedAt == preview?.lastSuccessfulAt,
+            isMenuBarSelected(row)
+        else { return nil }
+        do {
+            try await provider.validateFetchBinding(.init(account: candidate, credentialRevision: revision))
+        } catch {
+            // A changed credential makes the old reading historical, without discarding the confirmed owner's history.
+            return nil
+        }
+        guard !Task.isCancelled, let current = accounts[.claude]?.first(where: { $0.matches(candidate) }),
+            let rechecked = cachedClaudeDisplayState(for: current),
+            rechecked.lastSuccessfulAt == observation.fetchedAt, rechecked.lastSuccessfulMetadata?.account == candidate
+        else { return nil }
+        return rechecked
+    }
+
     func hasCompleteCachedDisplay(_ preview: RuntimeProviderState) -> Bool {
         guard preview.cachedAccountObservation == .recent else { return false }
         switch preview.lastSuccessfulPayload {
@@ -734,7 +804,12 @@ final class UsageAccountsController: ObservableObject {
     }
 
     func forgetDisplayObservation(for service: PopoverService) {
-        if let selected = accounts[service]?.first(where: isMenuBarSelected) { displayObservations[selected.id] = nil }
+        guard let selected = accounts[service]?.first(where: isMenuBarSelected) else { return }
+        displayObservations[selected.id] = nil
+        if service == .claude {
+            // Preserve the old reading as history while preventing a rejected login from restoring it as current.
+            states[selected.id]?.issue = .loginExpired
+        }
     }
 
     func cachedCodexDisplayState(for target: CodexMenuBarTarget) -> RuntimeProviderState? {
@@ -764,8 +839,21 @@ final class UsageAccountsController: ObservableObject {
             current == ClaudeAccountStore.claudeCodeExternalAccountID
             ? row.source(.defaultLogin)
             : row.sources.first { $0.role == .web && $0.reference == current }
-        guard let source else { return nil }
-        return cachedDisplayState(for: row, source: source)
+        let now = Date()
+        guard isMenuBarSelected(row), let source,
+            let observation = claudeDisplayObservation(
+                for: row, preferredSource: source, allowOtherSources: false, now: now)
+        else { return nil }
+        return claudeDisplayState(observation, account: row, now: now, historical: false)
+    }
+
+    func historicalClaudeDisplayState(for row: UsageAccount) -> RuntimeProviderState? {
+        let now = Date()
+        guard row.service == .claude, isMenuBarSelected(row),
+            let observation = claudeDisplayObservation(
+                for: row, preferredSource: nil, allowOtherSources: true, now: now)
+        else { return nil }
+        return claudeDisplayState(observation, account: row, now: now, historical: true)
     }
 
     /// Publish the quota already read during connection once its saved login and row agree.
@@ -950,6 +1038,9 @@ final class UsageAccountsController: ObservableObject {
                 await self?.discover()
             } while !Task.isCancelled && self?.needsAnotherDiscovery == true
             self?.discoveryTask = nil
+            if let self, hasManagedClaudeSelection, managedClaudeSelection == nil {
+                onChange?()
+            }
         }
         discoveryTask = task
         return task
@@ -1057,6 +1148,13 @@ final class UsageAccountsController: ObservableObject {
         // A removed or reconnected source must acquire a new observation before it can seed a display.
         for (service, rows) in found {
             let ids = Set(rows.map(\.id))
+            if service == .claude {
+                claudeDisplayObservations = Dictionary(
+                    uniqueKeysWithValues: rows.compactMap { row in
+                        guard let prior = claudeDisplayObservations[row.id] else { return nil }
+                        return (row.id, prior.filter { matchesClaudeObservation($0.value, account: row) })
+                    })
+            }
             displayObservations = displayObservations.filter { key, _ in
                 !key.hasPrefix(service.rawValue + ":") || ids.contains(key)
             }
@@ -1084,33 +1182,41 @@ final class UsageAccountsController: ObservableObject {
         guard hasManagedClaudeSelection else { return nil }
         let account = managedClaudeSelection
         let state = account.flatMap { states[$0.id] }
-        let source = account.flatMap(managedClaudeSource)
-        let observation = account.flatMap { displayObservations[$0.id] }
-        let verified = observation.flatMap { observation in
-            guard let account, let source, let candidate = observation.metadata.account,
-                candidate.source == source, account.matches(candidate), state?.fetchedAt == observation.fetchedAt
-            else { return nil as DisplayObservation? }
-            return observation
+        let isLoading = account.map { queued.contains($0.id) } ?? (discoveryTask != nil)
+        let now = Date()
+        let cached = account.flatMap { row -> RuntimeProviderState? in
+            let source = managedClaudeSource(for: row)
+            guard
+                let observation = claudeDisplayObservation(
+                    for: row, preferredSource: source, allowOtherSources: true, now: now)
+            else { return nil }
+            return claudeDisplayState(
+                observation, account: row, now: now,
+                historical: isLoading || observation.metadata.account?.source != source)
         }
         let issue: APIError? =
             switch state?.issue {
             case .loginExpired: .claudeCodeReauthenticationRequired
             case .needsPermission: .permissionDenied("해당 계정의 키체인 접근을 확인하세요.")
             case .executableNotFound: .claudeCodeExecutableNotFound
-            case nil: state.map { $0.consecutiveFailures > 0 } == true ? .networkError("사용량을 다시 확인하는 중입니다.") : nil
+            case nil:
+                if account == nil && discoveryTask == nil {
+                    .claudeCodeCredentialUnavailable
+                } else if state.map({ $0.consecutiveFailures > 0 }) == true {
+                    .networkError("사용량을 다시 확인하는 중입니다.")
+                } else {
+                    nil
+                }
             }
-        let isLoading = account.map { queued.contains($0.id) } ?? true
         let nextAllowed = account.flatMap { serverRetryDeadline(for: retryScope(for: $0)) ?? retryNotBefore[$0.id] }
-        let age: AccountObservationAge? = verified.map { _ in
-            state?.isExpired(at: Date(), maxAge: Self.refreshInterval) == false && issue == nil ? .recent : .stale
-        }
         return RuntimeProviderSnapshot(
-            service: .claude, payload: verified?.payload, error: issue, isLoading: isLoading,
-            lastUpdated: verified?.fetchedAt, nextRefreshAllowedAt: nextAllowed,
+            service: .claude, payload: cached?.lastSuccessfulPayload, error: issue, isLoading: isLoading,
+            lastUpdated: cached?.lastSuccessfulAt, nextRefreshAllowedAt: nextAllowed,
             credentialState: state?.issue == .loginExpired ? .refreshable : .usable,
             isDetected: true, canAttemptRefresh: true, hasAuthError: state?.issue == .loginExpired,
-            lastSuccessfulMetadata: verified?.metadata, consecutiveFailures: state?.consecutiveFailures ?? 0,
-            cachedAccountObservation: age)
+            lastSuccessfulMetadata: cached?.lastSuccessfulMetadata,
+            consecutiveFailures: state?.consecutiveFailures ?? 0,
+            cachedAccountObservation: cached?.cachedAccountObservation)
     }
 
     func refreshManagedClaudeSelection(force: Bool, interactive: Bool = false) -> Task<Void, Never>? {
@@ -1161,6 +1267,7 @@ final class UsageAccountsController: ObservableObject {
 
     func showInMenuBar(_ account: UsageAccount) {
         if isAppManagedClaude(account) {
+            let wasManaged = hasManagedClaudeSelection
             guard
                 changeUserPreferences({
                     $0[.claude].menuBarAccountID = account.id
@@ -1169,8 +1276,9 @@ final class UsageAccountsController: ObservableObject {
                     $0.archived.remove(account.id)
                 })
             else { return }
-            onChange?()
-            _ = refreshManagedClaudeSelection(force: false)
+            if !wasManaged { onEnterManagedClaudeDisplay?() }
+            let hasCurrentReading = managedClaudeSnapshot()?.cachedAccountObservation == .recent
+            if refreshManagedClaudeSelection(force: !hasCurrentReading) == nil { onChange?() }
             return
         }
         if account.service == .codex {
@@ -1306,9 +1414,13 @@ final class UsageAccountsController: ObservableObject {
         guard !due.isEmpty else { return }
         queued.formUnion(due.map(\.id))
         enqueueRefresh { controller in
-            for account in due {
+            var remaining = due
+            while !remaining.isEmpty {
                 guard !Task.isCancelled else { return }
-                guard force || controller.isAutomaticRefreshEnabled() else {
+                let selectedID = controller.managedClaudeSelection?.id
+                let next = remaining.firstIndex { $0.id == selectedID } ?? remaining.startIndex
+                let account = remaining.remove(at: next)
+                guard force || controller.isAutomaticRefreshEnabled() || account.id == selectedID else {
                     controller.queued.remove(account.id)
                     continue
                 }
@@ -1507,9 +1619,12 @@ final class UsageAccountsController: ObservableObject {
                 let candidate = result.binding.account
                 let accountID =
                     candidate.source.role == .web ? candidate.source.reference : candidate.identity.organizationID
-                displayObservations[destination.id] = .init(
-                    payload: payload, metadata: .init(accountID: accountID, account: candidate), fetchedAt: fetchedAt,
-                    credentialRevision: result.binding.credentialRevision)
+                saveDisplayObservation(
+                    .init(
+                        payload: payload, metadata: .init(accountID: accountID, account: candidate),
+                        fetchedAt: fetchedAt,
+                        credentialRevision: result.binding.credentialRevision),
+                    for: destination)
             } else {
                 displayObservations[destination.id] = nil
             }

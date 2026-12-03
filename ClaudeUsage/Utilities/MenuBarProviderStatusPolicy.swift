@@ -59,7 +59,7 @@ enum MenuBarProviderStatusPolicy {
         } else {
             executableMissing = false
         }
-        if !hasCredential, !executableMissing {
+        if usage == nil, !hasCredential, !executableMissing {
             return MenuBarProviderStatus(text: "로그인", color: .systemOrange, tooltip: "로그인 필요")
         }
         if let error, usage == nil {

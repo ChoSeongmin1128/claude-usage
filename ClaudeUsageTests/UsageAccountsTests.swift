@@ -583,6 +583,107 @@ final class UsageAccountsControllerTests: XCTestCase {
         XCTAssertTrue(controller.isMenuBarSelected(personal))
     }
 
+    func testRapidClaudeSwitchUsesEachOrganizationsVerifiedCacheAndRejectsAnOldVerification() async throws {
+        let provider = FakeAccountProvider(
+            service: .claude, accounts: [("cli", .defaultLogin), ("web", .web)], menuBarTarget: "cli")
+        let personal = UsageAccountIdentity(accountID: "a", organizationID: "personal", email: "a@example.com")
+        var company = personal
+        company.organizationID = "company"
+        provider.identities = ["cli": personal, "web": company]
+        let sut = controller([provider], automatic: { false })
+        await sut.discoverAndWait()
+        let personalRow = try XCTUnwrap(sut.accounts[.claude]?.first { $0.identity == personal })
+        let companyRow = try XCTUnwrap(sut.accounts[.claude]?.first { $0.identity == company })
+        let personalCandidate = UsageAccountCandidate(
+            source: try XCTUnwrap(personalRow.source(.defaultLogin)), identity: personal)
+        let companyCandidate = UsageAccountCandidate(source: try XCTUnwrap(companyRow.source(.web)), identity: company)
+        let measuredAt = Date().addingTimeInterval(-30)
+        let oldPersonal = ClaudeUsageResponse(fiveHour: .init(utilization: 29, resetsAt: nil), sevenDay: nil)
+        let oldCompany = ClaudeUsageResponse(fiveHour: .init(utilization: 81, resetsAt: nil), sevenDay: nil)
+        sut.rememberRuntimeUsage(
+            .init(claude: oldPersonal), account: personalCandidate, for: .claude, now: measuredAt,
+            payload: .claude(oldPersonal), credentialRevision: "personal-ticket")
+        sut.rememberRuntimeUsage(
+            .init(claude: oldCompany), account: companyCandidate, for: .claude, now: measuredAt,
+            payload: .claude(oldCompany), credentialRevision: "company-ticket")
+        var verificationStarted = false
+        var releaseVerification: CheckedContinuation<Void, Never>?
+        provider.validateBinding = { _ in
+            verificationStarted = true
+            await withCheckedContinuation { releaseVerification = $0 }
+        }
+
+        sut.showInMenuBar(companyRow)
+        XCTAssertEqual(sut.historicalClaudeDisplayState(for: companyRow)?.claudeUsage?.fiveHour?.utilization, 81)
+        let preview = sut.cachedClaudeDisplayState(for: companyRow)
+        let verification = Task { await sut.verifiedDisplay(preview, for: .claude) }
+        try await waitUntil { verificationStarted }
+        sut.showInMenuBar(personalRow)
+        XCTAssertEqual(sut.historicalClaudeDisplayState(for: personalRow)?.claudeUsage?.fiveHour?.utilization, 29)
+        XCTAssertEqual(sut.historicalClaudeDisplayState(for: personalRow)?.lastSuccessfulAt, measuredAt)
+        XCTAssertNil(sut.historicalClaudeDisplayState(for: companyRow))
+        releaseVerification?.resume()
+        let result = await verification.value
+        XCTAssertNil(result)
+    }
+
+    func testExplicitManagedClaudeSwitchRetriesAnAbandonedColdRequestWithAutoRefreshOff() async throws {
+        let suiteName = "managed-retry-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let path = AppStoragePaths.claudeAccountsDirectory().appendingPathComponent(UUID().uuidString).path
+        let personal = UsageAccountIdentity(accountID: "a", organizationID: "personal", email: "a@example.com")
+        var company = personal
+        company.organizationID = "company"
+        let provider = FakeAccountProvider(
+            service: .claude, accounts: [("cli", .defaultLogin), (path, .directory)], menuBarTarget: "cli")
+        provider.identities = ["cli": personal, path: company]
+        var prefs = UsageAccountPreferences()
+        prefs.managedClaudeLogins = [path: company]
+        XCTAssertTrue(prefs.save(to: defaults).accepted)
+        provider.failure = CancellationError()
+        let sut = UsageAccountsController(
+            providers: [provider], defaults: defaults, isAutomaticRefreshEnabled: { false },
+            isServiceEnabled: { _ in true })
+        var entries = 0
+        sut.onEnterManagedClaudeDisplay = { entries += 1 }
+        await sut.discoverAndWait()
+        let personalRow = try XCTUnwrap(sut.accounts[.claude]?.first { $0.identity == personal })
+        let companyRow = try XCTUnwrap(sut.accounts[.claude]?.first { $0.identity == company })
+        sut.showInMenuBar(companyRow)
+        try await waitUntil { provider.fetches.count == 1 && sut.managedClaudeSnapshot()?.isLoading == false }
+        XCTAssertNil(sut.managedClaudeSnapshot()?.claudeUsage)
+
+        sut.showInMenuBar(personalRow)
+        provider.failure = nil
+        provider.displayPayload = .claude(.init(fiveHour: .init(utilization: 61, resetsAt: nil), sevenDay: nil))
+        sut.showInMenuBar(companyRow)
+        try await waitUntil { sut.managedClaudeSnapshot()?.hasContent == true }
+        XCTAssertEqual(provider.fetches, [path, path])
+        XCTAssertEqual(sut.managedClaudeSnapshot()?.claudeUsage?.fiveHour?.utilization, 61)
+        XCTAssertEqual(entries, 2)
+        sut.stop()
+    }
+
+    func testMissingManagedClaudeSelectionFinishesLoadingAfterDiscovery() async throws {
+        let suiteName = "managed-missing-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        var prefs = UsageAccountPreferences()
+        prefs[.claude].menuBarAccountID = "claude:missing|organization"
+        XCTAssertTrue(prefs.save(to: defaults).accepted)
+        let provider = FakeAccountProvider(service: .claude, accounts: [])
+        let sut = UsageAccountsController(
+            providers: [provider], defaults: defaults, isAutomaticRefreshEnabled: { false },
+            isServiceEnabled: { _ in true })
+        var loadingAtLastRender: Bool?
+        sut.onChange = { loadingAtLastRender = sut.managedClaudeSnapshot()?.isLoading }
+        await sut.discoverAndWait()
+        XCTAssertEqual(loadingAtLastRender, false)
+        XCTAssertNotNil(sut.managedClaudeSnapshot()?.error)
+        sut.stop()
+    }
+
     func testDisplayOrderPersistsAcrossRediscoveryAndMenuBarChanges() async throws {
         let suiteName = "UsageAccountsControllerTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!

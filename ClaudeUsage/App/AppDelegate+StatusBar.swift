@@ -542,7 +542,7 @@ extension AppDelegate {
         let compactKeySnapshots = runtimeKinds.compactMap {
             menuBarProviderSnapshot(
                 for: $0,
-                iconSize: AppDesign.MenuBar.multipleProviderIconSize,
+                compact: true,
                 secondaryColor: secondaryColor,
                 appearance: appearance,
                 renderImages: false
@@ -569,8 +569,7 @@ extension AppDelegate {
             let compactSnapshots = runtimeKinds.compactMap {
                 menuBarProviderSnapshot(
                     for: $0,
-                    iconSize:
-                        AppDesign.MenuBar.multipleProviderIconSize,
+                    compact: true,
                     secondaryColor: secondaryColor,
                     appearance: appearance,
                     renderImages: true
@@ -581,6 +580,9 @@ extension AppDelegate {
                 secondaryColor: secondaryColor,
                 appearance: appearance
             )
+            if let claudeWidth = content.claudeWidth {
+                menuBarContentApplicationState.compactClaudeWidth = claudeWidth
+            }
             applyMenuBarContent(content, to: button)
             return
         }
@@ -602,7 +604,7 @@ extension AppDelegate {
 
         guard let keySnapshot = menuBarProviderSnapshot(
             for: activeService.providerKind,
-                iconSize: AppDesign.MenuBar.singleProviderIconSize,
+                compact: false,
             secondaryColor: secondaryColor,
             appearance: appearance,
             renderImages: false
@@ -636,7 +638,7 @@ extension AppDelegate {
         }
         guard let snapshot = menuBarProviderSnapshot(
             for: activeService.providerKind,
-                iconSize: AppDesign.MenuBar.singleProviderIconSize,
+                compact: false,
             secondaryColor: secondaryColor,
             appearance: appearance,
             renderImages: true
@@ -648,16 +650,20 @@ extension AppDelegate {
             secondaryColor: secondaryColor,
             appearance: appearance
         )
+        if let claudeWidth = content.claudeWidth {
+            menuBarContentApplicationState.singleClaudeWidth = claudeWidth
+        }
         applyMenuBarContent(content, to: button)
     }
 
     func menuBarProviderSnapshot(
         for kind: AppProviderKind,
-        iconSize: NSSize,
+        compact: Bool,
         secondaryColor: NSColor,
         appearance: NSAppearance,
         renderImages: Bool = true
     ) -> MenuBarProviderSnapshot? {
+        let iconSize = compact ? AppDesign.MenuBar.multipleProviderIconSize : AppDesign.MenuBar.singleProviderIconSize
         guard isRuntimeProviderVisibleInMenuBar(kind) else {
             return nil
         }
@@ -666,6 +672,14 @@ extension AppDelegate {
         case .claude:
             let runtimeSnapshot = runtimeProviderSnapshot(for: service)
             guard let config = AppSettings.shared.menuBarDisplayConfig(for: .claude) else { return nil }
+            let isRefreshing = isClaudeMenuBarAccountSwitchRefreshing
+            let isIdleWithoutUsage =
+                !isRefreshing && runtimeSnapshot.claudeUsage == nil
+                && runtimeSnapshot.hasCredential && runtimeSnapshot.error == nil
+            let previousWidth =
+                compact
+                ? menuBarContentApplicationState.compactClaudeWidth
+                : menuBarContentApplicationState.singleClaudeWidth
             return MenuBarStatusComposer.claudeSnapshot(
                 config: config,
                 isStale: runtimeSnapshot.freshness == .stale,
@@ -683,7 +697,9 @@ extension AppDelegate {
                 ) : nil,
                 systemStatus: providerSystemStatus(for: .claude),
                 renderImages: renderImages,
-                appearance: appearance, availability: runtimeSnapshot.quotaAvailability()
+                appearance: appearance, availability: runtimeSnapshot.quotaAvailability(),
+                accountSwitchReservedWidth: isRefreshing || isIdleWithoutUsage ? (previousWidth ?? 0) : nil,
+                isIdleWithoutUsage: isIdleWithoutUsage
             ).withResetCreditBadge(resetCreditBadge(for: .claude))
         case .codex:
             let runtimeSnapshot = runtimeProviderSnapshot(for: service)

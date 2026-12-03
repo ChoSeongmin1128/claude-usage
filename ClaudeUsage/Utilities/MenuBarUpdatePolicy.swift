@@ -113,6 +113,7 @@ struct MenuBarProviderRenderKey: Equatable, Sendable {
     let accessibilityValue: String?
     let isStale: Bool
     var resetCreditBadge: String? = nil
+    var accountSwitchReservedWidth: CGFloat? = nil
 
     func hasSameImage(as other: Self) -> Bool {
         kind == other.kind
@@ -124,6 +125,7 @@ struct MenuBarProviderRenderKey: Equatable, Sendable {
             && statusIndicator == other.statusIndicator
             && isStale == other.isStale
             && resetCreditBadge == other.resetCreditBadge
+            && accountSwitchReservedWidth == other.accountSwitchReservedWidth
     }
 }
 
@@ -176,6 +178,8 @@ struct MenuBarContentApplicationState: Equatable {
     }
 
     private(set) var lastKey: MenuBarRenderKey?
+    var singleClaudeWidth: CGFloat?
+    var compactClaudeWidth: CGFloat?
 
     mutating func update(
         _ key: MenuBarRenderKey,
@@ -191,5 +195,7 @@ struct MenuBarContentApplicationState: Equatable {
 
     mutating func reset() {
         lastKey = nil
+        singleClaudeWidth = nil
+        compactClaudeWidth = nil
     }
 }

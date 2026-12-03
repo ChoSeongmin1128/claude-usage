@@ -4,6 +4,71 @@ import XCTest
 
 @MainActor
 final class MenuBarStatusComposerTests: XCTestCase {
+    func testClaudeAccountSwitchReservesWidthInSingleAndMultipleProviderLayouts() throws {
+        let appearance = try XCTUnwrap(NSAppearance(named: .aqua))
+        let color = NSColor.secondaryLabelColor
+        let config = ProviderMenuBarDisplayConfig(
+            kind: .claude, showIcon: false, style: .none, percentageDisplay: .fiveHour,
+            showBatteryPercent: false, resetTimeDisplay: .none, timeFormat: .h24,
+            circularDisplayMode: .usage, iconMetric: .fiveHour)
+        let previous = MenuBarProviderSnapshot(
+            kind: .claude, regularText: "5시간 42% 주간 71%", condensedText: "42% 71%", color: color,
+            tooltip: "이전 계정", icon: nil, styleIcon: nil, resetText: "18:39", systemStatus: nil,
+            accessibilityLabel: nil, accessibilityValue: "42% 71%")
+        let codex = MenuBarProviderSnapshot(
+            kind: .codex, text: "35%", color: color, tooltip: "Codex 35%", icon: nil, styleIcon: nil,
+            resetText: nil, systemStatus: nil, accessibilityValue: "Codex 35%")
+
+        func render(_ claude: MenuBarProviderSnapshot, compact: Bool) -> MenuBarRenderedContent {
+            compact
+                ? MenuBarStatusComposer.multipleProviderContent(
+                    snapshots: [claude, codex], secondaryColor: color, appearance: appearance)
+                : MenuBarStatusComposer.singleProviderContent(
+                    snapshot: claude, secondaryColor: color, appearance: appearance)
+        }
+
+        for compact in [false, true] {
+            let oldContent = render(previous, compact: compact)
+            let pending = MenuBarStatusComposer.claudeSnapshot(
+                config: config, isStale: true, usage: nil, error: nil, hasAuthError: false, hasCredential: false,
+                secondaryColor: color, icon: nil, appearance: appearance,
+                accountSwitchReservedWidth: try XCTUnwrap(oldContent.claudeWidth)
+            )
+            .withResetCreditBadge(.init(count: 3, tone: .new))
+            let content = render(pending, compact: compact)
+            XCTAssertEqual(content.image.size.width, oldContent.image.size.width, accuracy: 0.01)
+            XCTAssertNil(content.claudeWidth)
+            XCTAssertEqual(pending.text, "갱신 중")
+            XCTAssertTrue(content.accessibilityValue?.contains("선택한 계정의 사용량 갱신 중") == true)
+            XCTAssertFalse(content.tooltip.contains("이전 계정"))
+            XCTAssertFalse(content.tooltip.contains("초기화권"))
+            XCTAssertEqual(content.accessibilityValue?.contains("Codex 35%"), compact)
+
+            let unavailable = MenuBarStatusComposer.claudeSnapshot(
+                config: config, usage: nil, error: nil, hasAuthError: false, hasCredential: true,
+                secondaryColor: color, icon: nil, appearance: appearance,
+                accountSwitchReservedWidth: try XCTUnwrap(oldContent.claudeWidth), isIdleWithoutUsage: true)
+            XCTAssertEqual(unavailable.text, "미확인")
+            XCTAssertFalse(unavailable.tooltip.contains("갱신 중"))
+            XCTAssertEqual(
+                render(unavailable, compact: compact).image.size.width, oldContent.image.size.width, accuracy: 0.01)
+        }
+    }
+
+    func testClaudeAccountSwitchCanShowAvailableUsage() {
+        let config = ProviderMenuBarDisplayConfig(
+            kind: .claude, showIcon: false, style: .none, percentageDisplay: .fiveHour,
+            showBatteryPercent: false, resetTimeDisplay: .none, timeFormat: .h24,
+            circularDisplayMode: .usage, iconMetric: .fiveHour)
+        let snapshot = MenuBarStatusComposer.claudeSnapshot(
+            config: config, usage: ClaudeUsageResponse(fiveHour: .init(utilization: 42, resetsAt: nil), sevenDay: nil),
+            error: nil, hasAuthError: false, hasCredential: true, secondaryColor: .secondaryLabelColor,
+            icon: nil, renderImages: false, accountSwitchReservedWidth: 90)
+        XCTAssertEqual(snapshot.text, "42%")
+        XCTAssertEqual(snapshot.renderKey.accountSwitchReservedWidth, 90)
+        XCTAssertTrue(snapshot.tooltip.contains("사용량 갱신 중"))
+    }
+
     func testMissingClaudeExecutablePreservesMenuBarNumberAndExplainsTheFailure() {
         let snapshot = MenuBarStatusComposer.claudeSnapshot(
             config: ProviderMenuBarDisplayConfig(
