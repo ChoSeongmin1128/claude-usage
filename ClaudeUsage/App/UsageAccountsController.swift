@@ -193,15 +193,50 @@ final class UsageAccountsController: ObservableObject {
     }
 
     func moveAccount(_ account: UsageAccount, by offset: Int) {
-        let service = account.service
-        let rows = displayAccounts(for: service)
-        guard let adjacent = adjacentAccount(to: account, by: offset, in: rows) else { return }
-        var seen = Set<String>()
-        var ids = (preferences[service].displayOrder + rows.map(\.id)).filter { seen.insert($0).inserted }
-        guard let from = ids.firstIndex(of: account.id), let to = ids.firstIndex(of: adjacent.id) else { return }
-        ids.swapAt(from, to)
-        guard changeUserPreferences({ $0[service].displayOrder = ids }) else { return }
+        guard let adjacent = adjacentAccount(to: account, by: offset, in: displayAccounts(for: account.service))
+        else { return }
+        moveAccount(id: account.id, in: account.service, relativeTo: adjacent.id, after: offset == 1)
+    }
+
+    func canMoveAccount(id: String, in service: PopoverService, relativeTo targetID: String?, after: Bool = false)
+        -> Bool
+    {
+        movedDisplayOrder(id: id, in: service, relativeTo: targetID, after: after) != nil
+    }
+
+    /// 대상 ID가 없으면 발견된 계정 중 맨 끝으로 옮긴다.
+    @discardableResult
+    func moveAccount(id: String, in service: PopoverService, relativeTo targetID: String?, after: Bool = false) -> Bool
+    {
+        guard let ids = movedDisplayOrder(id: id, in: service, relativeTo: targetID, after: after),
+            changeUserPreferences({ $0[service].displayOrder = ids })
+        else { return false }
         onChange?()
+        return true
+    }
+
+    private func movedDisplayOrder(id: String, in service: PopoverService, relativeTo targetID: String?, after: Bool)
+        -> [String]?
+    {
+        let current = displayAccounts(for: service).map(\.id)
+        guard let source = current.firstIndex(of: id) else { return nil }
+        var moved = current
+        moved.remove(at: source)
+        if let targetID {
+            guard let target = moved.firstIndex(of: targetID) else { return nil }
+            moved.insert(id, at: after ? target + 1 : target)
+        } else {
+            moved.append(id)
+        }
+        guard moved != current else { return nil }
+
+        // Keep recorded positions for accounts that discovery could not find.
+        let discovered = Set(current)
+        var seen = Set<String>()
+        var reordered = moved.makeIterator()
+        return (preferences[service].displayOrder + current)
+            .filter { seen.insert($0).inserted }
+            .map { discovered.contains($0) ? (reordered.next() ?? $0) : $0 }
     }
 
     private func adjacentAccount(to account: UsageAccount, by offset: Int, in rows: [UsageAccount]) -> UsageAccount? {

@@ -6,6 +6,18 @@ import XCTest
 @MainActor
 final class LoginTaskScopeTests: XCTestCase {
     func testLocalOAuthPopupStaysAboveLoginAndCanReopenAfterNativeAndWebClose() async throws {
+        // Exercise native window ordering without covering the user's desktop.
+        let concealPopup = NotificationCenter.default.addObserver(
+            forName: NSWindow.didMoveNotification, object: nil, queue: .main
+        ) { notification in
+            guard let window = notification.object as? NSWindow else { return }
+            MainActor.assumeIsolated {
+                guard window.contentView is WKWebView else { return }
+                window.alphaValue = 0
+                window.ignoresMouseEvents = true
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(concealPopup) }
         let login = LoginWindowCoordinator(activateApplication: {})
         login.present(
             rootView: LoginWindowView(
@@ -16,6 +28,8 @@ final class LoginTaskScopeTests: XCTestCase {
                 onLoadCLIPreview: { nil }, onOpenAdvancedSettings: {}, onCancel: {}))
         defer { login.close() }
         let parent = try XCTUnwrap(login.window)
+        parent.alphaValue = 0
+        parent.ignoresMouseEvents = true
         XCTAssertEqual(parent.level, .normal)
 
         let config = WKWebViewConfiguration()
