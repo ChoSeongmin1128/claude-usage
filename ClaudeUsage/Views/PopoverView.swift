@@ -82,17 +82,13 @@ struct PopoverView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .frame(height: layoutSpec.compactIdentityHeight)
                 }
-                if !isCompact, viewModel.multiAccount[selectedService] == nil {
-                    providerStatusRail.frame(height: 12)
+                if layoutSpec.showsStandardStatusRail {
+                    providerStatusRail.frame(height: PopoverLayoutMetrics.standardStatusRailHeight)
                 }
             }
             .padding(.horizontal, edgeInset)
             .padding(.top, edgeInset)
-            .frame(
-                height: isCompact
-                    ? PopoverLayoutMetrics.compactHeaderHeight + layoutSpec.compactIdentityHeight
-                    : PopoverLayoutMetrics.standardHeaderContainerHeight,
-                alignment: .top)
+            .frame(height: layoutSpec.headerHeight, alignment: .top)
 
             if layoutSpec.designIntroductionHeight > 0 {
                 VStack(alignment: .leading, spacing: AppDesign.Space.control) {

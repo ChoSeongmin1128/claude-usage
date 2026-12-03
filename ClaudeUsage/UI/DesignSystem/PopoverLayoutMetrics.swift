@@ -7,7 +7,7 @@ enum PopoverLayoutMetrics {
     static let compactPopoverWidth: CGFloat = 296
     static let standardEdgeInset: CGFloat = 14
     static let compactEdgeInset: CGFloat = 12
-    static let standardHeaderContainerHeight: CGFloat = standardEdgeInset + 26 + 12 + 4
+    static let standardStatusRailHeight: CGFloat = 12
     static let standardFooterContainerHeight: CGFloat = 40
     static let standardMainSectionBottomSpacing: CGFloat = 2
     static let compactHeaderHeight: CGFloat = compactEdgeInset + 20 + 6
@@ -138,12 +138,13 @@ enum PopoverLayoutMetrics {
         let bodyInsets = density.isCompact ? compactBodyInsets : standardBodyInsets
         let sectionSpacing = density.isCompact ? compactListSpacing(for: sections) : standardSectionSpacing
         let contentBottomSpacing = density.isCompact ? compactContentBottomSpacing : 0
+        let hasAccountGroups = sections.contains { $0.kind == .accountGroup }
 
         if density.isCompact {
             let identityHeight: CGFloat = showsCompactIdentity ? compactStatusRowHeight : 0
             let bodyContentHeight: CGFloat
             let bodyViewportHeight: CGFloat
-            if phase == .content, sections.contains(where: { $0.kind == .accountGroup }) {
+            if phase == .content, hasAccountGroups {
                 bodyContentHeight =
                     sections.reduce(0) { height, section in
                         if case .accountGroup(let group) = section.payload {
@@ -173,7 +174,8 @@ enum PopoverLayoutMetrics {
                 scrollsBody: phase == .content && bodyContentHeight > bodyViewportHeight,
                 bodyInsets: bodyInsets,
                 contentBottomSpacing: contentBottomSpacing,
-                sectionSpacing: sectionSpacing, compactIdentityHeight: identityHeight
+                sectionSpacing: sectionSpacing, compactIdentityHeight: identityHeight,
+                hasAccountGroups: hasAccountGroups
             )
         }
 
@@ -186,14 +188,15 @@ enum PopoverLayoutMetrics {
             phase: phase,
             size: CGSize(
                 width: standardPopoverWidth,
-                height: standardPopoverHeight(forBodyHeight: bodyViewportHeight)
+                height: standardPopoverHeight(forBodyHeight: bodyViewportHeight, hasAccountGroups: hasAccountGroups)
             ),
             bodyContentHeight: bodyContentHeight,
             bodyViewportHeight: bodyViewportHeight,
             scrollsBody: phase == .content && bodyContentHeight > bodyViewportHeight,
             bodyInsets: bodyInsets,
             contentBottomSpacing: contentBottomSpacing,
-            sectionSpacing: sectionSpacing
+            sectionSpacing: sectionSpacing,
+            hasAccountGroups: hasAccountGroups
         )
     }
 
@@ -338,8 +341,12 @@ enum PopoverLayoutMetrics {
         return compactUsageRowHeight * CGFloat(rowCount) + compactSectionSpacing * CGFloat(max(0, rowCount - 1))
     }
 
-    static func standardPopoverHeight(forBodyHeight bodyHeight: CGFloat) -> CGFloat {
-        standardHeaderContainerHeight
+    static func standardHeaderHeight(hasAccountGroups: Bool) -> CGFloat {
+        standardEdgeInset + standardProviderSelectorSize + 4 + (hasAccountGroups ? 0 : standardStatusRailHeight)
+    }
+
+    static func standardPopoverHeight(forBodyHeight bodyHeight: CGFloat, hasAccountGroups: Bool = false) -> CGFloat {
+        standardHeaderHeight(hasAccountGroups: hasAccountGroups)
             + standardBodyInsets.top
             + bodyHeight
             + standardBodyInsets.bottom
@@ -370,12 +377,20 @@ enum PopoverLayoutMetrics {
 }
 
 extension PopoverLayoutSpec {
-    var bodyRegionHeight: CGFloat {
-        let fixed =
-            isCompact
+    var showsStandardStatusRail: Bool {
+        !isCompact && !hasAccountGroups
+    }
+
+    var headerHeight: CGFloat {
+        isCompact
             ? PopoverLayoutMetrics.compactHeaderHeight + compactIdentityHeight
-            : PopoverLayoutMetrics.standardHeaderContainerHeight + PopoverLayoutMetrics.standardFooterContainerHeight
-                + PopoverLayoutMetrics.dividerHeight
+            : PopoverLayoutMetrics.standardHeaderHeight(hasAccountGroups: hasAccountGroups)
+    }
+
+    var bodyRegionHeight: CGFloat {
+        let footer =
+            isCompact ? 0 : PopoverLayoutMetrics.standardFooterContainerHeight + PopoverLayoutMetrics.dividerHeight
+        let fixed = headerHeight + footer
         return max(0, size.height - fixed - designIntroductionHeight)
     }
 
@@ -390,7 +405,8 @@ extension PopoverLayoutSpec {
             bodyViewportHeight: max(0, viewport.height - chromeHeight + designIntroductionHeight - visibleIntroduction),
             scrollsBody: scrollsBody,
             bodyInsets: bodyInsets, contentBottomSpacing: contentBottomSpacing, sectionSpacing: sectionSpacing,
-            compactIdentityHeight: compactIdentityHeight, designIntroductionHeight: visibleIntroduction)
+            compactIdentityHeight: compactIdentityHeight, designIntroductionHeight: visibleIntroduction,
+            hasAccountGroups: hasAccountGroups)
     }
 
     func includingDesignIntroduction() -> PopoverLayoutSpec {
@@ -400,6 +416,7 @@ extension PopoverLayoutSpec {
             bodyContentHeight: bodyContentHeight, bodyViewportHeight: bodyViewportHeight,
             scrollsBody: scrollsBody, bodyInsets: bodyInsets,
             contentBottomSpacing: contentBottomSpacing, sectionSpacing: sectionSpacing,
-            compactIdentityHeight: compactIdentityHeight, designIntroductionHeight: extra)
+            compactIdentityHeight: compactIdentityHeight, designIntroductionHeight: extra,
+            hasAccountGroups: hasAccountGroups)
     }
 }
