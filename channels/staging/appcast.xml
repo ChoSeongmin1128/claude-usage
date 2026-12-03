@@ -4,33 +4,27 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>ClaudeUsage-stg</title>
         <item>
-            <title>Version 2.11.0-stg.9</title>
-            <pubDate>Thu, 03 Dec 2026 18:49:43 +0900</pubDate>
-            <sparkle:version>20679</sparkle:version>
-            <sparkle:shortVersionString>2.11.0-stg.9</sparkle:shortVersionString>
+            <title>Version 2.12.0-stg.2</title>
+            <pubDate>Thu, 03 Dec 2026 22:20:15 +0900</pubDate>
+            <sparkle:version>20681</sparkle:version>
+            <sparkle:shortVersionString>2.12.0-stg.2</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/ChoSeongmin1128/claude-usage/releases/download/v2.11.0-stg.9/ClaudeUsage.dmg" length="8546765" type="application/octet-stream" sparkle:edSignature="SW962RkTnwsRwS0QvJV3iGAuL4yTvixmpo+iGXk4EeTiYTd5vKT9KIqAm64xxbKj7Dyazy/C7c5SmnuXOOoACg=="></enclosure>
-            <description sparkle:format="plain-text"># 2.11.0
+            <enclosure url="https://github.com/ChoSeongmin1128/claude-usage/releases/download/v2.12.0-stg.2/ClaudeUsage.dmg" length="8814276" type="application/octet-stream" sparkle:edSignature="jSdwWf1/8hkUasSGbKP6HwiojjhnOShY34YktzAeIp1FdiLYlRIg1Zz0cdyfjMjhi3QdKLgPpVMSGkE2dVFdCg=="></enclosure>
+            <description sparkle:format="plain-text"># 2.12.0
 
-- 기본 및 간소화 팝오버에서 Claude 조직이나 Codex 워크스페이스 이름을 눌러 메뉴바에 표시할 계정을 고를 수 있습니다. 선택한 이름은 라이트 모드와 다크 모드에서 옅은 배경으로 구분됩니다.
-- 설정의 ‘계정’ 화면에서 Claude, Codex, AGY 연결을 관리합니다. Claude와 Codex의 메뉴바 표시 대상을 바꾸면 이미 확인한 해당 계정의 한도를 먼저 보여줍니다. 터미널의 기본 로그인은 유지됩니다.
-- 팝오버는 Claude 조직과 Codex 워크스페이스별로 사용량을 묶어 표시합니다. 회사와 개인 조직의 한도, 모델 사용량, 초기화권을 각 별칭 아래에서 볼 수 있습니다. 설정에서 계정 이름이나 왼쪽 손잡이로 행을 끌거나 계정 행 메뉴의 ‘위로 이동’과 ‘아래로 이동’을 선택해 두 보기에 적용할 계정 순서를 정할 수 있습니다. 계정 관리는 메뉴바 아이콘 우클릭 → 설정 → 계정에서 열 수 있습니다. 일반/간소화 팝오버에서는 `⌘,`로 설정을 열 수 있습니다. 아래에 더 볼 항목이 있으면 처음 열 때 스크롤바가 잠시 보입니다. 보기 전환 선택은 다음에 열 때도 유지됩니다. 모션을 즉시로 설정해도 같은 메뉴바 아이콘을 다시 누르면 팝오버가 닫힙니다.
-- Claude 계정 추가에서 기존 로그인의 표시할 조직을 고르거나 브라우저에서 다른 계정으로 로그인할 수 있습니다. 조직 목록을 읽지 못하면 원인에 맞는 안내를 표시하고, 만료된 웹 로그인은 해당 로그인만 다시 연결할 수 있습니다.
-- Claude와 Codex의 계정별 사용량에서는 각 조직과 워크스페이스가 보고한 초기화권을 구분해 표시합니다. 메뉴바에는 선택한 계정의 수량이 표시됩니다.
-- AGY는 현재 CLI 로그인의 사용량을 표시하며, 갱신 중이거나 실패해 이전 값을 보여줄 때는 조회 당시 계정의 값임을 표시합니다.
-- 앱에서 로그인할 때 Google 인증 창이 Claude 로그인 창 앞에서 열립니다. 인증 창을 닫은 뒤 다시 열 수 있습니다.
-- 오래된 계정 값에는 현재 한도 소진 경고를 붙이지 않습니다. 비교 중인 계정에도 주간 한도나 워크스페이스 제한이 적용되면 해당 계정에 이유를 표시합니다.
-- 자동 확인을 끄면 다른 계정의 주기 조회도 멈춥니다. 로그인 복구 후 다시 확인은 해당 계정만 조회합니다. 수동 새로고침도 서버의 재시도 대기를 따릅니다.
-- AGY를 끄면 진행 중인 조회의 알림을 중단합니다. 한도를 비활성으로 보고한 경우 간소화 보기와 툴팁에서도 구분합니다. 알림 대상 한도가 응답에서 빠져도 설정에서 선택을 해제할 수 있습니다.
-- 모든 데이터 초기화 중 일부 삭제가 실패하면 완료한 단계와 실패 원인을 알려줍니다. 업데이트 확인 시간이 초과되면 다시 확인할 수 있습니다. 이전 Sparkle 세션이 계속 응답하지 않으면 앱을 다시 열어 확인하도록 안내합니다.
-- 계정 삭제 창을 연 뒤 Codex 로그인이 바뀌면 삭제를 중단합니다. 앱 관리 폴더 중 일부만 이동한 경우 남은 대상을 알려줍니다. Claude 웹 로그인은 키체인에서 지우지 못하면 설정에 남겨 다시 시도할 수 있습니다.
-- 로그인 자격을 갱신 중이라 초기화를 안전하게 준비할 수 없으면 앱을 열어 둡니다. 계정별 사용량을 꺼도 별도 CLI 로그인 행의 ‘다시 확인’은 그 계정만 조회합니다.
-- 이전 사용량은 재조회 응답이 올 때까지 이전 값으로 표시합니다. 서비스를 다시 켠 첫 조회는 알림 기준으로 삼습니다. 여러 종류의 초기화권은 현재 목록의 각 종류를 본 뒤에 신규 표시를 지웁니다.
+## Claude 계정 추가와 전환
+
+- 계정 설정에서 Claude Code의 브라우저 로그인을 시작하고, 돌아온 이메일과 조직을 확인한 뒤 연결합니다. 같은 이메일의 회사와 개인 조직을 각각 추가할 수 있습니다.
+- 선택하지 않은 연결도 백그라운드에서 사용량을 확인합니다. 기본 및 간소화 팝오버에서 조직 이름을 누르면 해당 조직의 마지막 사용량이 메뉴바에 반영됩니다. 전환 중에는 Claude의 표시 폭을 확보하고, 확인된 값이 아직 없을 때는 갱신 상태를 알려 줍니다.
+- 다시 로그인하면 새 브라우저 인증을 시작합니다. 브라우저에서 선택한 계정과 조직이 기존 연결과 일치할 때만 갱신합니다.
+- 일시적인 조회 실패 중에는 마지막으로 확인한 값을 유지합니다. 초기화권의 행은 다른 조직의 조회 상태와 독립적으로 표시합니다. 현재 수량을 확인하지 못하면 같은 조직에서 마지막으로 확인한 수량과 시각을 표시합니다.
+
+새 계정 연결에는 Claude Code 2.1.268 이상이 필요합니다. 브라우저가 기존 로그인 세션을 사용할 수 있습니다. 사용량 조회는 제공자의 비공개 응답을 사용합니다.
 </description>
-            <claudeusage:zipSHA256>4bba15e536478c142d25247ed8afabff0432f4b287e7d0cb891a1f44ba1f3356</claudeusage:zipSHA256>
+            <claudeusage:zipSHA256>7d3ca00fd4bb51667ab70a0247c7989b1baa1d792628faf18324114d45e2d757</claudeusage:zipSHA256>
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: lcMAY3z+vIU6Y8Rq/tDhl+26ZPG6gdTFZVGtQt7AKH9QEq3X0Z0lVMPtr866768KzdnXeLb99AUGGvrlbg6bCg==
-length: 5362
+edSignature: kXj7CqI9Mtd63vVgeoUk0wtv2w9StlzMp3vgb0MCLZfbO5Z9LvhL2PLFrdbNOx389i216wMYRBnyedSF3aAaAw==
+length: 2671
 -->
