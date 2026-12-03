@@ -63,6 +63,20 @@ final class AppRuntimeStateFacadeTests: XCTestCase {
         XCTAssertNil(facade.lastOverageFetchAt, "실패한 시각을 갱신 시각으로 보이지 않습니다")
     }
 
+    func testLiveClaudeSuccessReplacesUnverifiedPreviewAuthority() {
+        let facade = AppRuntimeStateFacade()
+        let payload = RuntimeProviderPayload.claude(
+            .init(fiveHour: .init(utilization: 42, resetsAt: nil), sevenDay: nil))
+        var state = RuntimeProviderState(payload: payload)
+        state.isClaudeDisplayPreviewUnverified = true
+        facade[.claude] = state
+        XCTAssertTrue(facade.snapshot(for: .claude, codexAuthenticated: false).isClaudeDisplayPreviewUnverified)
+
+        RuntimeProviderRefreshCoordinator.applySuccess(state: &state, payload: payload)
+        facade[.claude] = state
+        XCTAssertFalse(facade.snapshot(for: .claude, codexAuthenticated: false).isClaudeDisplayPreviewUnverified)
+    }
+
     private func makeSnapshot(activeAccountID: String?) -> ClaudeAPIService.UsageHealthSnapshot {
         let emptyPath = ClaudeAPIService.AuthPathHealthSnapshot(
             lastAttemptAt: nil,

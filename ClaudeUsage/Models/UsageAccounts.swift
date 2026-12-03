@@ -456,11 +456,12 @@ nonisolated struct UsageAccountUsage: Equatable, Sendable {
 /// 계정마다 마지막 조회 결과.
 nonisolated struct UsageAccountState: Equatable, Sendable {
     enum Status: Equatable, Sendable {
-        case checking, current, stale, failed, loginExpired, needsPermission, executableNotFound, archived
+        case checking, current, stale, failed, loginExpired, manualRefreshRequired, needsPermission, executableNotFound
+        case archived
     }
 
     enum Issue: Equatable, Sendable {
-        case loginExpired, needsPermission, executableNotFound
+        case loginExpired, manualRefreshRequired, needsPermission, executableNotFound
     }
 
     var usage: UsageAccountUsage?
@@ -486,6 +487,7 @@ nonisolated struct UsageAccountState: Equatable, Sendable {
         if isArchived { return .archived }
         switch issue {
         case .loginExpired: return .loginExpired
+        case .manualRefreshRequired: return .manualRefreshRequired
         case .needsPermission: return .needsPermission
         case .executableNotFound: return .executableNotFound
         case nil: break

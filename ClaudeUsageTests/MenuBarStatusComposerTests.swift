@@ -282,6 +282,29 @@ final class MenuBarStatusComposerTests: XCTestCase {
             ).image.size.width)
     }
 
+    func testSelectedResetCreditBadgeStaysVisibleWhenRefreshingReservesWidth() throws {
+        let config = ProviderMenuBarDisplayConfig(
+            kind: .claude, showIcon: false, style: .none, percentageDisplay: .fiveHour,
+            showBatteryPercent: false, resetTimeDisplay: .none, timeFormat: .h24,
+            circularDisplayMode: .usage, iconMetric: .fiveHour, colorMode: .always)
+        let refreshing = MenuBarStatusComposer.claudeSnapshot(
+            config: config, usage: .init(fiveHour: .init(utilization: 40, resetsAt: nil), sevenDay: nil),
+            error: nil, hasAuthError: false, hasCredential: true, secondaryColor: .secondaryLabelColor,
+            icon: nil, accountSwitchReservedWidth: 80)
+        let appearance = try XCTUnwrap(NSAppearance(named: .aqua))
+        let badge = MenuBarResetCreditBadge(count: 3, tone: .normal)
+        let content = MenuBarStatusComposer.singleProviderContent(
+            snapshot: refreshing.withResetCreditBadge(badge), secondaryColor: .secondaryLabelColor,
+            appearance: appearance)
+        XCTAssertGreaterThanOrEqual(content.image.size.width, 80)
+        XCTAssertTrue(content.tooltip.contains("초기화권 3개"))
+        XCTAssertTrue(content.accessibilityValue?.contains("초기화권 3개") == true)
+        XCTAssertFalse(
+            MenuBarStatusComposer.singleProviderMetadata(
+                refreshing.withResetCreditBadge(nil)
+            ).tooltip.contains("초기화권"))
+    }
+
     func testMenuBarColorModeControlsGaugeColor() {
         func claudeColor(percentage: Double, mode: MenuBarColorMode) -> NSColor {
             let usage = ClaudeUsageResponse(

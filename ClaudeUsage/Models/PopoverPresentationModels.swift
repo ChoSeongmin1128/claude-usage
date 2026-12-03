@@ -119,6 +119,22 @@ struct PopoverCreditsSectionData {
     var rateCardURL: URL? = nil
 }
 
+enum ClaudeResetCreditPresentation: Equatable {
+    case unknown
+    case current(ResetCreditSummary)
+    case lastConfirmed(count: Int, at: Date)
+
+    var currentSummary: ResetCreditSummary? {
+        guard case .current(let summary) = self else { return nil }
+        return summary
+    }
+
+    var statusText: String {
+        guard case .lastConfirmed(let count, let date) = self else { return "미확인" }
+        return "마지막 확인 \(count)개 / \(date.formatted(date: .abbreviated, time: .shortened))"
+    }
+}
+
 struct PopoverResetCreditsSectionData {
     let summary: ResetCreditSummary
     let isNew: Bool
@@ -157,17 +173,20 @@ struct PopoverStatusSectionData {
     /// falls back to the provider's generic empty/error copy.
     let statusText: String?
     let message: String?
+    let usesMetricRowHeight: Bool
 
     init(
         title: String,
         error: APIError?,
         statusText: String? = nil,
-        message: String? = nil
+        message: String? = nil,
+        usesMetricRowHeight: Bool = false
     ) {
         self.title = title
         self.error = error
         self.statusText = statusText
         self.message = message
+        self.usesMetricRowHeight = usesMetricRowHeight
     }
 }
 

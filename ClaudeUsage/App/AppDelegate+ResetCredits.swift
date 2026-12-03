@@ -1,20 +1,57 @@
 import AppKit
 
+extension UsageAccountsController {
+    func selectedClaudeResetCredits(for snapshot: RuntimeProviderSnapshot, now: Date = Date())
+        -> (presentation: ClaudeResetCreditPresentation, receipt: ResetCreditSeenReceipt?)
+    {
+        guard snapshot.service == .claude else { return (.unknown, nil) }
+        let candidate = snapshot.lastSuccessfulMetadata?.account
+        let owner: UsageAccount?
+        if hasManagedClaudeSelection {
+            owner = managedClaudeSelection.flatMap { selected in
+                guard candidate.map(selected.matches) ?? true else { return nil }
+                return selected
+            }
+        } else {
+            owner = candidate.flatMap { verified in
+                accounts[.claude]?.first { $0.matches(verified) && isRuntime($0) }
+            }
+        }
+        guard let owner, owner.identity.mergeKey != nil, !isArchived(owner) else {
+            return (.unknown, nil)
+        }
+        if snapshot.hasCredential, !snapshot.hasAuthError, !snapshot.isClaudeDisplayPreviewUnverified,
+            let credits = freshClaudeCredits(candidate, fetchedAt: snapshot.lastUpdated, now: now),
+            credits.account.id == owner.id
+        {
+            return (.current(credits.summary), claudeCreditReceipt(for: owner, summary: credits.summary))
+        }
+        if let previous = lastClaudeCreditObservation(for: owner, now: now) {
+            return (.lastConfirmed(count: previous.count, at: previous.observedAt), nil)
+        }
+        return (.unknown, nil)
+    }
+}
+
 extension AppDelegate {
     func resetCreditSummary(for service: PopoverService) -> ResetCreditSummary? {
         switch service {
         case .claude:
-            let snapshot = runtimeProviderSnapshot(for: .claude)
-            return usageAccountsController.freshClaudeCredits(
-                snapshot.lastSuccessfulMetadata?.account, fetchedAt: snapshot.lastUpdated)?.summary
+            return usageAccountsController.selectedClaudeResetCredits(for: runtimeProviderSnapshot(for: .claude))
+                .presentation.currentSummary
         case .codex: return ResetCreditSummary.codex(runtimeProviderSnapshot(for: .codex).codexUsage)
         case .antigravity: return nil
         }
     }
 
-    func resetCreditBadge(for kind: AppProviderKind) -> MenuBarResetCreditBadge? {
+    func resetCreditBadge(for kind: AppProviderKind, snapshot: RuntimeProviderSnapshot) -> MenuBarResetCreditBadge? {
         guard let service = kind.runtimeService else { return nil }
-        if service == .claude, runtimeProviderSnapshot(for: .claude).freshness != .fresh { return nil }
+        if service == .claude {
+            let credits = usageAccountsController.selectedClaudeResetCredits(for: snapshot)
+            return MenuBarResetCreditBadge.resolve(
+                summary: credits.presentation.currentSummary, isNew: credits.receipt != nil,
+                mode: AppSettings.shared.resetCreditMenuBarMode(for: kind))
+        }
         return MenuBarResetCreditBadge.resolve(
             summary: resetCreditSummary(for: service),
             isNew: currentResetCreditReceipt(for: service) != nil,
@@ -30,11 +67,12 @@ extension AppDelegate {
     }
 
     /// Called only for a new verified result or a fresh, verified cached selection that replaces a read.
-    func observeResetCredits(for service: PopoverService) {
+    func observeResetCredits(for service: PopoverService, credentialRevision: String? = nil) {
         let snapshot = runtimeProviderSnapshot(for: service)
         guard snapshot.displayPayload != nil else { return }
         if service == .claude, let account = snapshot.lastSuccessfulMetadata?.account, let date = snapshot.lastUpdated {
-            usageAccountsController.recordClaudeCreditReading(account, payload: snapshot.displayPayload, now: date)
+            usageAccountsController.recordClaudeCreditReading(
+                account, payload: snapshot.displayPayload, now: date, credentialRevision: credentialRevision)
             return
         }
         usageAccountsController.observeResetCredits(
@@ -46,11 +84,7 @@ extension AppDelegate {
     func currentResetCreditReceipt(for service: PopoverService) -> ResetCreditSeenReceipt? {
         let snapshot = runtimeProviderSnapshot(for: service)
         if service == .claude {
-            guard snapshot.freshness == .fresh,
-                let credits = usageAccountsController.freshClaudeCredits(
-                    snapshot.lastSuccessfulMetadata?.account, fetchedAt: snapshot.lastUpdated)
-            else { return nil }
-            return usageAccountsController.claudeCreditReceipt(for: credits.account, summary: credits.summary)
+            return usageAccountsController.selectedClaudeResetCredits(for: snapshot).receipt
         }
         return usageAccountsController.resetCreditPresentation(
             payload: snapshot.displayPayload, service: service,

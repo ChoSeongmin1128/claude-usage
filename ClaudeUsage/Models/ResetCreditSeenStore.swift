@@ -67,6 +67,19 @@ nonisolated enum ResetCreditSeenStore {
         load(defaults).records[accountKey]?.claudeObservation
     }
 
+    static func replaceClaudeObservationSource(
+        accountKey: String, oldReferences: Set<String>, with source: UsageAccountSource, defaults: UserDefaults
+    ) {
+        guard source.role == .directory, !oldReferences.isEmpty else { return }
+        var state = load(defaults)
+        guard var record = state.records[accountKey], let observation = record.claudeObservation,
+            observation.source.role == .directory, oldReferences.contains(observation.source.reference)
+        else { return }
+        record.claudeObservation = .init(source: source, observedAt: observation.observedAt, count: observation.count)
+        state.records[accountKey] = record
+        save(state, defaults)
+    }
+
     static func receipt(
         service: PopoverService, accountKey: String?, defaults: UserDefaults = .standard
     ) -> ResetCreditSeenReceipt? {

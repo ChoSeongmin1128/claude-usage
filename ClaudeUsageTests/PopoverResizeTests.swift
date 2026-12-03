@@ -735,9 +735,9 @@ final class PopoverResizeTests: XCTestCase {
                     var seen: Set<ResetCreditSeenReceipt> = []
                     coordinator.viewModel.onResetCreditVisible = { seen.insert($0.receipt) }
                     coordinator.viewModel.resetCreditReceipts = [.claude: receipt]
-                    coordinator.viewModel.update(snapshots: [
-                        claudeScrollSnapshot(modelCount: modelCount, resetGrant: true)
-                    ])
+                    let snapshot = claudeScrollSnapshot(modelCount: modelCount, resetGrant: true)
+                    let confirmed = try XCTUnwrap(ResetCreditSummary.claude(snapshot.claudeUsage))
+                    coordinator.viewModel.update(snapshots: [snapshot], claudeResetCredits: .current(confirmed))
                     _ = try observeTransition(host: host, duration: 0.45)
                     if modelCount > 0 {
                         XCTAssertFalse(seen.contains(receipt), "A row below the viewport must not be acknowledged")

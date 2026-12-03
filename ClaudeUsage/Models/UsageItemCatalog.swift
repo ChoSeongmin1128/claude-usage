@@ -15,6 +15,7 @@ struct UsageItemContext {
     let codexError: APIError?
     var claudeOverageUpdatedAt: Date? = nil
     var claudeOverageIsStale = false
+    var claudeResetCredits: ClaudeResetCreditPresentation = .unknown
     var resetCreditNewness: [PopoverService: Bool] = [:]
     var resetCreditReceipts: [PopoverService: ResetCreditSeenReceipt] = [:]
     var quotaAvailability: QuotaAvailability = .empty
@@ -211,8 +212,15 @@ struct ClaudeItemCatalog: UsageItemCatalog {
             return nil // expandedSections(...)에서 처리
 
         case "claudeResetCredits":
+            guard context.claudeUsage != nil || context.claudeResetCredits != .unknown else { return nil }
             return context.resetCreditsSection(
-                id: itemID, service: .claude, summary: ResetCreditSummary.claude(context.claudeUsage))
+                id: itemID, service: .claude, summary: context.claudeResetCredits.currentSummary)
+                ?? PopoverDisplaySection(
+                    id: itemID, kind: .status, importance: .primary,
+                    payload: .status(
+                        .init(
+                            title: "초기화권", error: nil, statusText: context.claudeResetCredits.statusText,
+                            usesMetricRowHeight: true)))
 
         case "overageUsage":
             guard let overage = context.claudeOverage, overage.isEnabled else { return nil }

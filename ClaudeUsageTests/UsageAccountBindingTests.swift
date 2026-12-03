@@ -22,14 +22,19 @@ final class UsageAccountBindingTests: XCTestCase {
         let session = session { request in
             XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture-a")
             requests.increment()
-            return Self.response(
-                request, body: request.url!.path.hasSuffix("profile") ? Self.claudeProfile("a") : Self.claudeUsage)
+            let profile = """
+                {"account":{"uuid":"a","email":"a@example.com"},"organization":{"uuid":"team","organization_type":"team","has_extra_usage_enabled":true}}
+                """
+            return Self.response(request, body: request.url!.path.hasSuffix("profile") ? profile : Self.claudeUsage)
         }
         let result = try await ClaudeUsageAccountProvider.fetchOwnedClaudeCodeUsage(
             slot: fixture.claudeSlot, interactive: false, expectedIdentity: Self.claudeIdentity("a"),
             keychain: .none, session: session, cliRefresher: Self.noClaudeRefresh)
         XCTAssertEqual(result.identity, Self.claudeIdentity("a"))
         XCTAssertEqual(result.usage.fiveHour?.utilization, 42)
+        let metadata = try XCTUnwrap(result.profileMetadata)
+        XCTAssertEqual(metadata.organizationUUID, result.identity.organizationID)
+        XCTAssertTrue(ClaudeNotificationPolicy(metadata: metadata).shouldSuppressLowUrgencyThresholds)
         XCTAssertEqual(requests.count, 2)
     }
 
@@ -50,6 +55,24 @@ final class UsageAccountBindingTests: XCTestCase {
             XCTFail("A's row must not receive B's quota")
         } catch { XCTAssertEqual(error as? UsageAccountFetchError, .accountChanged) }
         XCTAssertEqual(requests.count, 1)
+    }
+
+    func testExpiredManagedClaudeCredentialNeedsAnExplicitRefreshWithoutRunningTheCLI() async throws {
+        let fixture = try BindingAccountFixture()
+        defer { fixture.remove() }
+        try fixture.writeClaude(token: "fixture-expired", expiresAt: Date().addingTimeInterval(-3_600))
+        let requests = BindingRequestCounter()
+        let session = session { request in
+            requests.increment()
+            return Self.response(request, body: Self.claudeUsage)
+        }
+        do {
+            _ = try await ClaudeUsageAccountProvider.fetchOwnedClaudeCodeUsage(
+                slot: fixture.claudeSlot, interactive: false, expectedIdentity: Self.claudeIdentity("a"),
+                keychain: .none, session: session, cliRefresher: Self.noClaudeRefresh, appManaged: true)
+            XCTFail("An expired access credential needs an explicit refresh")
+        } catch { XCTAssertEqual(error as? UsageAccountFetchError, .manualRefreshRequired) }
+        XCTAssertEqual(requests.count, 0)
     }
 
     func testPartialClaudeEmailCannotBeReplacedByAnotherProfilesOwner() async throws {
@@ -988,7 +1011,8 @@ final class UsageAccountBindingTests: XCTestCase {
                         url: url, statusCode: url.query == nil ? 200 : 400, httpVersion: nil, headerFields: nil))
                 return (response, Data(#"{"five_hour":{"utilization":12,"resets_at":null}}"#.utf8))
             })
-        XCTAssertEqual(usage.fiveHourPercentage, 12)
+        XCTAssertEqual(usage.usage.fiveHourPercentage, 12)
+        XCTAssertFalse(usage.allowsCreditRead)
         XCTAssertEqual(counter.count, 2)
 
         let cloudflare = BindingRequestCounter()
@@ -1029,26 +1053,31 @@ final class UsageAccountBindingTests: XCTestCase {
                     #"{"five_hour":{"utilization":12},"cedar_ember":{"eligible":false,"ineligible_reason":"surface"}}"#)
         }
         let first = try await ClaudeWebUsageFetcher.fetchOAuthUsage(
-            accessToken: "scoped-fixture", session: client, creditLookup: lookup)
-        XCTAssertEqual(first.fiveHourPercentage, 12)
-        XCTAssertEqual(first.resetGrants?.availableCount(), 2)
+            accessToken: "scoped-fixture", session: client)
+        XCTAssertEqual(first.usage.fiveHourPercentage, 12)
+        XCTAssertTrue(first.allowsCreditRead)
+        XCTAssertEqual(requests.count, 1, "Quota completes before the optional credit request starts")
+        let result = await lookup.read(owner: "fixture-owner", accessToken: "scoped-fixture") {
+            try await client.data(for: $0)
+        }
+        guard case .verified(let grants, let observedAt) = result else { return XCTFail("Expected inventory") }
+        XCTAssertEqual(grants.availableCount(at: observedAt), 2)
         let repeated = try await ClaudeWebUsageFetcher.fetchOAuthUsage(
-            accessToken: "scoped-fixture", session: client, creditLookup: lookup)
-        XCTAssertEqual(repeated.fiveHourPercentage, 12)
-        XCTAssertNil(repeated.resetGrants?.availableCount())
+            accessToken: "scoped-fixture", session: client)
+        XCTAssertEqual(repeated.usage.fiveHourPercentage, 12)
+        XCTAssertNil(repeated.usage.resetGrants?.availableCount())
         XCTAssertEqual(requests.count, 3, "The credit-only request is throttled independently of quota reads")
     }
 
     func testCreditOnlyOAuthRateLimitDoesNotFailQuotaOrDelayOtherLogin() async throws {
-        let lookup = ClaudeOAuthResetCreditLookup(cliVersion: { "2.1.294" })
-        let decoded = try JSONDecoder().decode(
-            ClaudeUsageResponse.self, from: Data(#"{"five_hour":{"utilization":12}}"#.utf8))
-        let now = Date()
+        let clock = CreditFixtureClock()
+        let lookup = ClaudeOAuthResetCreditLookup(cliVersion: { "2.1.294" }, clock: { clock.now })
         let firstLogin = BindingRequestCounter()
         let secondLogin = BindingRequestCounter()
         let send: @Sendable (URLRequest) throws -> (Data, URLResponse) = { request in
             let isFirst = request.value(forHTTPHeaderField: "Authorization") == "Bearer login-one"
             if isFirst { firstLogin.increment() } else { secondLogin.increment() }
+            if isFirst { clock.advance(by: 4) }
             let http = try XCTUnwrap(
                 HTTPURLResponse(
                     url: try XCTUnwrap(request.url), statusCode: isFirst ? 429 : 200, httpVersion: nil,
@@ -1057,14 +1086,94 @@ final class UsageAccountBindingTests: XCTestCase {
             return (data, http)
         }
 
-        let limited = await lookup.supplement(decoded, accessToken: "login-one", now: now, send: send)
-        XCTAssertEqual(limited.fiveHourPercentage, 12)
-        XCTAssertNil(limited.resetGrants)
-        _ = await lookup.supplement(decoded, accessToken: "login-one", now: now.addingTimeInterval(3_601), send: send)
+        let limited = await lookup.read(owner: "org-one", accessToken: "login-one", send: send)
+        guard case .unavailable = limited else { return XCTFail("Expected a rejected credit request") }
+        clock.advance(by: 7198)
+        let early = await lookup.read(owner: "org-one", accessToken: "rotated-token", send: send)
+        guard case .skipped = early else { return XCTFail("Retry-After begins at the response time") }
         XCTAssertEqual(firstLogin.count, 1)
-        let other = await lookup.supplement(decoded, accessToken: "login-two", now: now, send: send)
-        XCTAssertEqual(other.resetGrants?.availableCount(), 0)
+        let other = await lookup.read(owner: "org-two", accessToken: "login-two", send: send)
+        guard case .verified(let grants, let observedAt) = other else { return XCTFail("Expected other inventory") }
+        XCTAssertEqual(grants.availableCount(at: observedAt), 0)
         XCTAssertEqual(secondLogin.count, 1)
+    }
+
+    func testMissingCLIVersionDoesNotConsumeCreditRetry() async throws {
+        let probes = BindingRequestCounter()
+        let sends = BindingRequestCounter()
+        let lookup = ClaudeOAuthResetCreditLookup(cliVersion: {
+            probes.increment()
+            return probes.count == 1 ? nil : "2.1.294"
+        })
+        let send: @Sendable (URLRequest) throws -> (Data, URLResponse) = { request in
+            sends.increment()
+            let (response, data) = Self.response(
+                request, body: #"{"cedar_ember":{"eligible":true,"grants":[{"id":"fixture","resets_left":0}]}}"#)
+            return (data, response)
+        }
+        let first = await lookup.read(owner: "owner", accessToken: "token", send: send)
+        guard case .skipped = first else { return XCTFail("Expected an unsent probe") }
+        XCTAssertEqual(sends.count, 0)
+        let vetoed = await lookup.read(owner: "owner", accessToken: "token") { _ in
+            throw ClaudeOAuthResetCreditLookup.NotDispatched()
+        }
+        guard case .skipped = vetoed else { return XCTFail("Expected a request blocked before dispatch") }
+        let second = await lookup.read(owner: "owner", accessToken: "token", send: send)
+        guard case .verified = second else { return XCTFail("Unsent probe blocked the retry") }
+        XCTAssertEqual(sends.count, 1)
+    }
+
+    func testIndependentCreditsSurviveAnotherQuotaReadWithTheSameVerifiedBinding() async throws {
+        let suite = "IndependentClaudeCredits." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let provider = FakeAccountProvider(service: .claude, accounts: [("default", .defaultLogin)])
+        let identity = Self.claudeIdentity("owner")
+        provider.identities = ["default": identity]
+        let controller = UsageAccountsController(
+            providers: [provider], defaults: defaults, isAutomaticRefreshEnabled: { false },
+            isServiceEnabled: { $0 == .claude })
+        await controller.discoverAndWait()
+        let account = try XCTUnwrap(controller.accounts[.claude]?.first)
+        let candidate = UsageAccountCandidate(source: try XCTUnwrap(account.sources.first), identity: identity)
+        let first = Date().addingTimeInterval(-20)
+        let creditDate = first.addingTimeInterval(1)
+        let later = first.addingTimeInterval(10)
+        let binding = UsageAccountFetchBinding(account: candidate, credentialRevision: "exact-credential")
+        let quota = ClaudeUsageResponse(fiveHour: .init(utilization: 12, resetsAt: nil), sevenDay: nil)
+        let grants = try XCTUnwrap(
+            ClaudeResetCreditDiagnostics.decodeGrants(
+                from: Data(#"{"cedar_ember":{"eligible":true,"grants":[{"id":"two","resets_left":2}]}}"#.utf8)))
+        controller.rememberRuntimeUsage(
+            .init(claude: quota), account: candidate, for: .claude, now: first,
+            credentialRevision: binding.credentialRevision)
+        controller.recordClaudeCreditReading(
+            candidate, payload: .claude(quota), now: first,
+            credentialRevision: binding.credentialRevision)
+        let firstTask = controller.scheduleClaudeCreditRead(
+            usage: quota, binding: binding, fetchedAt: first, read: { _ in .verified(grants, observedAt: creditDate) },
+            isLegacyCurrent: { true })
+        await firstTask?.value
+        XCTAssertEqual(
+            controller.freshClaudeCredits(candidate, fetchedAt: first, now: later)?.summary.availableCount, 2)
+
+        controller.rememberRuntimeUsage(
+            .init(claude: quota), account: candidate, for: .claude, now: later,
+            credentialRevision: binding.credentialRevision)
+        controller.recordClaudeCreditReading(
+            candidate, payload: .claude(quota), now: later,
+            credentialRevision: binding.credentialRevision)
+        XCTAssertEqual(
+            controller.freshClaudeCredits(candidate, fetchedAt: later, now: later)?.summary.availableCount, 2)
+        XCTAssertEqual(controller.lastClaudeCreditObservation(for: account, now: later)?.observedAt, creditDate)
+
+        controller.rememberRuntimeUsage(
+            .init(claude: quota), account: candidate, for: .claude, now: later, credentialRevision: "other-credential")
+        controller.recordClaudeCreditReading(
+            candidate, payload: .claude(quota), now: later,
+            credentialRevision: "other-credential")
+        XCTAssertNil(controller.freshClaudeCredits(candidate, fetchedAt: later, now: later))
+        XCTAssertEqual(controller.lastClaudeCreditObservation(for: account, now: later)?.observedAt, creditDate)
     }
 
     func testManagedClaudeWebCreditsLeaveOAuthQuotaAndItsTimestampIntact() async throws {
@@ -1123,7 +1232,9 @@ final class UsageAccountBindingTests: XCTestCase {
                 source: try XCTUnwrap(account.source(.directory)), identity: identity)
             let fetchedAt = Date().addingTimeInterval(-10)
             let primary = ClaudeUsageResponse(fiveHour: .init(utilization: 12, resetsAt: nil), sevenDay: nil)
-            controller.rememberRuntimeUsage(.init(claude: primary), account: candidate, for: .claude, now: fetchedAt)
+            controller.rememberRuntimeUsage(
+                .init(claude: primary), account: candidate, for: .claude, now: fetchedAt,
+                credentialRevision: oauth.revision)
             controller.recordClaudeCreditReading(candidate, payload: .claude(primary), now: fetchedAt)
 
             await controller.refreshManagedClaudeWebCredits(
@@ -1142,7 +1253,7 @@ final class UsageAccountBindingTests: XCTestCase {
                 let afterExpiry = controller.freshClaudeCredits(
                     candidate, fetchedAt: fetchedAt, now: expiry.addingTimeInterval(1))
                 XCTAssertEqual(afterExpiry?.summary.availableCount, 0)
-                let expired = Date().addingTimeInterval(UsageAccountsController.refreshInterval + 1)
+                let expired = Date().addingTimeInterval(3 * UsageAccountsController.refreshInterval + 1)
                 XCTAssertNil(controller.freshClaudeCredits(candidate, fetchedAt: fetchedAt, now: expired))
             } else {
                 XCTAssertNil(credits.current)
@@ -1188,6 +1299,17 @@ final class UsageAccountBindingTests: XCTestCase {
     }
 }
 
+private nonisolated final class CreditFixtureClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var date = Date()
+
+    var now: Date { lock.withLock { date } }
+
+    func advance(by seconds: TimeInterval) {
+        lock.withLock { date = date.addingTimeInterval(seconds) }
+    }
+}
+
 private actor BindingOAuthReader: ClaudeOAuthCredentialReading {
     func readAccessToken() async throws -> String? { nil }
     func refreshCredentialInventoryWithoutUI() async throws -> ClaudeOAuthCredentialInventoryRefresh {
@@ -1208,8 +1330,10 @@ private nonisolated struct BindingAccountFixture: Sendable {
             try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
         }
     }
-    func writeClaude(token: String) throws {
-        try JSONSerialization.data(withJSONObject: ["claudeAiOauth": ["accessToken": token]])
+    func writeClaude(token: String, expiresAt: Date? = nil) throws {
+        var oauth: [String: Any] = ["accessToken": token]
+        if let expiresAt { oauth["expiresAt"] = Int(expiresAt.timeIntervalSince1970 * 1_000) }
+        try JSONSerialization.data(withJSONObject: ["claudeAiOauth": oauth])
             .write(to: claudeSlot.credentialFiles[0], options: .atomic)
     }
     func writeCodex(email: String?, token: String = "fixture") throws {

@@ -43,7 +43,13 @@ extension AppDelegate {
             updatePopoverViewModel()
             updateMenuBar()
             refreshServiceStatusPresentation()
-            if controller.hasManagedClaudeSelection { scheduleResetFollowUps() }
+            if let snapshot = controller.managedClaudeSnapshot() {
+                if snapshot.hasAuthError {
+                    NotificationManager.shared.updateAccountBoundary(.claude, accountID: nil)
+                }
+                NotificationCenter.default.post(name: .runtimeProviderStateUpdated, object: PopoverService.claude)
+                refreshAdaptiveSchedule()
+            }
         }
         controller.onClaudeDisplaySelection = { [weak self] account in
             self?.handleClaudeCredentialContextChanged(displayAccount: account)
@@ -58,7 +64,22 @@ extension AppDelegate {
             claudeCredentialRefreshTask = nil
             claudeCredentialRefreshRequest = nil
             claudeRefreshController.cancel()
+            claudeWebRecovery.cancel()
+            claudeWebRetryTask?.cancel()
+            usageAccountsController.bindRuntimeAccount(nil, for: .claude)
+            withRuntimeState { $0.invalidateClaudeRequestContext() }
+        }
+        controller.onManagedClaudeSelectionChanged = { [weak self] in
+            guard let self else { return }
+            NotificationManager.shared.updateAccountBoundary(.claude, accountID: nil)
             resetFollowUpDueDates[.claude] = nil
+            refreshAdaptiveSchedule()
+        }
+        controller.onSelectedManagedClaudeUsage = { [weak self] usage, metadata in
+            guard let self, !isTerminating, let owner = metadata.notificationAccountKey(for: .claude) else { return }
+            let policy = metadata.claudeProfileMetadata.map(ClaudeNotificationPolicy.init(metadata:))
+            NotificationManager.shared.checkClaude(
+                usage, accountID: owner, policy: policy)
         }
         controller.onManagedClaudeConnected = {
             AppSettings.shared.setProviderEnabled(true, for: .claude)
@@ -135,7 +156,11 @@ extension AppDelegate {
     private func defaultLoginDidSwitch(_ service: PopoverService) {
         switch service {
         case .claude:
-            handleClaudeCredentialContextChanged(refreshOAuthCredentialInventory: true)
+            if usageAccountsController.hasManagedClaudeSelection {
+                usageAccountsController.rediscover()
+            } else {
+                handleClaudeCredentialContextChanged(refreshOAuthCredentialInventory: true)
+            }
         case .codex:
             CodexAuthManager.shared.clearCache()
             refreshCodexUsage(force: true)
@@ -199,7 +224,7 @@ extension UsageAccountsController {
                 row.comparisonExpiresAt = state.expirationDate(maxAge: Self.refreshInterval)
             }
             if !archived, account.identity.mergeKey != nil,
-                status == .current || status == .stale
+                status == .current || status == .stale || status == .manualRefreshRequired
             {
                 let payload = isRuntime ? runtime.displayPayload : cachedComparisonPayload(for: account)
                 row.displayPayload = payload
@@ -211,7 +236,7 @@ extension UsageAccountsController {
                     } else if let overage = usage.extraUsage {
                         row.claudeOverage = overage
                         row.claudeOverageUpdatedAt = row.fetchedAt
-                        row.claudeOverageIsStale = status == .stale
+                        row.claudeOverageIsStale = status != .current
                     }
                 }
                 if service != .claude {
@@ -234,15 +259,25 @@ extension UsageAccountsController {
                 }
             }
             if !archived, service == .claude {
-                let credits = claudeCreditReading(for: account, now: now)
-                row.resetCreditSummary = credits.current
-                let receipt = claudeCreditReceipt(for: account, summary: credits.current)
-                row.resetCreditIsNew = receipt != nil
-                row.resetCreditReceipt = receipt
-                if let previous = credits.historical {
-                    let time = previous.observedAt.formatted(date: .abbreviated, time: .shortened)
-                    row.previousResetCreditText = "\(previous.count)개 / \(time) 확인"
+                let credits: ClaudeResetCreditPresentation
+                if isMenuBarSelected(account) {
+                    let selected = selectedClaudeResetCredits(for: runtime, now: now)
+                    credits = selected.presentation
+                    row.resetCreditReceipt = selected.receipt
+                } else {
+                    let reading = claudeCreditReading(for: account, now: now)
+                    if let current = reading.current {
+                        credits = .current(current)
+                    } else if let previous = reading.historical {
+                        credits = .lastConfirmed(count: previous.count, at: previous.observedAt)
+                    } else {
+                        credits = .unknown
+                    }
+                    row.resetCreditReceipt = claudeCreditReceipt(for: account, summary: reading.current)
                 }
+                row.resetCreditSummary = credits.currentSummary
+                row.resetCreditIsNew = row.resetCreditReceipt != nil
+                if case .lastConfirmed = credits { row.previousResetCreditText = credits.statusText }
             }
             return row
         }

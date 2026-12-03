@@ -48,6 +48,142 @@ final class MenuBarHoverContentTests: XCTestCase {
         }
     }
 
+    func testSingleAccountPopoverAndCustomHoverShareResetCreditStates() throws {
+        try withSettings { settings, _ in
+            settings.separateCompactConfig = true
+            let id = "claudeResetCredits"
+            let order = ["weeklyLimit", id, "currentSession"]
+            let items =
+                order.map { PopoverItemConfig(id: $0, visible: true) } + [
+                    .init(id: "modelUsage", visible: false), .init(id: "overageUsage", visible: false),
+                ]
+            settings.setPopoverItems(items, for: .claude)
+            settings.setCompactPopoverItems(items, for: .claude)
+            try settings.setDisplayItems(items, for: .claude, surface: .hover)
+
+            let lastConfirmedAt = Date(timeIntervalSince1970: 1_764_000_000)
+            let historical = ClaudeResetCreditPresentation.lastConfirmed(count: 3, at: lastConfirmedAt)
+            let historyText = "마지막 확인 3개 / \(lastConfirmedAt.formatted(date: .abbreviated, time: .shortened))"
+            let fixtures: [(presentation: ClaudeResetCreditPresentation, text: String, isUnknown: Bool)] = [
+                (.unknown, "미확인", true),
+                (.current(.init(items: [], availableCount: 3)), "3개", false),
+                (historical, historyText, false),
+                (.current(.init(items: [], availableCount: 0)), "0개", false),
+            ]
+            let model = PopoverViewModel()
+            let runtime = snapshot(usage: usageWithCredits(8))
+            for fixture in fixtures {
+                model.update(snapshots: [runtime], claudeResetCredits: fixture.presentation)
+                for density in [PopoverDensity.standard, .compact] {
+                    let sections = model.displaySections(for: .claude, density: density, settings: settings)
+                    XCTAssertEqual(sections.map(\.id), order)
+                    switch try XCTUnwrap(sections.first { $0.id == id }).payload {
+                    case .resetCredits(let credits):
+                        XCTAssertEqual("\(credits.summary.availableCount)개", fixture.text)
+                    case .status(let status):
+                        XCTAssertEqual(status.statusText, fixture.text)
+                    default:
+                        XCTFail("Expected one reset-credit section")
+                    }
+                }
+                let provider = try XCTUnwrap(
+                    MenuBarHoverUsageContent.catalogProvider(
+                        snapshot: runtime, settings: settings, claudeResetCredits: fixture.presentation))
+                XCTAssertEqual(provider.items.map(\.id), order)
+                let item = try XCTUnwrap(provider.items.first { $0.id == id })
+                XCTAssertEqual(item.value, fixture.text)
+                XCTAssertEqual(item.isUnknown, fixture.isUnknown)
+            }
+
+            let hidden = items.map { PopoverItemConfig(id: $0.id, visible: $0.visible && $0.id != id) }
+            settings.setPopoverItems(hidden, for: .claude)
+            settings.setCompactPopoverItems(hidden, for: .claude)
+            try settings.setDisplayItems(hidden, for: .claude, surface: .hover)
+            for density in [PopoverDensity.standard, .compact] {
+                XCTAssertFalse(
+                    model.displaySections(for: .claude, density: density, settings: settings)
+                        .contains { $0.id == id })
+            }
+            XCTAssertFalse(
+                try XCTUnwrap(
+                    MenuBarHoverUsageContent.catalogProvider(
+                        snapshot: runtime, settings: settings, claudeResetCredits: historical)
+                ).items.contains { $0.id == id })
+        }
+    }
+
+    func testSelectedResetCreditsKeepVerifiedBadgeDuringRefreshAndScopeItToTheOwner() throws {
+        for managed in [false, true] {
+            try withSettings { _, defaults in
+                let identity = UsageAccountIdentity(accountID: "one-user", organizationID: "personal")
+                let reference =
+                    managed
+                    ? AppStoragePaths.claudeAccountsDirectory().appendingPathComponent(UUID().uuidString).path
+                    : "/fixture/default-claude"
+                let owner = UsageAccountCandidate(
+                    source: .init(role: managed ? .directory : .defaultLogin, reference: reference), identity: identity)
+                if managed {
+                    var preferences = UsageAccountPreferences()
+                    preferences.managedClaudeLogins[reference] = identity
+                    preferences[.claude].menuBarAccountID = UsageAccount.id(
+                        service: .claude, identity: owner.identity, source: owner.source)
+                    preferences.save(to: defaults)
+                }
+                let controller = UsageAccountsController(
+                    providers: [], defaults: defaults, isServiceEnabled: { _ in true })
+                controller.bindRuntimeAccount(owner, for: .claude)
+                let observedAt = Date(timeIntervalSince1970: 1_764_000_000)
+                let refreshedAt = observedAt.addingTimeInterval(30)
+                let other = UsageAccountCandidate(
+                    source: .init(role: .defaultLogin, reference: "/fixture/different-claude"),
+                    identity: .init(accountID: "one-user", organizationID: "company"))
+                @MainActor func runtime(
+                    _ account: UsageAccountCandidate, fetchedAt: Date,
+                    isLoading: Bool = false, unverified: Bool = false
+                ) -> RuntimeProviderSnapshot {
+                    .init(
+                        service: .claude, payload: .claude(usageWithCredits(8)), isLoading: isLoading,
+                        lastUpdated: fetchedAt, credentialState: .usable, isDetected: true,
+                        canAttemptRefresh: true, hasAuthError: false, lastSuccessfulMetadata: .init(account: account),
+                        cachedAccountObservation: managed && isLoading ? .stale : nil,
+                        isClaudeDisplayPreviewUnverified: unverified)
+                }
+                controller.recordClaudeCreditReading(
+                    owner, payload: .claude(usageWithCredits(2)), now: observedAt.addingTimeInterval(-25))
+                controller.recordClaudeCreditReading(owner, payload: .claude(usageWithCredits(3)), now: observedAt)
+                let reading = controller.selectedClaudeResetCredits(
+                    for: runtime(owner, fetchedAt: observedAt, isLoading: true), now: refreshedAt)
+                XCTAssertEqual(reading.presentation.currentSummary?.availableCount, 3)
+                XCTAssertNotNil(reading.receipt)
+                XCTAssertEqual(
+                    MenuBarResetCreditBadge.resolve(
+                        summary: reading.presentation.currentSummary, isNew: reading.receipt != nil, mode: .always)?
+                        .count, 3)
+
+                let unverified = controller.selectedClaudeResetCredits(
+                    for: runtime(owner, fetchedAt: observedAt, isLoading: true, unverified: true), now: refreshedAt)
+                XCTAssertEqual(unverified.presentation, .lastConfirmed(count: 3, at: observedAt))
+                XCTAssertNil(unverified.receipt)
+                let wrongOwner = controller.selectedClaudeResetCredits(
+                    for: runtime(other, fetchedAt: observedAt, isLoading: true), now: refreshedAt)
+                XCTAssertEqual(wrongOwner.presentation, .unknown)
+                XCTAssertNil(wrongOwner.receipt)
+
+                controller.recordClaudeCreditReading(owner, payload: nil, now: refreshedAt)
+                let failed = controller.selectedClaudeResetCredits(
+                    for: runtime(owner, fetchedAt: refreshedAt), now: refreshedAt)
+                XCTAssertEqual(failed.presentation, .lastConfirmed(count: 3, at: observedAt))
+                XCTAssertNil(failed.receipt)
+
+                controller.recordClaudeCreditReading(owner, payload: .claude(usageWithCredits(0)), now: refreshedAt)
+                let zero = controller.selectedClaudeResetCredits(
+                    for: runtime(owner, fetchedAt: refreshedAt), now: refreshedAt)
+                XCTAssertEqual(zero.presentation.currentSummary?.availableCount, 0)
+                XCTAssertNil(zero.receipt)
+            }
+        }
+    }
+
     func testFetchFailureKeepsPreviousValuesAndHoverDoesNotWrite() throws {
         try withSettings { settings, defaults in
             let before = defaults.dictionaryRepresentation() as NSDictionary
@@ -283,6 +419,19 @@ final class MenuBarHoverContentTests: XCTestCase {
                         fiveHour: UsageWindow(utilization: 25, resetsAt: nil),
                         sevenDay: UsageWindow(utilization: 40, resetsAt: nil))),
             error: error, credentialState: .usable, isDetected: true, canAttemptRefresh: true, hasAuthError: false)
+    }
+
+    private func usageWithCredits(_ count: Int) -> ClaudeUsageResponse {
+        .init(
+            fiveHour: .init(utilization: 25, resetsAt: nil), sevenDay: .init(utilization: 40, resetsAt: nil),
+            resetGrants: .init(
+                eligible: true,
+                grants: [
+                    .init(
+                        id: "grant", label: nil, resetsLeft: count, startsAt: nil, endsAt: nil, clears: [],
+                        paused: false)
+                ]
+            ))
     }
 
     private func withSettings(_ action: (AppSettings, UserDefaults) throws -> Void) throws {

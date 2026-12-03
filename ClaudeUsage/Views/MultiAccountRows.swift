@@ -55,6 +55,7 @@ nonisolated struct OtherAccountStatusPresentation: Equatable {
         case .checking: "확인 중"
         case .failed: "확인 실패"
         case .loginExpired: "로그인 만료"
+        case .manualRefreshRequired: "사용량 다시 확인 필요"
         case .needsPermission: "허용 필요"
         case .executableNotFound: "Claude Code 없음"
         }
@@ -62,7 +63,7 @@ nonisolated struct OtherAccountStatusPresentation: Equatable {
 
     var compactText: String? {
         switch status {
-        case .stale, .archived:
+        case .stale, .archived, .manualRefreshRequired:
             lastSuccessAge.map { "\(stateLabel) / \($0)" } ?? stateLabel
         default:
             nil

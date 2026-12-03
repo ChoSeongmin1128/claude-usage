@@ -119,7 +119,9 @@ final class AppRuntimeStateFacade {
                     ? (currentOverage ?? state.claudeUsage?.extraUsage) : nil,
                 claudeOverageUpdatedAt: lastOverageFetchAt,
                 claudeOverageIsStale: scopedSupplementalUsage?.lastRefreshFailed ?? false,
-                consecutiveFailures: state.consecutiveFailures, cachedAccountObservation: state.cachedAccountObservation
+                consecutiveFailures: state.consecutiveFailures,
+                cachedAccountObservation: state.cachedAccountObservation,
+                isClaudeDisplayPreviewUnverified: state.isClaudeDisplayPreviewUnverified
             )
         case .codex:
             return RuntimeProviderSnapshot(

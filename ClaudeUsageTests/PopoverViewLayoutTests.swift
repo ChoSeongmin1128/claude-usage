@@ -414,7 +414,8 @@ final class PopoverViewLayoutTests: XCTestCase {
                     ("currentSession", true),
                     ("weeklyLimit", true),
                     ("modelUsage", false),
-                    ("overageUsage", false)
+                    ("overageUsage", false),
+                    ("claudeResetCredits", false)
                 ),
                 for: .claude
             )
@@ -466,7 +467,8 @@ final class PopoverViewLayoutTests: XCTestCase {
                     ("currentSession", true),
                     ("weeklyLimit", true),
                     ("modelUsage", true),
-                    ("overageUsage", false)
+                    ("overageUsage", false),
+                    ("claudeResetCredits", false)
                 ),
                 for: .claude
             )
@@ -661,7 +663,8 @@ final class PopoverViewLayoutTests: XCTestCase {
                     ("currentSession", true),
                     ("weeklyLimit", true),
                     ("modelUsage", true),
-                    ("overageUsage", false)
+                    ("overageUsage", false),
+                    ("claudeResetCredits", false)
                 ),
                 for: .claude
             )

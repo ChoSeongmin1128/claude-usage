@@ -200,10 +200,15 @@ extension AppDelegate {
     }
 
     var refreshableServices: [PopoverService] {
+        let usesManagedClaude = usageAccountsController.hasManagedClaudeSelection
+        let hasSelectedClaudeOAuth =
+            usesManagedClaude
+            ? usageAccountsController.managedClaudeSelection != nil
+            : claudeCredentialAvailability.oauthCredentialAvailable
         var services = ServiceSelectionHelper.refreshableServices(
             selectionState: AppSettings.shared.providerSelectionState,
-            hasClaudeSessionKey: KeychainManager.shared.hasSessionKey,
-            hasClaudeOAuthCredential: claudeCredentialAvailability.oauthCredentialAvailable,
+            hasClaudeSessionKey: !usesManagedClaude && KeychainManager.shared.hasSessionKey,
+            hasClaudeOAuthCredential: hasSelectedClaudeOAuth,
             isCodexAuthenticated: isCodexDisplayAccountAvailable,
             antigravityRuntimeReachability: antigravityRuntimeReachability,
             antigravityRefreshReachability: antigravityRefreshReachability

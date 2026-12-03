@@ -251,6 +251,7 @@ struct RuntimeProviderState {
     var hasAuthError: Bool
     var consecutiveFailures = 0
     var cachedAccountObservation: AccountObservationAge?
+    var isClaudeDisplayPreviewUnverified = false
 
     init(
         payload: RuntimeProviderPayload? = nil,
@@ -405,6 +406,7 @@ struct RuntimeProviderSnapshot {
     let lastAttemptMetadata: RuntimeProviderFetchMetadata?
     let consecutiveFailures: Int
     let cachedAccountObservation: AccountObservationAge?
+    let isClaudeDisplayPreviewUnverified: Bool
 
     init(
         service: PopoverService,
@@ -424,11 +426,13 @@ struct RuntimeProviderSnapshot {
         claudeOverageUpdatedAt: Date? = nil,
         claudeOverageIsStale: Bool = false,
         consecutiveFailures: Int = 0,
-        cachedAccountObservation: AccountObservationAge? = nil
+        cachedAccountObservation: AccountObservationAge? = nil,
+        isClaudeDisplayPreviewUnverified: Bool = false
     ) {
         self.service = service
         self.consecutiveFailures = consecutiveFailures
         self.cachedAccountObservation = cachedAccountObservation
+        self.isClaudeDisplayPreviewUnverified = isClaudeDisplayPreviewUnverified
         self.claudeOverageUpdatedAt = claudeOverageUpdatedAt
         self.claudeOverageIsStale = claudeOverageIsStale
         self.claudeOverage = service == .claude && payload != nil ? claudeOverage : nil

@@ -95,7 +95,12 @@ struct MenuBarProviderSnapshot {
 
     func withResetCreditBadge(_ badge: MenuBarResetCreditBadge?) -> Self {
         var copy = self
-        let visibleBadge = renderKey.accountSwitchReservedWidth == nil ? badge : nil
+        let visibleBadge: MenuBarResetCreditBadge?
+        if renderKey.accountSwitchReservedWidth != nil, case .plain = renderKey.visual {
+            visibleBadge = nil
+        } else {
+            visibleBadge = badge
+        }
         copy.resetCreditBadge = visibleBadge
         copy.renderKey.resetCreditBadge = visibleBadge?.key
         return copy

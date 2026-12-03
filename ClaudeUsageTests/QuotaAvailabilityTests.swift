@@ -205,8 +205,9 @@ final class QuotaAvailabilityTests: XCTestCase {
         let snapshot = RuntimeProviderSnapshot(
             service: .claude, payload: .claude(usage), lastUpdated: now, credentialState: .usable,
             isDetected: true, canAttemptRefresh: true, hasAuthError: false)
+        let credits = ClaudeResetCreditPresentation.current(try XCTUnwrap(ResetCreditSummary.claude(usage, now: now)))
         let model = PopoverViewModel(updateRuntimeState: UpdateRuntimeState(settings: settings))
-        model.update(snapshots: [snapshot])
+        model.update(snapshots: [snapshot], claudeResetCredits: credits)
         let layout = model.layoutWithSections(for: .claude, settings: settings)
         let weekly = try XCTUnwrap(layout.sections.first { $0.id == "weeklyLimit" })
         guard case .usage(let measurement) = weekly.payload else { return XCTFail("Expected a usage row") }
@@ -218,7 +219,8 @@ final class QuotaAvailabilityTests: XCTestCase {
             XCTAssertEqual(reset.rows.map(\.title), ["주간 초기화권", "5시간 초기화권"])
         }
         XCTAssertTrue(
-            MenuBarHoverUsageContent.catalogProvider(snapshot: snapshot, settings: settings)?
+            MenuBarHoverUsageContent.catalogProvider(
+                snapshot: snapshot, settings: settings, claudeResetCredits: credits)?
                 .quotaNotice?.contains("주간 소진") == true)
         let config = ProviderMenuBarDisplayConfig(
             kind: .claude, showIcon: false, style: .batteryBar, percentageDisplay: .none,

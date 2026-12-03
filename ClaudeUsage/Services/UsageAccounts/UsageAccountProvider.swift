@@ -97,10 +97,13 @@ nonisolated struct UsageAccountFetchResult: Sendable {
     var displayPayload: RuntimeProviderPayload? = nil
     /// 조회하면서 확인한 웹 로그인의 계정. 다음 발견 때 같은 계정끼리 합치는 데 쓴다.
     var learnedIdentity: (reference: String, identity: UsageAccountIdentity)?
+    var readClaudeOAuthResetCredits: ClaudeOAuthResetCreditRead? = nil
+    var claudeProfileMetadata: ClaudeProfileMetadata? = nil
 }
 
 nonisolated enum UsageAccountFetchError: Error, Equatable {
     case loginExpired
+    case manualRefreshRequired
     case needsPermission
     case executableNotFound
     case unavailable

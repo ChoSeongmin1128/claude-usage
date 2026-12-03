@@ -89,6 +89,7 @@ final class PopoverViewModel: ObservableObject {
 
     @Published var resetCreditReceipts: [PopoverService: ResetCreditSeenReceipt] = [:]
     @Published var resetCreditNewness: [PopoverService: Bool] = [:]
+    @Published private(set) var claudeResetCredits: ClaudeResetCreditPresentation = .unknown
     var onSelectMenuBarAccount: ((String, PopoverService) -> Void)?
     var onResetCreditVisible: ((ResetCreditVisibility.SeenRow) -> Void)?
 
@@ -373,7 +374,8 @@ final class PopoverViewModel: ObservableObject {
 
     func update(
         snapshots: [RuntimeProviderSnapshot],
-        claudeHasReadyCredential: Bool? = nil
+        claudeHasReadyCredential: Bool? = nil,
+        claudeResetCredits: ClaudeResetCreditPresentation = .unknown
     )
     {
         let oldAccounts = runtimeSnapshots.mapValues { $0.lastSuccessfulMetadata?.accountID }
@@ -383,6 +385,7 @@ final class PopoverViewModel: ObservableObject {
                 .map { ($0.service, $0) }
         )
         self.claudeHasReadyCredential = claudeHasReadyCredential
+        self.claudeResetCredits = claudeResetCredits
         for service in [PopoverService.claude, .codex] {
             if oldAccounts[service] ?? nil != snapshot(for: service)?.lastSuccessfulMetadata?.accountID {
                 manualRequestedAt[service] = nil

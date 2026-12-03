@@ -1,5 +1,11 @@
 import Foundation
 
+nonisolated struct ClaudeWebResetCreditRateLimit: Error {
+    let rateLimit: ClaudeWebUsageRateLimit
+    let binding: UsageAccountFetchBinding
+    let receivedAt: Date
+}
+
 /// Claude 계정: 기본 Claude Code 로그인, 다른 폴더(CLAUDE_CONFIG_DIR)의 Claude Code 로그인, 앱에 저장된 웹 로그인.
 /// 메뉴바에는 기본 Claude Code 로그인이나 웹 로그인을 올릴 수 있다.
 @MainActor
@@ -247,14 +253,19 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
         let revision = try UsageAccountCredentialRevision.web(sessionKey: key, organizationID: organization)
         let binding = UsageAccountFetchBinding(
             account: .init(source: source, identity: account.identity), credentialRevision: revision)
-        let result = try await ClaudeWebUsageFetcher.fetch(
-            sessionKey: key, organizationID: organization, requiredOwner: account.identity,
-            verifiedSessionOwner: verified, session: session, reportsRateLimitOrganization: true,
-            allowsOrganizationFallback: false,
-            beforeUsageRequest: { [weak self] _ in
-                guard let self else { throw CancellationError() }
-                try await self.authorizeWebResetCredits(binding, beforeUsageRequest: beforeUsageRequest)
-            })
+        let result: ClaudeWebUsageFetcher.Result
+        do {
+            result = try await ClaudeWebUsageFetcher.fetch(
+                sessionKey: key, organizationID: organization, requiredOwner: account.identity,
+                verifiedSessionOwner: verified, session: session, reportsRateLimitOrganization: true,
+                allowsOrganizationFallback: false,
+                beforeUsageRequest: { [weak self] _ in
+                    guard let self else { throw CancellationError() }
+                    try await self.authorizeWebResetCredits(binding, beforeUsageRequest: beforeUsageRequest)
+                })
+        } catch let limited as ClaudeWebUsageRateLimit {
+            throw ClaudeWebResetCreditRateLimit(rateLimit: limited, binding: binding, receivedAt: Date())
+        }
         guard result.identity.mergeKey == account.identity.mergeKey, isCurrentWebResetCreditBinding(binding) else {
             return nil
         }
@@ -371,7 +382,8 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
             usage: UsageAccountUsage(claude: result.usage),
             binding: .init(
                 account: .init(source: source, identity: result.identity),
-                credentialRevision: result.credentialRevision), displayPayload: .claude(result.usage))
+                credentialRevision: result.credentialRevision), displayPayload: .claude(result.usage),
+            readClaudeOAuthResetCredits: result.readResetCredits, claudeProfileMetadata: result.profileMetadata)
     }
 
     private func authorizeWebUsage(
@@ -404,9 +416,8 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
             let tokenOwner = self.tokenOwner
             let isDefault = source.role == .defaultLogin
             let reference = source.reference
-            if !isDefault, Self.isManagedConfigDirectory(reference),
-                !Self.ownsManagedConfigDirectory(URL(fileURLWithPath: reference))
-            {
+            let appManaged = !isDefault && Self.isManagedConfigDirectory(reference)
+            if appManaged, !Self.ownsManagedConfigDirectory(URL(fileURLWithPath: reference)) {
                 throw UsageAccountFetchError.accountChanged
             }
             revision = try await Task.detached(priority: .utility) {
@@ -418,11 +429,17 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
                     case .credential(let credential) = await slot.currentCredential(
                         interactive: false, keychain: keychain)
                 else { throw UsageAccountFetchError.accountChanged }
-                guard !credential.isExpired else { throw UsageAccountFetchError.loginExpired }
-                if binding.credentialRevision?.hasPrefix("oauth-access:") == true {
-                    return "oauth-access:" + ClaudeAccountStore.fingerprint(for: credential.accessToken)
+                let currentRevision =
+                    try binding.credentialRevision?.hasPrefix("oauth-access:") == true
+                    ? "oauth-access:" + ClaudeAccountStore.fingerprint(for: credential.accessToken)
+                    : UsageAccountCredentialRevision.claude(credential)
+                if credential.isExpired {
+                    guard currentRevision == binding.credentialRevision else {
+                        throw UsageAccountFetchError.accountChanged
+                    }
+                    throw appManaged ? UsageAccountFetchError.manualRefreshRequired : .loginExpired
                 }
-                return try UsageAccountCredentialRevision.claude(credential)
+                return currentRevision
             }.value
         }
         try Task.checkCancellation()
@@ -433,6 +450,8 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
         let usage: ClaudeUsageResponse
         let identity: UsageAccountIdentity
         let credentialRevision: String
+        var readResetCredits: ClaudeOAuthResetCreditRead? = nil
+        var profileMetadata: ClaudeProfileMetadata? = nil
     }
 
     nonisolated static func fetchOwnedClaudeCodeUsage(
@@ -445,13 +464,14 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
         var credential = try Self.credential(
             from: await slot.currentCredential(interactive: interactive, keychain: keychain))
         try Task.checkCancellation()
+        let originalAccessToken = credential.accessToken
         var didRefresh = false
         if credential.isExpired {
             // Unattended CLI runs can open a Keychain prompt; keep the old reading until an explicit refresh.
-            guard !appManaged || interactive else { throw UsageAccountFetchError.unavailable }
+            guard !appManaged || interactive else { throw UsageAccountFetchError.manualRefreshRequired }
             credential = try await refreshClaudeCodeCredential(
                 credential, slot: slot, keychain: keychain, cliRefresher: cliRefresher,
-                recoveryCoordinator: recoveryCoordinator)
+                recoveryCoordinator: recoveryCoordinator, appManaged: appManaged)
             didRefresh = true
         }
 
@@ -461,11 +481,17 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
                 accessToken: credential.accessToken, expectedIdentity: expectedIdentity, session: session)
         } catch UsageAccountFetchError.loginExpired where appManaged {
             // A rejected short-lived access credential alone does not establish that sign-in expired.
-            guard interactive, !didRefresh else { throw UsageAccountFetchError.unavailable }
+            if didRefresh {
+                throw credential.accessToken != originalAccessToken
+                    ? UsageAccountFetchError.loginExpired : .manualRefreshRequired
+            }
+            guard interactive else { throw UsageAccountFetchError.manualRefreshRequired }
             let replacement = try await refreshClaudeCodeCredential(
                 credential, slot: slot, keychain: keychain, cliRefresher: cliRefresher,
-                recoveryCoordinator: recoveryCoordinator)
-            guard replacement.accessToken != credential.accessToken else { throw UsageAccountFetchError.unavailable }
+                recoveryCoordinator: recoveryCoordinator, appManaged: true)
+            guard replacement.accessToken != credential.accessToken else {
+                throw UsageAccountFetchError.manualRefreshRequired
+            }
             credential = replacement
             result = try await ClaudeWebUsageFetcher.fetchOAuthUsageWithOwner(
                 accessToken: credential.accessToken, expectedIdentity: expectedIdentity, session: session)
@@ -475,7 +501,9 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
             try UsageAccountCredentialRevision.claude(current) == revision
         else { throw UsageAccountFetchError.accountChanged }
         try Task.checkCancellation()
-        return CredentialUsage(usage: result.usage, identity: result.identity, credentialRevision: revision)
+        return CredentialUsage(
+            usage: result.usage, identity: result.identity, credentialRevision: revision,
+            readResetCredits: result.readResetCredits, profileMetadata: result.profileMetadata)
     }
 
     private nonisolated static func credential(from read: ClaudeCodeLoginSlot.CredentialRead) throws
@@ -491,20 +519,21 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
     private nonisolated static func refreshClaudeCodeCredential(
         _ previous: ClaudeCodeOAuthCredential, slot: ClaudeCodeLoginSlot, keychain: ClaudeCodeKeychain,
         cliRefresher: ClaudeCodeCredentialReader.CLIRefresher,
-        recoveryCoordinator: CredentialRecoveryCoordinator?
+        recoveryCoordinator: CredentialRecoveryCoordinator?, appManaged: Bool
     ) async throws -> ClaudeCodeOAuthCredential {
-        guard slot.canRunCLI else { throw UsageAccountFetchError.unavailable }
+        let unavailable = appManaged ? UsageAccountFetchError.manualRefreshRequired : .unavailable
+        guard slot.canRunCLI else { throw unavailable }
         let recovery = recoveryCoordinator ?? CredentialRecoveryCoordinator.operationDefault(keychain: keychain)
         guard await recovery.canRefreshCLIGeneration(previous) else { throw UsageAccountFetchError.loginExpired }
         try Task.checkCancellation()
         switch await cliRefresher(slot.cliConfigDirectoryValue) {
         case .refreshed:
             let current = try credential(from: await slot.currentCredential(interactive: false, keychain: keychain))
-            guard !current.isExpired else { throw UsageAccountFetchError.unavailable }
+            guard !current.isExpired else { throw unavailable }
             return current
         case .notLoggedIn: throw UsageAccountFetchError.loginExpired
         case .executableNotFound: throw UsageAccountFetchError.executableNotFound
-        case .unavailable: throw UsageAccountFetchError.unavailable
+        case .unavailable: throw unavailable
         }
     }
 

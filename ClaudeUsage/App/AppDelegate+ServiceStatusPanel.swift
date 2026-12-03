@@ -29,7 +29,9 @@ extension AppDelegate {
             }
             guard let service = kind.runtimeService else { return nil }
             let snapshot = runtimeProviderSnapshot(for: service)
-            var provider = MenuBarHoverUsageContent.catalogProvider(snapshot: snapshot, settings: settings)
+            let credits = usageAccountsController.selectedClaudeResetCredits(for: snapshot, now: now).presentation
+            var provider = MenuBarHoverUsageContent.catalogProvider(
+                snapshot: snapshot, settings: settings, claudeResetCredits: credits)
             if let owner = displayedAccount(for: snapshot), owner.hasMultipleAccounts {
                 provider?.accountLabel = owner.name
             }
