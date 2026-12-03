@@ -24,6 +24,7 @@ nonisolated enum ClaudeEndpoints {
     }
 
     static var oauthUsageURL: URL { URL(string: "\(oauthAPIBase)/usage?\(resetCreditsQuery)")! }
+    static var oauthResetCreditsURL: URL { URL(string: "\(oauthAPIBase)/usage?\(resetCreditsQuery)&skip_spend=1")! }
     /// 초기화권 쿼리를 거부한 응답 뒤에 한 번만 쓴다. 사용량은 이 쿼리 없이도 온다.
     static var oauthUsageURLWithoutResetCredits: URL { URL(string: "\(oauthAPIBase)/usage")! }
 

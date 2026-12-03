@@ -23,8 +23,7 @@ final class ResetCreditsTests: XCTestCase {
                   "starts_at": "\(iso(-3600))", "ends_at": "\(iso(30 * 3600))",
                   "clears": ["five_hour", "seven_day", "seven_day_overage_included"], "paused": false },
                 { "id": "later", "resets_left": 1, "starts_at": "\(iso(3600))", "ends_at": null, "clears": ["five_hour"] },
-                { "id": "paused", "resets_left": 2, "clears": ["five_hour"], "paused": true },
-                { "broken": true }
+                { "id": "paused", "resets_left": 2, "clears": ["five_hour"], "paused": true }
               ] }
             """)
         let summary = try XCTUnwrap(ResetCreditSummary.claude(usage.resetGrants, now: now))
@@ -51,6 +50,22 @@ final class ResetCreditsTests: XCTestCase {
                 now: now))
         XCTAssertEqual(usedUp.availableCount, 0)
         XCTAssertNil(MenuBarResetCreditBadge.resolve(summary: usedUp, isNew: true, mode: .always, now: now))
+    }
+
+    func testMalformedClaudeInventoryDoesNotReportAnExactCount() throws {
+        for inventory in [
+            #""grants":{},"exhausted":[{}]"#,
+            #""grants":[{"id":" ","resets_left":1}],"exhausted":[{}]"#,
+            #""grants":[{"id":"valid","resets_left":1},{"resets_left":2}]"#,
+            #""grants":[{"id":"ambiguous","resets_left":2,"ends_at":"unknown"}]"#,
+            #""grants":[{"id":"ambiguous","resets_left":2,"paused":"yes"}]"#,
+            #""grants":[{"id":"duplicate","resets_left":1},{"id":"duplicate","resets_left":1,"paused":true}]"#,
+            #""grants":[],"exhausted":[null]"#,
+        ] {
+            let usage = try claudeUsage(#"{"eligible":true,\#(inventory)}"#)
+            XCTAssertEqual(usage.fiveHour?.utilization, 24)
+            XCTAssertNil(ResetCreditSummary.claude(usage, now: now))
+        }
     }
 
     func testFiveHourOnlyScope() throws {

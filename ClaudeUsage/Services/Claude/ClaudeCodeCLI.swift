@@ -78,6 +78,21 @@ nonisolated enum ClaudeCodeCLI {
         return await authStatus(selection: selection, configDirectoryValue: configDirectoryValue)
     }
 
+    static func installedVersion() async -> String? {
+        guard AppRuntimeEnvironment.mayRunInstalledClaudeCode,
+            let selection = await executableResolver.resolve(),
+            let result = await run(
+                selection: selection, arguments: ["--version"], configDirectoryValue: nil, timeout: 3),
+            result.succeeded
+        else { return nil }
+        let fields = String(decoding: result.data, as: UTF8.self).split(whereSeparator: \.isWhitespace)
+        guard let version = fields.first else { return nil }
+        let parts = version.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts.allSatisfy({ Int($0) != nil && $0.utf8.allSatisfy { (48...57).contains($0) } })
+        else { return nil }
+        return String(version)
+    }
+
     static func loginInBrowser(configDirectory: URL) async -> BrowserLoginOutcome {
         guard AppRuntimeEnvironment.mayRunInstalledClaudeCode else { return .failed }
         let selection = await executableResolver.resolve()

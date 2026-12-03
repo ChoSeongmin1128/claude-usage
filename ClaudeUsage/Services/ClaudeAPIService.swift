@@ -1578,7 +1578,8 @@ actor ClaudeAPIService {
         var (data, response) = try await transport.send(request)
         try validateOAuthCredential(accessToken: accessToken, generation: generation)
         guard activeAccount?.id == requestAccountID else { throw CancellationError() }
-        if ClaudeResetCreditDiagnostics.recordOAuthQueryResponse(data, response: response) {
+        let queryRejected = ClaudeResetCreditDiagnostics.recordOAuthQueryResponse(data, response: response)
+        if queryRejected {
             request.url = ClaudeEndpoints.oauthUsageURLWithoutResetCredits
             (data, response) = try await transport.send(request)
             try validateOAuthCredential(accessToken: accessToken, generation: generation)
@@ -1599,16 +1600,23 @@ actor ClaudeAPIService {
             throw apiError
         }
 
-        do {
-            let decoder = JSONDecoder()
-            let usage = try decoder.decode(ClaudeUsageResponse.self, from: data)
-            health.recordSuccess(.oauth)
-            return (usage, generation)
-        } catch {
+        guard var usage = try? JSONDecoder().decode(ClaudeUsageResponse.self, from: data) else {
             let apiError = APIError.parseError
             health.recordFailure(.oauth, error: apiError)
             throw apiError
         }
+        if !queryRejected {
+            let creditsTransport = ClaudeHTTPTransport(
+                runner: transport.runner, timeout: ClaudeOAuthResetCreditLookup.timeout)
+            usage = await ClaudeOAuthResetCreditLookup.shared.supplement(usage, accessToken: accessToken) {
+                try await creditsTransport.send($0)
+            }
+            try Task.checkCancellation()
+            try validateOAuthCredential(accessToken: accessToken, generation: generation)
+            guard activeAccount?.id == requestAccountID else { throw CancellationError() }
+        }
+        health.recordSuccess(.oauth)
+        return (usage, generation)
     }
 
     private func readSystemOAuthAccessToken() async throws -> String? {

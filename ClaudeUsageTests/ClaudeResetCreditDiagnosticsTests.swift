@@ -9,16 +9,37 @@ final class ClaudeResetCreditDiagnosticsTests: XCTestCase {
         XCTAssertEqual(classify(#"{"cedar_ember":null}"#), .null)
     }
 
-    func testMalformedOrUnconfirmedCountsAreNeverReportedAsKnownZero() {
-        for body in [
-            #"[]"#,
-            #"not JSON"#,
-            #"{"cedar_ember":[]}"#,
-            #"{"cedar_ember":{"eligible":true,"grants":[]}}"#,
-            #"{"cedar_ember":{"eligible":true,"grants":[{"id":"fixture","resets_left":true}]}}"#,
-            #"{"cedar_ember":{"eligible":true,"grants":[{"id":"fixture","resets_left":null}],"exhausted":[{}]}}"#,
-        ] {
-            XCTAssertEqual(classify(body), .unrecognized, body)
+    func testIneligibleResponseDistinguishesUnsupportedSurfaceWithoutLoggingReason() {
+        XCTAssertEqual(
+            classify(#"{"cedar_ember":{"eligible":false,"ineligible_reason":"surface","grants":[]}}"#),
+            .unavailable(.unsupportedSurface))
+        XCTAssertEqual(
+            classify(#"{"cedar_ember":{"eligible":false,"ineligible_reason":"arbitrary-server-value"}}"#).code,
+            "explicitlyIneligible")
+    }
+
+    func testUnconfirmedInventoryReportsFixedClassification() {
+        let cases: [(String, ClaudeResetCreditDiagnostics.Inventory)] = [
+            (#"[]"#, .invalidResponse),
+            ("not JSON", .invalidResponse),
+            (#"{"cedar_ember":[]}"#, .malformedBlock),
+            (#"{"cedar_ember":{"eligible":null,"grants":[]}}"#, .unavailable(.invalidEligibility)),
+            (#"{"cedar_ember":{"eligible":true,"grants":null}}"#, .unavailable(.missingInventory)),
+            (#"{"cedar_ember":{"eligible":true,"grants":[]}}"#, .unavailable(.emptyInventory)),
+            (#"{"cedar_ember":{"eligible":true,"grants":{},"exhausted":[{}]}}"#, .unavailable(.malformedInventory)),
+            (#"{"cedar_ember":{"eligible":true,"exhausted":[null]}}"#, .unavailable(.malformedInventory)),
+            (#"{"cedar_ember":{"eligible":true,"grants":[{"resets_left":1}]}}"#, .unavailable(.malformedGrant)),
+            (
+                #"{"cedar_ember":{"eligible":true,"grants":[{"id":"fixture","resets_left":true}]}}"#,
+                .unavailable(.invalidGrantCount)
+            ),
+            (
+                #"{"cedar_ember":{"eligible":true,"grants":[{"id":"fixture","resets_left":null}],"exhausted":[{}]}}"#,
+                .unavailable(.invalidGrantCount)
+            ),
+        ]
+        for (body, expected) in cases {
+            XCTAssertEqual(classify(body), expected, body)
         }
     }
 

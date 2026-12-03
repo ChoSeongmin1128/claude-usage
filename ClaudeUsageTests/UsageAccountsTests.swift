@@ -537,7 +537,7 @@ final class UsageAccountsControllerTests: XCTestCase {
         XCTAssertEqual(last.historical?.observedAt, now)
         XCTAssertEqual(
             sut.claudeCreditReading(for: companyRow, now: now.addingTimeInterval(45)).current?.availableCount, 1)
-        XCTAssertFalse(sut.canDisplayFreshClaudeCredits(personal, fetchedAt: now))
+        XCTAssertNil(sut.freshClaudeCredits(personal, fetchedAt: now))
 
         sut.recordClaudeCreditReading(personal, payload: usage(0), now: now.addingTimeInterval(50))
         let zero = sut.claudeCreditReading(for: personalRow, now: now.addingTimeInterval(52))

@@ -229,6 +229,58 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
             ?? store.accounts().first { $0.id == source.reference }?.identity.organizationID
     }
 
+    func webResetCreditSource(for account: UsageAccount) -> UsageAccountSource? {
+        guard let organization = account.identity.organizationID else { return nil }
+        return account.sources.first { $0.role == .web && usageOrganization(for: $0) == organization }
+    }
+
+    func fetchWebResetCredits(
+        for account: UsageAccount, source: UsageAccountSource,
+        beforeUsageRequest: @escaping @MainActor @Sendable () throws -> Void
+    ) async throws -> (binding: UsageAccountFetchBinding, usage: ClaudeUsageResponse)? {
+        guard source.role == .web, account.sources.contains(source),
+            let organization = account.identity.organizationID, account.identity.mergeKey != nil,
+            usageOrganization(for: source) == organization, let key = readStoredSessionKey(source.reference),
+            let verified = store.verifiedWebIdentity(for: source.reference, sessionKey: key),
+            verified.accountID == account.identity.accountID
+        else { return nil }
+        let revision = try UsageAccountCredentialRevision.web(sessionKey: key, organizationID: organization)
+        let binding = UsageAccountFetchBinding(
+            account: .init(source: source, identity: account.identity), credentialRevision: revision)
+        let result = try await ClaudeWebUsageFetcher.fetch(
+            sessionKey: key, organizationID: organization, requiredOwner: account.identity,
+            verifiedSessionOwner: verified, session: session, reportsRateLimitOrganization: true,
+            allowsOrganizationFallback: false,
+            beforeUsageRequest: { [weak self] _ in
+                guard let self else { throw CancellationError() }
+                try await self.authorizeWebResetCredits(binding, beforeUsageRequest: beforeUsageRequest)
+            })
+        guard result.identity.mergeKey == account.identity.mergeKey, isCurrentWebResetCreditBinding(binding) else {
+            return nil
+        }
+        return (binding, result.usage)
+    }
+
+    private func authorizeWebResetCredits(
+        _ binding: UsageAccountFetchBinding, beforeUsageRequest: @MainActor @Sendable () throws -> Void
+    ) throws {
+        try Task.checkCancellation()
+        guard isCurrentWebResetCreditBinding(binding) else { throw UsageAccountFetchError.accountChanged }
+        try beforeUsageRequest()
+    }
+
+    func isCurrentWebResetCreditBinding(_ binding: UsageAccountFetchBinding) -> Bool {
+        let source = binding.account.source
+        let identity = binding.account.identity
+        guard source.role == .web, identity.mergeKey != nil, let organization = identity.organizationID,
+            usageOrganization(for: source) == organization,
+            let key = readStoredSessionKey(source.reference),
+            store.verifiedWebIdentity(for: source.reference, sessionKey: key)?.accountID == identity.accountID,
+            let revision = try? UsageAccountCredentialRevision.web(sessionKey: key, organizationID: organization)
+        else { return false }
+        return binding.credentialRevision == revision
+    }
+
     func fetchUsage(for account: UsageAccount, interactive: Bool) async throws -> UsageAccountFetchResult {
         try await fetchUsage(for: account, interactive: interactive, beforeWebUsageRequest: { _ in })
     }

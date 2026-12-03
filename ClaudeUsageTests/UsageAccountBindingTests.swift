@@ -1009,6 +1009,150 @@ final class UsageAccountBindingTests: XCTestCase {
         XCTAssertEqual(cloudflare.count, 1, "A challenge is not retried without the query")
     }
 
+    func testCreditOnlyOAuthQueryUsesInstalledCLIVersionAndKeepsPrimaryWindows() async throws {
+        let lookup = ClaudeOAuthResetCreditLookup(cliVersion: { "2.1.294" })
+        let requests = BindingRequestCounter()
+        let client = session { request in
+            requests.increment()
+            if request.url?.query?.contains("skip_spend=1") == true {
+                XCTAssertEqual(request.value(forHTTPHeaderField: "User-Agent"), "claude-cli/2.1.294 (external, cli)")
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer scoped-fixture")
+                return Self.response(
+                    request,
+                    body:
+                        #"{"five_hour":{},"cedar_ember":{"eligible":true,"grants":[{"id":"fixture","resets_left":2}]}}"#
+                )
+            }
+            return Self.response(
+                request,
+                body:
+                    #"{"five_hour":{"utilization":12},"cedar_ember":{"eligible":false,"ineligible_reason":"surface"}}"#)
+        }
+        let first = try await ClaudeWebUsageFetcher.fetchOAuthUsage(
+            accessToken: "scoped-fixture", session: client, creditLookup: lookup)
+        XCTAssertEqual(first.fiveHourPercentage, 12)
+        XCTAssertEqual(first.resetGrants?.availableCount(), 2)
+        let repeated = try await ClaudeWebUsageFetcher.fetchOAuthUsage(
+            accessToken: "scoped-fixture", session: client, creditLookup: lookup)
+        XCTAssertEqual(repeated.fiveHourPercentage, 12)
+        XCTAssertNil(repeated.resetGrants?.availableCount())
+        XCTAssertEqual(requests.count, 3, "The credit-only request is throttled independently of quota reads")
+    }
+
+    func testCreditOnlyOAuthRateLimitDoesNotFailQuotaOrDelayOtherLogin() async throws {
+        let lookup = ClaudeOAuthResetCreditLookup(cliVersion: { "2.1.294" })
+        let decoded = try JSONDecoder().decode(
+            ClaudeUsageResponse.self, from: Data(#"{"five_hour":{"utilization":12}}"#.utf8))
+        let now = Date()
+        let firstLogin = BindingRequestCounter()
+        let secondLogin = BindingRequestCounter()
+        let send: @Sendable (URLRequest) throws -> (Data, URLResponse) = { request in
+            let isFirst = request.value(forHTTPHeaderField: "Authorization") == "Bearer login-one"
+            if isFirst { firstLogin.increment() } else { secondLogin.increment() }
+            let http = try XCTUnwrap(
+                HTTPURLResponse(
+                    url: try XCTUnwrap(request.url), statusCode: isFirst ? 429 : 200, httpVersion: nil,
+                    headerFields: isFirst ? ["Retry-After": "7200"] : nil))
+            let data = Data(#"{"cedar_ember":{"eligible":true,"grants":[{"id":"fixture","resets_left":0}]}}"#.utf8)
+            return (data, http)
+        }
+
+        let limited = await lookup.supplement(decoded, accessToken: "login-one", now: now, send: send)
+        XCTAssertEqual(limited.fiveHourPercentage, 12)
+        XCTAssertNil(limited.resetGrants)
+        _ = await lookup.supplement(decoded, accessToken: "login-one", now: now.addingTimeInterval(3_601), send: send)
+        XCTAssertEqual(firstLogin.count, 1)
+        let other = await lookup.supplement(decoded, accessToken: "login-two", now: now, send: send)
+        XCTAssertEqual(other.resetGrants?.availableCount(), 0)
+        XCTAssertEqual(secondLogin.count, 1)
+    }
+
+    func testManagedClaudeWebCreditsLeaveOAuthQuotaAndItsTimestampIntact() async throws {
+        for outcome in ["success", "wrong-owner", "removed-during-usage"] {
+            let suite = "ManagedWebCredits." + UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let store = ClaudeAccountStore(
+                defaults: defaults, keychainVault: BindingEmptyVault(), postsNotifications: false)
+            let key = "credit-fallback-fixture"
+            let identity = Self.claudeIdentity("owner")
+            let login = store.upsertWebSessionAccount(sessionKey: key, preferredOrganizationID: "team")
+            let folder = AppStoragePaths.claudeAccountsDirectory().appendingPathComponent(UUID().uuidString).path
+            var preferences = UsageAccountPreferences.load(from: defaults)
+            preferences.knownIdentities[login.id] = identity
+            preferences.managedClaudeLogins[folder] = identity
+            XCTAssertTrue(preferences.save(to: defaults).accepted)
+            let requestedUsage = BindingRequestCounter()
+            let expiry = Date().addingTimeInterval(60)
+            let expiresAt = ISO8601DateFormatter().string(from: expiry)
+            let client = session { request in
+                switch request.url?.path {
+                case "/api/account":
+                    let owner = outcome == "wrong-owner" ? "somebody-else" : "owner"
+                    return Self.response(
+                        request,
+                        body:
+                            #"{"uuid":"\#(owner)","memberships":[{"organization":{"uuid":"team"}},{"organization":{"uuid":"personal"}}]}"#
+                    )
+                case "/api/organizations/team/usage":
+                    requestedUsage.increment()
+                    if outcome == "removed-during-usage" {
+                        XCTAssertTrue(store.deleteAccount(id: login.id, removeLocalData: { _ in }))
+                    }
+                    return Self.response(
+                        request,
+                        body:
+                            #"{"five_hour":{"utilization":97},"cedar_ember":{"eligible":true,"grants":[{"id":"fixture","resets_left":2,"ends_at":"\#(expiresAt)"}]}}"#
+                    )
+                default:
+                    XCTFail("Only the verified organization may supply credits")
+                    throw URLError(.badURL)
+                }
+            }
+            let oauth = FakeAccountProvider(service: .claude, accounts: [(folder, .directory), (login.id, .web)])
+            oauth.identities = [folder: identity, login.id: identity]
+            let web = ClaudeUsageAccountProvider(
+                store: store, keychain: .none, session: client, loadSessionKey: { _ in key })
+            let controller = UsageAccountsController(
+                providers: [oauth], defaults: defaults, isAutomaticRefreshEnabled: { false },
+                isServiceEnabled: { $0 == .claude })
+            await controller.discoverAndWait()
+            let account = try XCTUnwrap(controller.accounts[.claude]?.first(where: { $0.identity == identity }))
+            let webSource = try XCTUnwrap(account.source(.web))
+            let candidate = UsageAccountCandidate(
+                source: try XCTUnwrap(account.source(.directory)), identity: identity)
+            let fetchedAt = Date().addingTimeInterval(-10)
+            let primary = ClaudeUsageResponse(fiveHour: .init(utilization: 12, resetsAt: nil), sevenDay: nil)
+            controller.rememberRuntimeUsage(.init(claude: primary), account: candidate, for: .claude, now: fetchedAt)
+            controller.recordClaudeCreditReading(candidate, payload: .claude(primary), now: fetchedAt)
+
+            await controller.refreshManagedClaudeWebCredits(
+                for: account, oauthBinding: .init(account: candidate, credentialRevision: oauth.revision),
+                webSource: webSource, oauthFetchedAt: fetchedAt, provider: web)
+
+            XCTAssertEqual(controller.states[account.id]?.usage?.fiveHour?.usedPercent, 12)
+            XCTAssertEqual(controller.states[account.id]?.fetchedAt, fetchedAt)
+            XCTAssertNil(controller.states[account.id]?.issue)
+            let credits = controller.claudeCreditReading(for: account, now: Date())
+            if outcome == "success" {
+                XCTAssertEqual(credits.current?.availableCount, 2)
+                XCTAssertEqual(
+                    controller.freshClaudeCredits(candidate, fetchedAt: fetchedAt)?.summary.availableCount, 2)
+                XCTAssertNil(controller.freshClaudeCredits(candidate, fetchedAt: fetchedAt.addingTimeInterval(-1)))
+                let afterExpiry = controller.freshClaudeCredits(
+                    candidate, fetchedAt: fetchedAt, now: expiry.addingTimeInterval(1))
+                XCTAssertEqual(afterExpiry?.summary.availableCount, 0)
+                let expired = Date().addingTimeInterval(UsageAccountsController.refreshInterval + 1)
+                XCTAssertNil(controller.freshClaudeCredits(candidate, fetchedAt: fetchedAt, now: expired))
+            } else {
+                XCTAssertNil(credits.current)
+                XCTAssertNil(credits.historical)
+                XCTAssertNil(controller.freshClaudeCredits(candidate, fetchedAt: fetchedAt))
+            }
+            XCTAssertEqual(requestedUsage.count, outcome == "wrong-owner" ? 0 : 1)
+        }
+    }
+
     private func session(_ handler: @escaping BindingURLProtocol.Handler) -> URLSession {
         BindingURLProtocol.handler = handler
         let configuration = URLSessionConfiguration.ephemeral

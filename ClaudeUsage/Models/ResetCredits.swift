@@ -39,16 +39,23 @@ nonisolated struct ClaudeResetGrants: Decodable, Sendable, Equatable {
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             id = try container.decode(String.self, forKey: .id)
+            guard !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw DecodingError.dataCorruptedError(forKey: .id, in: container, debugDescription: "Empty grant ID")
+            }
             label = (try? container.decodeIfPresent(String.self, forKey: .label)).flatMap { $0 }
             resetsLeft = (try? container.decode(Int.self, forKey: .resetsLeft)).flatMap { $0 >= 0 ? $0 : nil }
-            func date(_ key: CodingKeys) -> Date? {
-                (try? container.decodeIfPresent(String.self, forKey: key)).flatMap { $0 }.flatMap(
-                    TimeFormatter.parseISO8601)
+            func date(_ key: CodingKeys) throws -> Date? {
+                guard let raw = try container.decodeIfPresent(String.self, forKey: key) else { return nil }
+                guard let value = TimeFormatter.parseISO8601(raw) else {
+                    throw DecodingError.dataCorruptedError(
+                        forKey: key, in: container, debugDescription: "Invalid grant date")
+                }
+                return value
             }
-            startsAt = date(.startsAt)
-            endsAt = date(.endsAt)
+            startsAt = try date(.startsAt)
+            endsAt = try date(.endsAt)
             clears = (try? container.decode([String].self, forKey: .clears)) ?? []
-            paused = (try? container.decode(Bool.self, forKey: .paused)) ?? false
+            paused = try container.decodeIfPresent(Bool.self, forKey: .paused) ?? false
             givesBackWeekly = (try? container.decode(Bool.self, forKey: .givesBackWeekly)) == true
         }
     }
@@ -56,58 +63,114 @@ nonisolated struct ClaudeResetGrants: Decodable, Sendable, Equatable {
     let eligible: Bool
     let grants: [Grant]
     let exhaustedCount: Int
+    private let eligibilityIssue: InventoryIssue?
+    private let inventoryDecodingIssue: InventoryIssue?
+    private let skippedGrant: Bool
+    private let hasInventoryArray: Bool
+
+    enum InventoryIssue: String, Error, Sendable {
+        case unsupportedSurface, unsupportedCLIVersion, explicitlyIneligible, invalidEligibility
+        case missingInventory, emptyInventory, malformedInventory, malformedGrant, invalidGrantCount
+        case conflictingGrants, countOverflow
+    }
+
+    typealias Inventory = (grants: [Grant], count: Int)
 
     private enum CodingKeys: String, CodingKey {
         case eligible, grants, exhausted
+        case ineligibleReason = "ineligible_reason"
     }
 
     init(eligible: Bool, grants: [Grant], exhaustedCount: Int = 0) {
         self.eligible = eligible
         self.grants = grants
         self.exhaustedCount = exhaustedCount
+        eligibilityIssue = eligible ? nil : .explicitlyIneligible
+        inventoryDecodingIssue = nil
+        skippedGrant = false
+        hasInventoryArray = true
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        eligible = (try? container.decode(Bool.self, forKey: .eligible)) ?? false
+        let eligibility = try? container.decode(Bool.self, forKey: .eligible)
+        eligible = eligibility == true
+        switch eligibility {
+        case .some(true): eligibilityIssue = nil
+        case .some(false):
+            let reason = try? container.decode(String.self, forKey: .ineligibleReason)
+            switch reason {
+            case "surface": eligibilityIssue = .unsupportedSurface
+            case "cli_version": eligibilityIssue = .unsupportedCLIVersion
+            default: eligibilityIssue = .explicitlyIneligible
+            }
+        case nil: eligibilityIssue = .invalidEligibility
+        }
+
         var grants: [Grant] = []
-        if var array = try? container.nestedUnkeyedContainer(forKey: .grants) {
+        let grantArray = try? container.nestedUnkeyedContainer(forKey: .grants)
+        let exhaustedArray = try? container.nestedUnkeyedContainer(forKey: .exhausted)
+        hasInventoryArray = grantArray != nil || exhaustedArray != nil
+        func hasNonNullField(_ key: CodingKeys) -> Bool {
+            container.contains(key) && (try? container.decodeNil(forKey: key)) != true
+        }
+        var malformedInventory =
+            (grantArray == nil && hasNonNullField(.grants))
+            || (exhaustedArray == nil && hasNonNullField(.exhausted))
+        var skippedGrant = false
+        if var array = grantArray {
             while !array.isAtEnd {
                 if let grant = try? array.decode(Grant.self) {
                     grants.append(grant)
-                } else if (try? array.decode(ResetCreditDecodingSink.self)) == nil {
-                    break
+                } else {
+                    skippedGrant = true
+                    if (try? array.decode(ResetCreditDecodingSink.self)) == nil { break }
                 }
             }
         }
         self.grants = grants
+        self.skippedGrant = skippedGrant
         var exhausted = 0
-        if var array = try? container.nestedUnkeyedContainer(forKey: .exhausted) {
-            while !array.isAtEnd, (try? array.decode(ResetCreditDecodingSink.self)) != nil { exhausted += 1 }
+        if var array = exhaustedArray {
+            while !array.isAtEnd {
+                guard (try? array.nestedContainer(keyedBy: CodingKeys.self)) != nil else {
+                    malformedInventory = true
+                    break
+                }
+                exhausted += 1
+            }
         }
         exhaustedCount = exhausted
+        inventoryDecodingIssue = malformedInventory ? .malformedInventory : nil
     }
 
     func availableCount(at now: Date = Date()) -> Int? { inventory(at: now)?.count }
 
-    func inventory(at now: Date) -> (grants: [Grant], count: Int)? {
-        guard eligible, !grants.isEmpty || exhaustedCount > 0 else { return nil }
+    func inventory(at now: Date) -> Inventory? { try? evaluateInventory(at: now).get() }
+
+    func evaluateInventory(at now: Date) -> Result<Inventory, InventoryIssue> {
+        if let eligibilityIssue { return .failure(eligibilityIssue) }
+        if let inventoryDecodingIssue { return .failure(inventoryDecodingIssue) }
+        guard hasInventoryArray else { return .failure(.missingInventory) }
+        guard !skippedGrant else { return .failure(.malformedGrant) }
+        guard !grants.isEmpty || exhaustedCount > 0 else { return .failure(.emptyInventory) }
         var active: [Grant] = []
         var byID: [String: Grant] = [:]
         var total = 0
-        for grant in grants where grant.isActive(at: now) {
+        for grant in grants {
             if let previous = byID[grant.id] {
-                guard previous == grant else { return nil }
+                guard previous == grant else { return .failure(.conflictingGrants) }
                 continue
             }
             byID[grant.id] = grant
-            guard let count = grant.resetsLeft else { return nil }
+            guard grant.isActive(at: now) else { continue }
+            guard let count = grant.resetsLeft else { return .failure(.invalidGrantCount) }
             let (next, overflow) = total.addingReportingOverflow(count)
-            guard !overflow else { return nil }
+            guard !overflow else { return .failure(.countOverflow) }
             total = next
             if count > 0 { active.append(grant) }
         }
-        return (active, total)
+        return .success((active, total))
     }
 }
 
