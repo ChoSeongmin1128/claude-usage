@@ -127,7 +127,10 @@ enum MenuBarProviderStatusPolicy {
                 config.style != .none || config.percentageDisplay != .none
                 || config.resetTimeDisplay != .none || projection.selection.hasPercentageIntent
                 || projection.selection.hasResetIntent
-            return MenuBarProviderStatus(text: showsQuota ? "!" : "", color: .systemRed, tooltip: restriction)
+            return MenuBarProviderStatus(
+                text: showsQuota ? "—" : "",
+                color: config.colorMode == .monochrome ? .labelColor : ColorProvider.menuBarLimitColor(text: true),
+                tooltip: restriction)
         }
 
         if config.quotaSelection != nil || projection.hasSelectedIndicators {

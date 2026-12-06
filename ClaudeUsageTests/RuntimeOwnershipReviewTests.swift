@@ -105,6 +105,57 @@ final class RuntimeOwnershipReviewTests: XCTestCase {
 }
 
 extension RuntimeOwnershipReviewTests {
+    func testSelectedRowUsesOwnedRuntimeSnapshotInsteadOfComparisonObservation() async throws {
+        let suite = "RuntimeOwnershipReviewTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let provider = FakeAccountProvider(
+            service: .claude, accounts: [("cli", .defaultLogin), ("web-team", .web)], menuBarTarget: "cli")
+        provider.identities = [
+            "cli": .init(accountID: "me", organizationID: "personal"),
+            "web-team": .init(accountID: "me", organizationID: "team"),
+        ]
+        let controller = UsageAccountsController(
+            providers: [provider], defaults: defaults, isAutomaticRefreshEnabled: { false },
+            isServiceEnabled: { $0 == .claude })
+        await controller.discoverAndWait()
+        let personal = try XCTUnwrap(controller.comparisonAccounts(for: .claude).first(where: \.isDefaultLogin))
+        let team = try XCTUnwrap(controller.comparisonAccounts(for: .claude).first { $0.id != personal.id })
+        let owner = UsageAccountCandidate(source: try XCTUnwrap(personal.sources.first), identity: personal.identity)
+        let other = UsageAccountCandidate(source: try XCTUnwrap(team.sources.first), identity: team.identity)
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let cached = ClaudeUsageResponse(
+            fiveHour: .init(utilization: 97, resetsAt: "2033-05-18T04:00:00Z"), sevenDay: nil)
+        let current = ClaudeUsageResponse(
+            fiveHour: .init(utilization: 92, resetsAt: "2033-05-18T04:14:00Z"), sevenDay: nil)
+        controller.rememberRuntimeUsage(
+            .init(claude: cached), account: owner, for: .claude, now: now, payload: .claude(cached))
+        controller.bindRuntimeAccount(other, for: .claude)
+        XCTAssertTrue(controller.isMenuBarSelected(personal))
+        XCTAssertFalse(controller.isRuntime(personal))
+        let presenter = ClaudeUsageAccountProvider(store: .init(defaults: defaults, postsNotifications: false))
+        func row(owner: UsageAccountCandidate?) throws -> PopoverAccountRowData {
+            let snapshot = RuntimeProviderSnapshot(
+                service: .claude, payload: .claude(current), lastUpdated: now,
+                credentialState: .usable, isDetected: true, canAttemptRefresh: true, hasAuthError: false,
+                lastSuccessfulMetadata: owner.map { .init(account: $0) })
+            return try XCTUnwrap(
+                controller.comparisonPresentation(
+                    provider: presenter, runtime: snapshot, basis: .remaining, now: now
+                ).rows.first { $0.id == personal.id })
+        }
+        let selected = try row(owner: owner)
+        XCTAssertEqual(selected.usage?.fiveHour?.usedPercent, 92)
+        guard case .claude(let payload) = selected.displayPayload else { return XCTFail("Missing runtime payload") }
+        XCTAssertEqual(payload.fiveHour?.resetsAt, "2033-05-18T04:14:00Z")
+        for unmatchedOwner in [other, nil] as [UsageAccountCandidate?] {
+            let unmatched = try row(owner: unmatchedOwner)
+            XCTAssertEqual(unmatched.usage?.fiveHour?.usedPercent, 97)
+            guard case .claude(let payload) = unmatched.displayPayload else { return XCTFail("Missing own cache") }
+            XCTAssertEqual(payload.fiveHour?.resetsAt, "2033-05-18T04:00:00Z")
+        }
+    }
+
     func testGroupedClaudeModelsAndSupplementalOverageUseTheObservedOrganization() async throws {
         let suite = "RuntimeOwnershipReviewTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

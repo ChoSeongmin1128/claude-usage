@@ -92,6 +92,7 @@ struct MenuBarProviderSnapshot {
     private(set) var renderKey: MenuBarProviderRenderKey
     private(set) var resetCreditBadge: MenuBarResetCreditBadge?
     private(set) var quotaUnits: [MenuBarQuotaRenderedUnit]? = nil
+    private(set) var exhaustedPercentageRanges: [Range<Int>] = []
 
     func withResetCreditBadge(_ badge: MenuBarResetCreditBadge?) -> Self {
         var copy = self
@@ -109,6 +110,12 @@ struct MenuBarProviderSnapshot {
     func withQuotaUnits(_ units: [MenuBarQuotaRenderedUnit]?) -> Self {
         var copy = self
         copy.quotaUnits = units
+        return copy
+    }
+
+    func withExhaustedPercentageRanges(_ ranges: [Range<Int>]) -> Self {
+        var copy = self
+        copy.exhaustedPercentageRanges = ranges
         return copy
     }
 
@@ -307,13 +314,14 @@ enum MenuBarStatusComposer {
                         $0.weeklyPercentage ?? 0,
                         $0.hasSessionWindow ? 1 : 0,
                     ]
-                } ?? []) + (projection?.visualValues ?? [])),
+                } ?? []) + resolvedProjection.visualValues),
             systemStatus: systemStatus,
             accessibilityLabel: "\(config.kind.displayName) 사용량",
             accessibilityValue: [tooltip, reset].compactMap { $0 }.joined(separator: ", "),
             isStale: isStale
         )
         renderKey.accountSwitchReservedWidth = accountSwitchReservedWidth
+        renderKey.quotaIndicators = resolvedProjection.visualIndicators
         return MenuBarProviderSnapshot(
             kind: .claude,
             text: status.text,
@@ -340,7 +348,8 @@ enum MenuBarStatusComposer {
             storedQuotaUnits(
                 projection: resolvedProjection, config: config, enabled: renderImages && usage != nil,
                 secondaryColor: secondaryColor,
-                appearance: appearance ?? NSAppearance.currentDrawing()))
+                appearance: appearance ?? NSAppearance.currentDrawing())
+        ).withExhaustedPercentageRanges(resolvedProjection.exhaustedPercentageRanges(colorMode: config.colorMode))
     }
 
     static func codexSnapshot(
@@ -383,7 +392,7 @@ enum MenuBarStatusComposer {
                 .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n"),
             isStale: isStale)
         let reset = usage == nil ? nil : resolvedProjection.resetText
-        let renderKey = providerRenderKey(
+        var renderKey = providerRenderKey(
             kind: .codex,
             regularText: status.text,
             condensedText: status.text,
@@ -398,12 +407,13 @@ enum MenuBarStatusComposer {
                         $0.weeklyPercentage,
                         $0.hasSessionWindow ? 1 : 0,
                     ]
-                } ?? []) + (projection?.visualValues ?? [])),
+                } ?? []) + resolvedProjection.visualValues),
             systemStatus: systemStatus,
             accessibilityLabel: "\(config.kind.displayName) 사용량",
             accessibilityValue: [tooltip, reset].compactMap { $0 }.joined(separator: ", "),
             isStale: isStale
         )
+        renderKey.quotaIndicators = resolvedProjection.visualIndicators
         return MenuBarProviderSnapshot(
             kind: .codex,
             text: status.text,
@@ -430,7 +440,8 @@ enum MenuBarStatusComposer {
             storedQuotaUnits(
                 projection: resolvedProjection, config: config,
                 enabled: renderImages && usage != nil && isAuthenticated, secondaryColor: secondaryColor,
-                appearance: appearance ?? NSAppearance.currentDrawing()))
+                appearance: appearance ?? NSAppearance.currentDrawing())
+        ).withExhaustedPercentageRanges(resolvedProjection.exhaustedPercentageRanges(colorMode: config.colorMode))
     }
 
     /// Antigravity v2 메뉴바 경로.
@@ -516,7 +527,7 @@ enum MenuBarStatusComposer {
                             return MenuBarIconRenderer.Gauge(
                                 value: entry.value, color: mono ? .labelColor : status,
                                 monochrome: colorMode == .monochrome || (colorMode == .warningOnly && !warning),
-                                textColor: colorMode == .statusNumber ? status : nil)
+                                textColor: colorMode == .statusNumber ? status : nil, colorMode: colorMode)
                         }
                         return MenuBarIconRenderer.gaugeListIcon(
                             gauges,
@@ -528,7 +539,7 @@ enum MenuBarStatusComposer {
                     }
                     return antigravityStyleIcon(
                         presentation: presentation, color: color, design: design,
-                        cutoutText: usesCutoutText, textColor: batteryTextColor)
+                        cutoutText: usesCutoutText, textColor: batteryTextColor, colorMode: colorMode)
                 }
                 : nil,
             resetText: nil,
@@ -644,7 +655,14 @@ enum MenuBarStatusComposer {
             elements += units.map { .image(valueFont.pointSize == 12 ? ($0.condensedImage ?? $0.image) : $0.image) }
         } else {
             if let text, !text.isEmpty {
-                elements.append(.text(text, attributes: [.font: valueFont, .foregroundColor: snapshot.color]))
+                let value = NSMutableAttributedString(
+                    string: text, attributes: [.font: valueFont, .foregroundColor: snapshot.color])
+                for range in snapshot.exhaustedPercentageRanges where range.upperBound <= value.length {
+                    value.addAttribute(
+                        .foregroundColor, value: ColorProvider.menuBarLimitColor(text: true),
+                        range: NSRange(location: range.lowerBound, length: range.count))
+                }
+                elements.append(.text(value, alignedTo: valueFont))
             }
             if let styleIcon = snapshot.styleIcon {
                 elements.append(.image(styleIcon))
@@ -717,7 +735,8 @@ enum MenuBarStatusComposer {
                     value: value,
                     color: MenuBarProviderStatusPolicy.gaugeColor(for: value.usedPercentage, config: config),
                     monochrome: usesCutoutBatteryText(used: value.usedPercentage, mode: config.colorMode),
-                    textColor: batteryNumberColor(used: value.usedPercentage, mode: config.colorMode)),
+                    textColor: batteryNumberColor(used: value.usedPercentage, mode: config.colorMode),
+                    colorMode: config.colorMode),
                 percentageText: projection.displayedPercentage(for: id), resetText: projection.resetText(for: id))
         }
         return quotaUnits(
@@ -755,7 +774,7 @@ enum MenuBarStatusComposer {
                 if id == highlightedID {
                     gauge = MenuBarIconRenderer.Gauge(
                         value: gauge.value, color: .controlAccentColor,
-                        monochrome: gauge.monochrome, textColor: gauge.textColor)
+                        monochrome: gauge.monochrome, textColor: gauge.textColor, colorMode: gauge.colorMode)
                 }
                 return gauge
             }
@@ -863,7 +882,13 @@ enum MenuBarStatusComposer {
                             ? value.condensedPercentageText ?? value.percentageText : value.percentageText,
                         !text.isEmpty
                     {
-                        appendText(text, id: id, size: valueSize, color: value.gauge.color)
+                        let colorMode = value.gauge.colorMode
+                        let drawsGauge = shape.gaugeShape != .none && unit.gaugeIDs.contains(id)
+                        let emphasizesNumber =
+                            value.gauge.value.indicator == .exhausted && colorMode != .monochrome
+                            && (colorMode == .statusNumber || !drawsGauge)
+                        let color = emphasizesNumber ? ColorProvider.menuBarLimitColor(text: true) : value.gauge.color
+                        appendText(text, id: id, size: valueSize, color: color)
                     }
                     if selection.resetIDs.contains(id),
                         let text = condensed ? value.condensedResetText ?? value.resetText : value.resetText,
@@ -1028,7 +1053,8 @@ enum MenuBarStatusComposer {
                     value: value,
                     color: MenuBarProviderStatusPolicy.gaugeColor(for: value.usedPercentage, config: config),
                     monochrome: usesCutoutBatteryText(used: value.usedPercentage, mode: config.colorMode),
-                    textColor: batteryNumberColor(used: value.usedPercentage, mode: config.colorMode))
+                    textColor: batteryNumberColor(used: value.usedPercentage, mode: config.colorMode),
+                    colorMode: config.colorMode)
             }
             return MenuBarIconRenderer.gaugeListIcon(
                 gauges, shape: config.style, layout: layout,
@@ -1098,7 +1124,7 @@ enum MenuBarStatusComposer {
 
     private static func antigravityStyleIcon(
         presentation: AntigravityMenuBarQuotaPresentation,
-        color: NSColor, design: MenuBarDesign, cutoutText: Bool, textColor: NSColor?
+        color: NSColor, design: MenuBarDesign, cutoutText: Bool, textColor: NSColor?, colorMode: MenuBarColorMode
     ) -> NSImage? {
         guard let percentage = presentation.gaugePercentage else {
             return nil
@@ -1108,7 +1134,7 @@ enum MenuBarStatusComposer {
             value: MenuBarGaugeValue(
                 id: presentation.selectedLaneID?.rawValue ?? "", title: "", usedPercentage: percentage,
                 basis: .used, indicator: presentation.selectedIndicator),
-            color: color, monochrome: cutoutText, textColor: textColor)
+            color: color, monochrome: cutoutText, textColor: textColor, colorMode: colorMode)
         return MenuBarIconRenderer.gaugeListIcon(
             [gauge],
             shape: presentation.style == .none

@@ -569,13 +569,14 @@ nonisolated enum AntigravityQuotaPresentationMapper {
                 && (settings.menuBar.gaugeLaneIDs?.contains(id) ?? (selectedLane?.id == id))
             let marker = lane.quota?.status.indicator
             let number =
-                marker == nil
-                ? (lane.percentageText ?? summaryText(for: lane.value))
-                : hasGauge ? nil : marker?.glyph
+                marker == .checking
+                ? (hasGauge ? nil : "?")
+                : (lane.percentageText ?? summaryText(for: lane.value))
             let displayedNumber = numbers.contains(id) ? number : nil
             var values = withLabel ? [lane.menuLabel] : []
             if let displayedNumber { values.append(displayedNumber) }
-            if times.contains(id), withLabel || displayedNumber == nil || lane.percentageText == nil,
+            let showsTime = withLabel || displayedNumber == nil || lane.percentageText == nil || marker == .exhausted
+            if times.contains(id), showsTime,
                 let reset = menuBarResetText(
                     lane, timeFormat: settings.menuBar.timeFormat, now: now, locale: locale, timeZone: timeZone,
                     indicatorAlreadyVisible: hasGauge || displayedNumber != nil)
@@ -611,11 +612,8 @@ nonisolated enum AntigravityQuotaPresentationMapper {
             return "\(lane.accessibilityLabel), \(lane.accessibilityValue)"
         }
 
-        let visualIDs =
-            settings.menuBar.arrangement == nil
-            ? []
-            : Set(numbers + times + (settings.menuBar.gaugeLaneIDs ?? selectedLanes.map(\.id)))
-                .sorted { $0.rawValue < $1.rawValue }
+        let visualIDs = Set(numbers + times + (settings.menuBar.gaugeLaneIDs ?? selectedLanes.map(\.id)))
+            .sorted { $0.rawValue < $1.rawValue }
         return AntigravityMenuBarQuotaPresentation(
             isVisible: settings.menuBar.isVisible,
             showsProviderIcon: settings.menuBar.showsProviderIcon,
@@ -819,19 +817,9 @@ nonisolated enum AntigravityQuotaPresentationMapper {
         timeZone: TimeZone,
         indicatorAlreadyVisible: Bool = false
     ) -> String? {
-        let resetAt: Date
-        let cadence: AntigravityQuotaCadence
-        if let status = lane.quota?.status {
-            guard let recovery = status.automaticRecovery, let date = recovery.resetAt else {
-                return indicatorAlreadyVisible ? nil : status.indicator?.glyph
-            }
-            resetAt = date
-            cadence = (recovery.periodSeconds ?? 0) >= 86_400 ? .weekly : .fiveHour
-        } else {
-            guard let date = lane.resetAt else { return "갱신 시각 알 수 없음" }
-            resetAt = date
-            cadence = lane.cadence
-        }
+        if lane.quota?.status.indicator == .checking { return indicatorAlreadyVisible ? nil : "?" }
+        guard let resetAt = lane.resetAt else { return "갱신 시각 알 수 없음" }
+        let cadence = lane.cadence
         switch timeFormat {
         case .remaining:
             // 남은 시간 표기는 Claude, Codex와 같은 형식을 쓴다.

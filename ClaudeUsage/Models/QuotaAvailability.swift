@@ -33,11 +33,6 @@ nonisolated struct QuotaAvailability: Equatable, Sendable {
         }
 
         func blocks(_ limitID: String) -> Bool { blockers.contains { $0.limitID == limitID } }
-
-        var automaticRecovery: Blocker? {
-            guard !awaitingRefresh, blockers.allSatisfy({ $0.resetAt != nil }) else { return nil }
-            return blockers.max { ($0.resetAt ?? .distantPast) < ($1.resetAt ?? .distantPast) }
-        }
     }
 
     struct Row: Equatable, Sendable {
