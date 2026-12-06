@@ -194,7 +194,7 @@ extension UsageAccountsController {
         let runtimeOwner = runtime.service == service ? runtime.lastSuccessfulMetadata?.account : nil
         let labels = tableLabels(for: visible)
         let rows = visible.map { account -> PopoverAccountRowData in
-            let isRuntime = self.isRuntime(account) && runtimeOwner.map(account.matches) == true
+            let isRuntime = isMenuBarSelected(account) && runtimeOwner.map(account.matches) == true
             let state = self.states[account.id] ?? UsageAccountState()
             let archived = self.isArchived(account)
             let status: UsageAccountState.Status

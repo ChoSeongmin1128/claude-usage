@@ -51,7 +51,7 @@ final class QuotaAvailabilityTests: XCTestCase {
             limits: limits, basis: .remaining, timeFormat: .remaining, availability: availability)
         XCTAssertEqual(projection.gauges.first?.percentage, 100)
         XCTAssertEqual(projection.gauges.first?.indicator, .exhausted)
-        XCTAssertEqual(projection.percentageText, "", "The same warning must not be duplicated alongside the battery")
+        XCTAssertEqual(projection.percentageText, "100%")
         XCTAssertEqual(availability[session.id]?.blockers.map(\.limitID), [weekly.id])
         XCTAssertEqual(availability[fable.id]?.indicator, .exhausted)
         XCTAssertEqual(availability.row(for: weekly.id)?.isExhausted, true)
@@ -150,42 +150,81 @@ final class QuotaAvailabilityTests: XCTestCase {
         XCTAssertEqual(stillExhausted[session.id]?.canUsePaidCredits, true)
     }
 
-    func testAutomaticRecoveryUsesTheLastRequiredResetAndRejectsUnknownDates() throws {
-        let date = ISO8601DateFormatter()
-        let short = date.string(from: now.addingTimeInterval(3600))
-        let long = date.string(from: now.addingTimeInterval(86_400 * 3))
-        let usage = try decode(
-            ClaudeUsageResponse.self,
-            """
-            {"five_hour":{"utilization":100,"resets_at":"\(short)"},
-             "seven_day":{"utilization":100,"resets_at":"\(long)"}}
-            """)
+    func testSelectedUsageAndResetArePreservedWhenWeeklyQuotaBlocksTheSession() throws {
+        let short = "2033-05-18T04:00:00Z"
+        let long = "2033-05-21T11:00:00Z"
+        let usage = ClaudeUsageResponse(
+            fiveHour: .init(utilization: 1, resetsAt: short),
+            sevenDay: .init(utilization: 100, resetsAt: long))
         let limits = UsageLimitCatalog.claude(usage)
         let session = try XCTUnwrap(limits.first { $0.legacyKey == "fiveHour" })
         let weekly = try XCTUnwrap(limits.first { $0.legacyKey == "weekly" })
         let assessment = QuotaAvailability(limits: limits, now: now)
-        XCTAssertEqual(assessment[session.id]?.automaticRecovery?.limitID, weekly.id)
-        let retrying = QuotaAvailability(limits: limits, now: now.addingTimeInterval(3600))
-        XCTAssertEqual(retrying[session.id]?.indicator, .exhausted)
-        XCTAssertNil(retrying[session.id]?.automaticRecovery)
-        let unknown = QuotaAvailability(limits: limits, accountRestriction: "지출 제한", now: now)
-        XCTAssertNil(unknown[session.id]?.automaticRecovery)
+        let projection = MenuBarQuotaProjection(
+            selection: .init(percentageIDs: [session.id], resetIDs: [session.id]),
+            limits: limits, basis: .remaining, timeFormat: .h24, availability: assessment, showsGauges: false)
+        let sessionReset = try XCTUnwrap(session.resetAt)
+        let weeklyReset = try XCTUnwrap(weekly.resetAt)
+        let expected = TimeFormatter.formatResetTime(
+            from: sessionReset, isWeekly: false, style: .h24, includeDateIfNotToday: false)
+        XCTAssertEqual(projection.percentageText, "99%")
+        XCTAssertEqual(projection.resetText, try XCTUnwrap(expected))
+        XCTAssertNotEqual(
+            projection.resetText,
+            TimeFormatter.formatResetTime(
+                from: weeklyReset, isWeekly: true, style: .h24, includeDateIfNotToday: false))
+        XCTAssertEqual(assessment[session.id]?.blockers.first?.resetAt, weeklyReset)
+        XCTAssertTrue(projection.tooltip.contains("주간 소진"))
     }
 
-    func testTextOnlySelectionStillWarnsWithAnOldGaugeSelection() throws {
+    func testExhaustedQuotaKeepsUsedAndRemainingNumbersWithoutInventingAReset() throws {
         let usage = ClaudeUsageResponse(
-            fiveHour: .init(utilization: 0, resetsAt: nil), sevenDay: .init(utilization: 100, resetsAt: nil))
+            fiveHour: .init(utilization: 100, resetsAt: nil), sevenDay: nil)
         let limits = UsageLimitCatalog.claude(usage)
         let session = try XCTUnwrap(limits.first)
         let assessment = QuotaAvailability(limits: limits, now: now)
-        let numbers = MenuBarQuotaProjection(
-            selection: .init(percentageIDs: [session.id], gaugeIDs: [session.id]),
-            limits: limits, basis: .remaining, timeFormat: .remaining, availability: assessment, showsGauges: false)
-        let time = MenuBarQuotaProjection(
-            selection: .init(resetIDs: [session.id], gaugeIDs: [session.id]),
-            limits: limits, basis: .remaining, timeFormat: .remaining, availability: assessment, showsGauges: false)
-        XCTAssertEqual(numbers.percentageText, "!")
-        XCTAssertEqual(time.resetText, "!")
+        for (basis, expected) in [(UsageValueBasis.remaining, "0%"), (.used, "100%")] {
+            let projection = MenuBarQuotaProjection(
+                selection: .init(percentageIDs: [session.id], resetIDs: [session.id], gaugeIDs: [session.id]),
+                limits: limits, basis: basis, timeFormat: .remaining, availability: assessment)
+            XCTAssertEqual(projection.percentageText, expected)
+            XCTAssertNil(projection.resetText)
+            XCTAssertEqual(projection.gauges.first?.indicator, .exhausted)
+        }
+    }
+
+    func testAnUnchangedNumberRepaintsWhenAHiddenBlockerChanges() {
+        let usage = ClaudeUsageResponse(
+            fiveHour: .init(utilization: 1, resetsAt: nil), sevenDay: .init(utilization: 100, resetsAt: nil))
+        let limits = UsageLimitCatalog.claude(usage)
+        let config = ProviderMenuBarDisplayConfig(
+            kind: .claude, showIcon: false, style: .batteryBar, percentageDisplay: .none,
+            showBatteryPercent: true, resetTimeDisplay: .none, timeFormat: .remaining,
+            circularDisplayMode: .usage, iconMetric: .fiveHour, basisOverride: .remaining)
+        func snapshot(availability: QuotaAvailability) -> MenuBarProviderSnapshot {
+            MenuBarStatusComposer.claudeSnapshot(
+                config: config, usage: usage, error: nil, hasAuthError: false, hasCredential: true,
+                secondaryColor: .secondaryLabelColor, icon: nil, renderImages: false, availability: availability)
+        }
+        let before = snapshot(availability: .empty)
+        let after = snapshot(availability: QuotaAvailability(limits: limits, now: now))
+        XCTAssertEqual(before.text, after.text)
+        XCTAssertEqual(before.resetText, after.resetText)
+        XCTAssertEqual(before.renderKey.visual, after.renderKey.visual)
+        XCTAssertEqual(before.renderKey.quotaIndicators, [nil])
+        XCTAssertEqual(after.renderKey.quotaIndicators, [.exhausted])
+        XCTAssertFalse(before.renderKey.hasSameImage(as: after.renderKey))
+    }
+
+    func testAResetOnlySelectionShowsCheckingAfterTheSelectedResetPasses() throws {
+        let resetAt = ISO8601DateFormatter().string(from: now.addingTimeInterval(-60))
+        let usage = ClaudeUsageResponse(fiveHour: .init(utilization: 100, resetsAt: resetAt), sevenDay: nil)
+        let limits = UsageLimitCatalog.claude(usage)
+        let id = try XCTUnwrap(limits.first?.id)
+        let projection = MenuBarQuotaProjection(
+            selection: .init(resetIDs: [id]), limits: limits, basis: .remaining, timeFormat: .h24,
+            availability: QuotaAvailability(limits: limits, now: now), showsGauges: false)
+        XCTAssertEqual(projection.resetText, "?")
     }
 
     func testMenuBarPopoverAndHoverUseTheSameClaudeSnapshot() throws {
@@ -253,6 +292,34 @@ final class QuotaAvailabilityTests: XCTestCase {
                 XCTAssertEqual(original.size, warning.size)
                 XCTAssertNotEqual(original.tiffRepresentation, warning.tiffRepresentation)
             }
+        }
+    }
+
+    func testStatusNumberExhaustionRetainsAReadableNumeralAndGaugeWidth() throws {
+        let appearance = try XCTUnwrap(NSAppearance(named: .darkAqua))
+        for basis in [UsageValueBasis.remaining, .used] {
+            let gauge = MenuBarIconRenderer.Gauge(
+                value: MenuBarGaugeValue(
+                    id: "5h", title: "5시간", usedPercentage: 100, basis: basis, indicator: .exhausted),
+                color: .labelColor, colorMode: .statusNumber)
+            var image: NSImage?
+            appearance.performAsCurrentDrawingAppearance {
+                image = MenuBarIconRenderer.gaugeListIcon(
+                    [gauge], shape: .batteryBar, layout: .horizontal, showPercent: true, design: .modern)
+            }
+            let rendered = try XCTUnwrap(image)
+            XCTAssertEqual(rendered.size, BatteryGeometry.Layout.single.size)
+            let bitmap = try XCTUnwrap(NSBitmapImageRep(data: XCTUnwrap(rendered.tiffRepresentation)))
+            let darkFill = try XCTUnwrap(
+                bitmap.colorAt(x: bitmap.pixelsWide / 7, y: bitmap.pixelsHigh / 2)?.usingColorSpace(.sRGB))
+            XCTAssertLessThan(darkFill.redComponent, 0.25)
+            let hasRedNumber = (bitmap.pixelsWide / 4..<3 * bitmap.pixelsWide / 4).contains { x in
+                (bitmap.pixelsHigh / 4..<3 * bitmap.pixelsHigh / 4).contains { y in
+                    guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return false }
+                    return color.redComponent > 0.7 && color.redComponent - color.greenComponent > 0.25
+                }
+            }
+            XCTAssertTrue(hasRedNumber)
         }
     }
 

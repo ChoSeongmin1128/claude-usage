@@ -1,9 +1,5 @@
 import Foundation
 
-nonisolated extension QuotaIndicator {
-    var glyph: String { self == .exhausted ? "!" : "?" }
-}
-
 nonisolated extension QuotaAvailability.Status {
     func detail(timeFormat: TimeFormatStyle, now: Date = Date()) -> String? {
         guard indicator != nil else { return nil }

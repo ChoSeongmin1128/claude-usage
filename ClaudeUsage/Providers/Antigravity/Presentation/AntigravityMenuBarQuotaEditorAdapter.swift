@@ -99,8 +99,14 @@ nonisolated enum AntigravityMenuBarQuotaEditorAdapter {
         locale: Locale = Locale(identifier: "ko_KR"),
         timeZone: TimeZone = .autoupdatingCurrent
     ) -> [MenuBarQuotaRenderedUnit]? {
-        guard settings.menuBar.arrangement != nil else { return nil }
         let model = editorModel(settings: settings, presentation: presentation)
+        if settings.menuBar.arrangement == nil {
+            guard settings.menuBar.style == .none,
+                observedLanes(presentation).contains(where: {
+                    model.selection.percentageIDs.contains($0.id.rawValue) && $0.quota?.status.indicator == .exhausted
+                })
+            else { return nil }
+        }
         return renderedUnits(
             model: model, settings: settings, presentation: presentation, design: design, colorMode: colorMode,
             highlightedID: highlightedID, appearance: appearance, secondaryColor: secondaryColor, now: now,
@@ -247,7 +253,7 @@ nonisolated enum AntigravityMenuBarQuotaEditorAdapter {
                 id: id, title: lane?.menuLabel ?? title, usedPercentage: lane?.value.usedPercentage,
                 basis: lane?.basis ?? .antigravity(intent), indicator: lane?.quota?.status.indicator),
             color: monochrome || colorMode == .statusNumber ? .labelColor : status,
-            monochrome: monochrome, textColor: colorMode == .statusNumber ? status : nil)
+            monochrome: monochrome, textColor: colorMode == .statusNumber ? status : nil, colorMode: colorMode)
         guard let lane else {
             let text = "\(title) 데이터 없음"
             return MenuBarQuotaRenderItem(
@@ -257,8 +263,8 @@ nonisolated enum AntigravityMenuBarQuotaEditorAdapter {
         }
         let hasGauge = intent.style != .none && selection.gaugeIDs.contains(id)
         let number: String?
-        if let marker = lane.quota?.status.indicator {
-            number = hasGauge ? nil : marker.glyph
+        if lane.quota?.status.indicator == .checking {
+            number = hasGauge ? nil : "?"
         } else {
             number = lane.percentageText ?? unavailableText(lane.value)
         }
@@ -269,12 +275,15 @@ nonisolated enum AntigravityMenuBarQuotaEditorAdapter {
             ? AntigravityQuotaPresentationMapper.menuBarResetText(
                 lane, timeFormat: intent.timeFormat, now: now, locale: locale, timeZone: timeZone,
                 indicatorAlreadyVisible: hasGauge || (hasNumber && number != nil)) : nil
+        let showsTimeInCompact =
+            !hasNumber || number == nil || lane.percentageText == nil
+            || lane.quota?.status.indicator == .exhausted
         return MenuBarQuotaRenderItem(
             id: id, title: title, gauge: gauge,
             percentageText: hasNumber ? number.map { "\(lane.menuLabel) \($0)" } : nil,
             condensedPercentageText: hasNumber ? number : nil,
             resetText: reset.map { hasNumber && number != nil ? $0 : "\(lane.menuLabel) \($0)" },
-            condensedResetText: hasNumber && number != nil && lane.percentageText != nil ? "" : reset)
+            condensedResetText: showsTimeInCompact ? reset : "")
     }
 
     private static func unavailableText(_ value: AntigravityQuotaValuePresentation) -> String {

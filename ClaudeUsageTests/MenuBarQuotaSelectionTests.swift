@@ -555,7 +555,7 @@ extension MenuBarQuotaSelectionTests {
 }
 
 extension MenuBarQuotaSelectionTests {
-    func testCodexLegacyMissingPrimaryResetFallsBackWithoutChangingExplicitQuotaIDs() throws {
+    func testCodexMissingSessionResetDoesNotSubstituteWeeklyInEitherSelection() throws {
         let usage = try JSONDecoder().decode(
             CodexUsageResponse.self,
             from: Data(
@@ -578,12 +578,12 @@ extension MenuBarQuotaSelectionTests {
         let legacy = display(nil)
         let resolved = MenuBarQuotaSelection.legacy(config: legacy, limits: limits, codexUsage: usage)
         XCTAssertEqual(resolved.percentageIDs, [primary.id])
-        XCTAssertEqual(resolved.resetIDs, [weekly.id])
+        XCTAssertEqual(resolved.resetIDs, [primary.id])
         let expected = TimeFormatter.formatResetTimeWeekly(
             from: try XCTUnwrap(usage.weeklyWindow?.resetAtISO), style: .h24, includeDateIfNotToday: false)
-        XCTAssertEqual(snapshot(legacy).resetText, expected)
-        XCTAssertEqual(snapshot(display(resolved)).resetText, expected)
-        XCTAssertNil(snapshot(display(MenuBarQuotaSelection(resetIDs: [primary.id]))).resetText)
+        XCTAssertNil(snapshot(legacy).resetText)
+        XCTAssertNil(snapshot(display(resolved)).resetText)
+        XCTAssertEqual(snapshot(display(MenuBarQuotaSelection(resetIDs: [weekly.id]))).resetText, expected)
         let withoutTimes = try JSONDecoder().decode(
             CodexUsageResponse.self,
             from: Data(

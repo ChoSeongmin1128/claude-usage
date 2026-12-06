@@ -52,8 +52,8 @@ nonisolated struct MenuBarQuotaProjection {
     var hasSelectedIndicators: Bool { selection.selectedIDs.contains { availability[$0]?.indicator != nil } }
 
     func displayedPercentage(for id: String) -> String? {
-        guard let indicator = availability[id]?.indicator else { return percentageText(for: id) }
-        return drawsGauge(for: id) ? nil : indicator.glyph
+        if availability[id]?.indicator == .checking { return drawsGauge(for: id) ? nil : "?" }
+        return percentageText(for: id)
     }
 
     func percentageText(for id: String) -> String {
@@ -66,13 +66,8 @@ nonisolated struct MenuBarQuotaProjection {
     private func drawsGauge(for id: String) -> Bool { showsGauges && selection.gaugeIDs.contains(id) }
 
     func resetText(for id: String) -> String? {
-        if let status = availability[id] {
-            if let recovery = status.automaticRecovery, let date = recovery.resetAt {
-                return TimeFormatter.formatResetTime(
-                    from: date, isWeekly: (recovery.periodSeconds ?? 0) >= 86_400, style: timeFormat,
-                    includeDateIfNotToday: false)
-            }
-            return drawsGauge(for: id) || selection.percentageIDs.contains(id) ? nil : status.indicator?.glyph
+        if availability[id]?.indicator == .checking {
+            return drawsGauge(for: id) || selection.percentageIDs.contains(id) ? nil : "?"
         }
         guard let limit = limit(id), let date = limit.resetAt else { return nil }
         return TimeFormatter.formatResetTime(
@@ -99,6 +94,24 @@ nonisolated struct MenuBarQuotaProjection {
             return "\(limit.title): \(basis.text(fromUsed: used)) \(basis.label)"
         }
         return (readings + [availability.detail(timeFormat: timeFormat)].compactMap { $0 }).joined(separator: "\n")
+    }
+
+    func exhaustedPercentageRanges(colorMode: MenuBarColorMode) -> [Range<Int>] {
+        guard colorMode != .monochrome else { return [] }
+        var offset = 0
+        return selection.percentageIDs.compactMap { id in
+            guard let text = displayedPercentage(for: id) else { return nil }
+            let end = offset + text.utf16.count
+            defer { offset = end + 1 }
+            guard availability[id]?.indicator == .exhausted,
+                colorMode == .statusNumber || !drawsGauge(for: id)
+            else { return nil }
+            return offset..<end
+        }
+    }
+
+    var visualIndicators: [QuotaIndicator?] {
+        selection.selectedIDs.sorted().map { availability[$0]?.indicator }
     }
 
     var visualValues: [Double] {

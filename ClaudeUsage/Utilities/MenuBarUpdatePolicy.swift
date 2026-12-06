@@ -114,6 +114,7 @@ struct MenuBarProviderRenderKey: Equatable, Sendable {
     let isStale: Bool
     var resetCreditBadge: String? = nil
     var accountSwitchReservedWidth: CGFloat? = nil
+    var quotaIndicators: [QuotaIndicator?] = []
 
     func hasSameImage(as other: Self) -> Bool {
         kind == other.kind
@@ -126,6 +127,7 @@ struct MenuBarProviderRenderKey: Equatable, Sendable {
             && isStale == other.isStale
             && resetCreditBadge == other.resetCreditBadge
             && accountSwitchReservedWidth == other.accountSwitchReservedWidth
+            && quotaIndicators == other.quotaIndicators
     }
 }
 

@@ -86,8 +86,7 @@ nonisolated struct MenuBarQuotaSelection: Codable, Equatable, Sendable {
         switch config.resetTimeDisplay {
         case .none: break
         case .fiveHour:
-            var resetPrimary = config.kind == .codex ? displayPrimary : primary
-            if config.kind == .codex, primary?.resetAt == nil, weekly?.resetAt != nil { resetPrimary = weekly }
+            let resetPrimary = config.kind == .codex ? displayPrimary : primary
             result.resetIDs = resetPrimary.map { [$0.id] } ?? []
         case .weekly: result.resetIDs = weekly.map { [$0.id] } ?? []
         case .dual: result.resetIDs = [primary, weekly].compactMap { $0?.id }

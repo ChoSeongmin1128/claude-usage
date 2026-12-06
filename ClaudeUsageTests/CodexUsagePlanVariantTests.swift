@@ -123,7 +123,7 @@ final class CodexUsagePlanVariantTests: XCTestCase {
         XCTAssertEqual(usage.sessionWindow?.utilization, 125.5)
         XCTAssertFalse(usage.rateLimit?.hasMalformedWindow == true)
         XCTAssertEqual(UsageLimitCatalog.codex(usage).first?.usedPercentage, 100)
-        XCTAssertEqual(menuBarText(usage, display: .fiveHour), "!")
+        XCTAssertEqual(menuBarText(usage, display: .fiveHour), "100%")
     }
 
     private func decode(_ json: String) throws -> CodexUsageResponse {

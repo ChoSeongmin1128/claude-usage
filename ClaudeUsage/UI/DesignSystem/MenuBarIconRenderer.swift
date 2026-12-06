@@ -11,8 +11,8 @@ enum MenuBarIconRenderer {
         monochrome: Bool = false, textColor: NSColor? = nil
     ) -> NSImage {
         batteryImage(
-            values: [(percentage, color)], textColors: [textColor], layout: .single,
-            showPercent: showPercent, design: design, monochrome: monochrome)
+            [.init(percentage: percentage, color: color, monochrome: monochrome, textColor: textColor)],
+            layout: .single, showPercent: showPercent, design: design)
     }
 
     static func dualBatteryIcon(
@@ -22,7 +22,7 @@ enum MenuBarIconRenderer {
         -> NSImage
     {
         batteryImage(
-            values: [(bottomPercent, bottomColor), (topPercent, topColor)], textColors: [nil, nil],
+            [.init(percentage: bottomPercent, color: bottomColor), .init(percentage: topPercent, color: topColor)],
             layout: .stacked, showPercent: false, design: design)
     }
 
@@ -32,9 +32,13 @@ enum MenuBarIconRenderer {
         leftTextColor: NSColor? = nil, rightTextColor: NSColor? = nil
     ) -> NSImage {
         batteryImage(
-            values: [(leftPercent, leftColor), (rightPercent, rightColor)],
-            textColors: [leftTextColor, rightTextColor], layout: .sideBySide,
-            showPercent: showPercent, design: design, monochrome: monochrome, rightMonochrome: rightMonochrome)
+            [
+                .init(percentage: leftPercent, color: leftColor, monochrome: monochrome, textColor: leftTextColor),
+                .init(
+                    percentage: rightPercent, color: rightColor, monochrome: rightMonochrome ?? monochrome,
+                    textColor: rightTextColor),
+            ],
+            layout: .sideBySide, showPercent: showPercent, design: design)
     }
 
     struct Gauge {
@@ -42,6 +46,40 @@ enum MenuBarIconRenderer {
         let color: NSColor
         var monochrome = false
         var textColor: NSColor? = nil
+        var colorMode: MenuBarColorMode = .always
+    }
+
+    private struct GaugeDrawing {
+        let percentage: Double?
+        let color: NSColor
+        var monochrome = false
+        var textColor: NSColor? = nil
+        var indicator: QuotaIndicator? = nil
+        var colorMode: MenuBarColorMode = .always
+
+        var numberColor: NSColor? {
+            indicator == .exhausted && colorMode == .statusNumber
+                ? ColorProvider.menuBarLimitColor(text: true) : textColor
+        }
+
+        func numberContrast(isDark: Bool) -> (track: NSColor, fill: NSColor)? {
+            guard indicator == .exhausted, colorMode == .statusNumber else { return nil }
+            if isDark {
+                return (
+                    NSColor(srgbRed: 21.0 / 255, green: 34.0 / 255, blue: 42.0 / 255, alpha: 1),
+                    NSColor(srgbRed: 39.0 / 255, green: 56.0 / 255, blue: 66.0 / 255, alpha: 1)
+                )
+            }
+            return (NSColor(white: 0.96, alpha: 1), NSColor(white: 0.87, alpha: 1))
+        }
+
+        func limitOutline(foreground: NSColor) -> NSColor? {
+            guard indicator == .exhausted else { return nil }
+            switch colorMode {
+            case .always, .warningOnly: return ColorProvider.menuBarLimitColor()
+            case .statusNumber, .monochrome: return foreground
+            }
+        }
     }
 
     static func gaugeListIcon(
@@ -49,11 +87,14 @@ enum MenuBarIconRenderer {
         showPercent: Bool, design: MenuBarDesign, showLabels: Bool = false
     ) -> NSImage? {
         guard !gauges.isEmpty, shape != .none else { return nil }
+        let drawings = gauges.map {
+            GaugeDrawing(
+                percentage: $0.value.percentage, color: $0.color, monochrome: $0.monochrome,
+                textColor: $0.textColor, indicator: $0.value.indicator, colorMode: $0.colorMode)
+        }
         if gauges.count == 2, layout == .stacked, shape.isBatteryStyle {
-            let stacked = Array(gauges.reversed())
             let image = batteryImage(
-                values: stacked.map { ($0.value.percentage, $0.color) }, textColors: [nil, nil],
-                layout: .stacked, showPercent: false, design: design, indicators: stacked.map(\.value.indicator))
+                Array(drawings.reversed()), layout: .stacked, showPercent: false, design: design)
             return markingMissing(
                 image,
                 slots: gauges.indices.compactMap {
@@ -62,9 +103,7 @@ enum MenuBarIconRenderer {
                 })
         }
         if gauges.count == 2, layout == .concentric, shape.gaugeShape == .circular {
-            let image = ringImage(
-                values: gauges.map { ($0.value.percentage, $0.color) }, design: design,
-                indicators: gauges.map(\.value.indicator))
+            let image = ringImage(drawings, design: design)
             let bounds = NSRect(origin: .zero, size: image.size)
             return markingMissing(
                 image,
@@ -74,11 +113,7 @@ enum MenuBarIconRenderer {
                 })
         }
         if gauges.count == 2, shape.isBatteryStyle {
-            let image = batteryImage(
-                values: gauges.map { ($0.value.percentage, $0.color) }, textColors: gauges.map(\.textColor),
-                layout: .sideBySide, showPercent: showPercent, design: design,
-                monochrome: gauges[0].monochrome, rightMonochrome: gauges[1].monochrome,
-                indicators: gauges.map(\.value.indicator))
+            let image = batteryImage(drawings, layout: .sideBySide, showPercent: showPercent, design: design)
             return markingMissing(
                 image,
                 slots: gauges.indices.compactMap {
@@ -86,21 +121,14 @@ enum MenuBarIconRenderer {
                         ? BatteryGeometry.Layout.sideBySide.body(at: $0, design: design) : nil
                 })
         }
-        let images = gauges.map { gauge -> NSImage in
-            let child: NSImage
-            if shape.gaugeShape == .circular {
-                child = ringImage(
-                    values: [(gauge.value.percentage, gauge.color)], design: design,
-                    indicators: [gauge.value.indicator])
-            } else {
-                child = batteryImage(
-                    values: [(gauge.value.percentage, gauge.color)], textColors: [gauge.textColor], layout: .single,
-                    showPercent: showPercent, design: design, monochrome: gauge.monochrome,
-                    indicators: [gauge.value.indicator])
-            }
+        let images = drawings.map { gauge -> NSImage in
+            let child =
+                shape.gaugeShape == .circular
+                ? ringImage([gauge], design: design)
+                : batteryImage([gauge], layout: .single, showPercent: showPercent, design: design)
             return markingMissing(
                 child,
-                slots: gauge.value.percentage == nil && gauge.value.indicator == nil
+                slots: gauge.percentage == nil && gauge.indicator == nil
                     ? [NSRect(origin: .zero, size: child.size)] : [])
         }
         guard images.count > 1 else { return images[0] }
@@ -155,41 +183,43 @@ enum MenuBarIconRenderer {
     }
 
     private static func batteryImage(
-        values: [(Double?, NSColor)], textColors: [NSColor?], layout: BatteryGeometry.Layout,
-        showPercent: Bool, design: MenuBarDesign, monochrome: Bool = false, rightMonochrome: Bool? = nil,
-        indicators: [QuotaIndicator?] = []
-    )
-        -> NSImage
-    {
+        _ gauges: [GaugeDrawing], layout: BatteryGeometry.Layout, showPercent: Bool, design: MenuBarDesign
+    ) -> NSImage {
         let isDark = isDarkAppearance
+        let foreground: NSColor = isDark ? .white : .black
         let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
-        let colors = values.map { $0.1.usingColorSpace(.sRGB) ?? $0.1 }
-        let percentages = values.map { $0.0 }
+        let colors = gauges.map { $0.color.usingColorSpace(.sRGB) ?? $0.color }
+        let outlines = gauges.map { $0.limitOutline(foreground: foreground)?.usingColorSpace(.sRGB) }
+        let numberColors = gauges.map { $0.numberColor?.usingColorSpace(.sRGB) ?? $0.numberColor }
+        let numberBackgrounds = gauges.map { showPercent ? $0.numberContrast(isDark: isDark) : nil }
         let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
         let size = layout.size(for: design)
         let image = NSImage(size: size, flipped: false) { _ in
-            for index in percentages.indices {
+            for (index, gauge) in gauges.enumerated() {
                 let body = layout.body(at: index, design: design)
-                let indicator = indicators.indices.contains(index) ? indicators[index] : nil
-                let value = indicator == nil ? percentages[index] : nil
-                let drawsNumber = showPercent && indicator == nil
+                let isChecking = gauge.indicator == .checking
+                let value = isChecking ? nil : gauge.percentage
+                let drawsNumber = showPercent && !isChecking
+                let outline = outlines[index]
+                let numberColor = numberColors[index]
+                let numberBackground = numberBackgrounds[index]
+                let fillColor = numberBackground?.fill ?? colors[index]
                 if design == .classic {
                     drawClassicBattery(
-                        body: body, percentage: value, color: colors[index],
-                        textColor: textColors[index], showPercent: drawsNumber,
-                        isDark: isDark, small: layout == .stacked)
+                        body: body, percentage: value, color: fillColor, background: numberBackground?.track,
+                        textColor: numberColor, showPercent: drawsNumber,
+                        isDark: isDark, small: layout == .stacked, limitOutline: outline)
                 } else {
                     drawBattery(
-                        body: body, percentage: value, color: colors[index],
-                        textColor: textColors[index], showPercent: drawsNumber,
+                        body: body, percentage: value, color: fillColor, background: numberBackground?.track,
+                        textColor: numberColor, showPercent: drawsNumber,
                         isDark: isDark, highContrast: highContrast,
-                        cutoutText: textColors[index] == nil
-                            && (index == 1 ? (rightMonochrome ?? monochrome) : monochrome)
-                            && !highContrast && !reduceTransparency)
+                        cutoutText: numberColor == nil && gauge.monochrome && !highContrast && !reduceTransparency,
+                        limitOutline: outline)
                 }
-                if let indicator {
-                    drawIndicator(
-                        indicator, at: CGPoint(x: body.midX, y: body.midY),
+                if isChecking {
+                    drawCheckingIndicator(
+                        at: CGPoint(x: body.midX, y: body.midY),
                         fontSize: layout == .stacked ? 6 : BatteryGeometry.fontSize)
                 }
             }
@@ -200,8 +230,8 @@ enum MenuBarIconRenderer {
     }
 
     private nonisolated static func drawBattery(
-        body: NSRect, percentage: Double?, color: NSColor, textColor: NSColor?,
-        showPercent: Bool, isDark: Bool, highContrast: Bool, cutoutText: Bool
+        body: NSRect, percentage: Double?, color: NSColor, background: NSColor?, textColor: NSColor?,
+        showPercent: Bool, isDark: Bool, highContrast: Bool, cutoutText: Bool, limitOutline: NSColor?
     ) {
         let foreground: NSColor = isDark ? .white : .black
         let shape = NSBezierPath(
@@ -211,7 +241,7 @@ enum MenuBarIconRenderer {
         let fill = NSRect(x: body.minX, y: body.minY, width: body.width * (validValue ?? 0) / 100, height: body.height)
         NSGraphicsContext.saveGraphicsState()
         shape.addClip()
-        foreground.withAlphaComponent(highContrast ? 0.3 : 0.2).setFill()
+        (background ?? foreground.withAlphaComponent(highContrast ? 0.3 : 0.2)).setFill()
         body.fill()
         color.setFill()
         fill.fill()
@@ -238,7 +268,15 @@ enum MenuBarIconRenderer {
             NSGraphicsContext.restoreGraphicsState()
         }
         NSGraphicsContext.restoreGraphicsState()
-        if highContrast {
+        if let limitOutline {
+            let lineWidth = min(1.2, body.height / 5)
+            let inset = body.insetBy(dx: lineWidth / 2, dy: lineWidth / 2)
+            let radius = min(BatteryGeometry.cornerRadius, inset.height / 2)
+            let outline = NSBezierPath(roundedRect: inset, xRadius: radius, yRadius: radius)
+            limitOutline.setStroke()
+            outline.lineWidth = lineWidth
+            outline.stroke()
+        } else if highContrast {
             foreground.setStroke()
             shape.lineWidth = BatteryGeometry.contrastStrokeWidth
             shape.stroke()
@@ -259,15 +297,22 @@ enum MenuBarIconRenderer {
     }
 
     private nonisolated static func drawClassicBattery(
-        body: CGRect, percentage: Double?, color: NSColor, textColor: NSColor?,
-        showPercent: Bool, isDark: Bool, small: Bool
+        body: CGRect, percentage: Double?, color: NSColor, background: NSColor?, textColor: NSColor?,
+        showPercent: Bool, isDark: Bool, small: Bool, limitOutline: NSColor?
     ) {
         let corner: CGFloat = small ? 2 : 3
         let inset: CGFloat = small ? 1 : 1.5
         let stroke = (isDark ? NSColor.white : .black).withAlphaComponent(isDark ? 0.7 : 0.5)
-        let outline = NSBezierPath(roundedRect: body.insetBy(dx: 0.5, dy: 0.5), xRadius: corner, yRadius: corner)
-        outline.lineWidth = small ? 0.8 : 1
-        stroke.setStroke()
+        let lineWidth: CGFloat = limitOutline == nil ? (small ? 0.8 : 1) : (small ? 1.05 : 1.3)
+        let outlineInset = limitOutline == nil ? 0.5 : lineWidth / 2
+        let outline = NSBezierPath(
+            roundedRect: body.insetBy(dx: outlineInset, dy: outlineInset), xRadius: corner, yRadius: corner)
+        outline.lineWidth = lineWidth
+        if let background {
+            background.setFill()
+            outline.fill()
+        }
+        (limitOutline ?? stroke).setStroke()
         outline.stroke()
         let cap = NSRect(
             x: body.maxX, y: body.minY + body.height * (small ? 0.2 : 0.25),
@@ -293,48 +338,54 @@ enum MenuBarIconRenderer {
     }
 
     static func circularRingIcon(percentage: Double?, color: NSColor, design: MenuBarDesign = .modern) -> NSImage {
-        ringImage(values: [(percentage, color)], design: design)
+        ringImage([.init(percentage: percentage, color: color)], design: design)
     }
 
     static func concentricRingsIcon(
         outerPercent: Double?, innerPercent: Double?, outerColor: NSColor, innerColor: NSColor,
         design: MenuBarDesign = .modern
     ) -> NSImage {
-        ringImage(values: [(outerPercent, outerColor), (innerPercent, innerColor)], design: design)
+        ringImage(
+            [.init(percentage: outerPercent, color: outerColor), .init(percentage: innerPercent, color: innerColor)],
+            design: design)
     }
 
     private static func ringImage(
-        values: [(Double?, NSColor)], design: MenuBarDesign, indicators: [QuotaIndicator?] = []
+        _ gauges: [GaugeDrawing], design: MenuBarDesign
     ) -> NSImage {
         let foreground: NSColor = isDarkAppearance ? .white : .black
         let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         let isDark = isDarkAppearance
         let classic = design == .classic
-        let concentric = values.count > 1
+        let concentric = gauges.count > 1
         let size = classic && concentric ? CGSize(width: 22, height: 22) : RingGeometry.size
         let trackAlpha = classic ? (concentric ? (isDark ? 0.15 : 0.08) : (isDark ? 0.2 : 0.12)) : 0.2
         let track = foreground.withAlphaComponent(contrast ? 0.4 : trackAlpha)
-        let colors = values.map { $0.1.usingColorSpace(.sRGB) ?? $0.1 }
-        let percentages = values.map { $0.0 }
+        let colors = gauges.map { $0.color.usingColorSpace(.sRGB) ?? $0.color }
+        let outlines = gauges.map { $0.limitOutline(foreground: foreground)?.usingColorSpace(.sRGB) }
         let image = NSImage(size: size, flipped: false) { _ in
             NSGraphicsContext.saveGraphicsState()
             if classic { classicShadow(isDark: isDark, radius: 1.5, opacity: 0.8).set() }
             let center = CGPoint(x: size.width / 2, y: size.height / 2)
-            for index in percentages.indices {
-                let indicator = indicators.indices.contains(index) ? indicators[index] : nil
+            for (index, gauge) in gauges.enumerated() {
+                let isChecking = gauge.indicator == .checking
                 let radius =
                     classic
                     ? (index == 0 ? (concentric ? 7.75 : 6.75) : 4.5)
                     : (index == 0 ? RingGeometry.outerRadius : RingGeometry.innerRadius)
+                let stroke =
+                    classic
+                    ? (index == 0 ? 2.5 : 2) : (index == 0 ? RingGeometry.outerStroke : RingGeometry.innerStroke)
                 drawRing(
-                    percentage: indicator == nil ? percentages[index] : nil, color: colors[index], track: track,
-                    radius: radius,
-                    stroke: classic
-                        ? (index == 0 ? 2.5 : 2) : (index == 0 ? RingGeometry.outerStroke : RingGeometry.innerStroke),
-                    center: center)
-                if let indicator {
+                    percentage: isChecking ? nil : gauge.percentage, color: colors[index], track: track,
+                    radius: radius, stroke: stroke, center: center)
+                if let outline = outlines[index] {
+                    drawRing(
+                        percentage: nil, color: outline, track: outline,
+                        radius: radius + (stroke - 0.85) / 2, stroke: 0.85, center: center)
+                } else if isChecking {
                     let marker = concentric ? CGPoint(x: center.x + radius, y: center.y) : center
-                    drawIndicator(indicator, at: marker, fontSize: concentric ? 6 : 10)
+                    drawCheckingIndicator(at: marker, fontSize: concentric ? 6 : 10)
                 }
             }
             NSGraphicsContext.restoreGraphicsState()
@@ -344,12 +395,12 @@ enum MenuBarIconRenderer {
         return image
     }
 
-    private nonisolated static func drawIndicator(_ indicator: QuotaIndicator, at center: CGPoint, fontSize: CGFloat) {
+    private nonisolated static func drawCheckingIndicator(at center: CGPoint, fontSize: CGFloat) {
         let attributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: fontSize, weight: .bold),
-            .foregroundColor: indicator == .exhausted ? NSColor.systemRed : .secondaryLabelColor,
+            .foregroundColor: NSColor.secondaryLabelColor
         ]
-        let glyph = indicator.glyph as NSString
+        let glyph = "?" as NSString
         let size = glyph.size(withAttributes: attributes)
         glyph.draw(at: CGPoint(x: center.x - size.width / 2, y: center.y - size.height / 2), withAttributes: attributes)
     }

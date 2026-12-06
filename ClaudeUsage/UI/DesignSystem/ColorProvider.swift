@@ -28,6 +28,17 @@ enum ColorProvider {
         return .systemGreen
     }
 
+    static func menuBarLimitColor(text: Bool = false) -> NSColor {
+        NSColor(name: nil) { appearance in
+            if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                return NSColor(
+                    srgbRed: 1, green: text ? 129.0 / 255 : 100.0 / 255,
+                    blue: text ? 137.0 / 255 : 108.0 / 255, alpha: 1)
+            }
+            return NSColor(srgbRed: 177.0 / 255, green: 45.0 / 255, blue: 59.0 / 255, alpha: 1)
+        }
+    }
+
     /// 주간 세션용 색상 (5시간과 동일)
     nonisolated static func weeklyStatusColor(for percentage: Double) -> Color {
         statusColor(for: percentage)

@@ -151,7 +151,7 @@ final class MenuBarStatusComposerTests: XCTestCase {
         let fiveHour = claudeResetSnapshot(usage: usage, resetDisplay: .fiveHour)
         let weekly = claudeResetSnapshot(usage: usage, resetDisplay: .weekly)
 
-        XCTAssertEqual(fiveHour.text, "!")
+        XCTAssertEqual(fiveHour.text, "100%")
         XCTAssertNil(fiveHour.resetText)
         XCTAssertNil(fiveHour.renderKey.resetText)
         XCTAssertNotNil(weekly.resetText)

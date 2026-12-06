@@ -255,6 +255,36 @@ final class AntigravityMenuBarQuotaEditorAdapterTests: XCTestCase {
         XCTAssertFalse(mono.gauge.monochrome)
     }
 
+    func testExhaustedCompactQuotaKeepsItsOwnNumberAndResetInBothLayouts() throws {
+        var settings = AntigravityDisplaySettings.default
+        settings.menuBar.laneSelection = .fixed(.geminiFiveHour)
+        settings.menuBar.style = .none
+        settings.menuBar.showsSelectedLanePercentage = true
+        settings.menuBar.showsSelectedLaneResetTime = true
+        settings.menuBar.timeFormat = .remaining
+        let short = lane(.geminiFiveHour, scope: .gemini, cadence: .fiveHour, remaining: 0.99)
+        let weekly = AntigravityQuotaLane(
+            id: .geminiWeekly, upstreamGroupID: "group", upstreamBucketID: second,
+            scope: .gemini, cadence: .weekly, remainingFraction: 0, resetAt: now.addingTimeInterval(265_000),
+            resetDescription: nil, availability: .available)
+        let blocked = presentation(settings: settings, lanes: [short, weekly])
+        XCTAssertEqual(blocked.menuBar.condensedText, "99% 1h 00m")
+        XCTAssertEqual(blocked.menuBar.selectedIndicator, .exhausted)
+        XCTAssertTrue(blocked.menuBar.tooltip.contains("소진"))
+        let model = AntigravityMenuBarQuotaEditorAdapter.editorModel(settings: settings, presentation: blocked)
+        let items = AntigravityMenuBarQuotaEditorAdapter.renderItems(
+            model: model, settings: settings, presentation: blocked, colorMode: .statusNumber,
+            now: now, timeZone: utc)
+        let first = try XCTUnwrap(items.first)
+        XCTAssertEqual(first.condensedPercentageText, "99%")
+        XCTAssertEqual(first.condensedResetText, "1h 00m")
+        XCTAssertEqual(first.gauge.value.indicator, .exhausted)
+        XCTAssertNotNil(
+            AntigravityMenuBarQuotaEditorAdapter.renderedUnits(
+                settings: settings, presentation: blocked, design: .modern, colorMode: .statusNumber,
+                appearance: try XCTUnwrap(NSAppearance(named: .darkAqua)), now: now, timeZone: utc))
+    }
+
     func testPreviewWholePairMovesWithoutSwappingItsInnerAndOuterLane() throws {
         var settings = AntigravityDisplaySettings.default
         settings.menuBar.style = .circular
