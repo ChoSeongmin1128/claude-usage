@@ -700,17 +700,16 @@ nonisolated enum AntigravityQuotaPresentationMapper {
             tone = .attention
         }
 
-        let accessibilityParts = [
-            "조회 계정 \(accountLabel)",
+        let showsAccountLabel = identity != nil
+        let accessibilityParts = (showsAccountLabel ? ["조회 계정 \(accountLabel)"] : []) + [
             "조회 경로 \(sourceLabel)",
             freshnessLabel,
         ] + statusDetails
         let accessibilityValue = accessibilityParts.joined(
             separator: ", "
         )
-        let tooltip = ([
-            "Antigravity 조회 정보",
-            "조회 계정: \(accountLabel)",
+        let tooltipAccount = showsAccountLabel ? ["조회 계정: \(accountLabel)"] : []
+        let tooltip = (["Antigravity 조회 정보"] + tooltipAccount + [
             "조회 경로: \(sourceLabel)",
             freshnessLabel,
         ] + statusDetails).joined(separator: "\n")
@@ -718,6 +717,7 @@ nonisolated enum AntigravityQuotaPresentationMapper {
         return ProviderIdentityRailProjection(
             providerName: "Antigravity",
             accountLabel: accountLabel,
+            showsAccountLabel: showsAccountLabel,
             sourceLabel: sourceLabel,
             freshnessLabel: freshnessLabel,
             statusLabels: statusLabels,
@@ -732,9 +732,8 @@ nonisolated enum AntigravityQuotaPresentationMapper {
         groups: [AntigravityQuotaGroupPresentation],
         identityRail: ProviderIdentityRailProjection
     ) -> String {
-        var lines = [
-            identityRail.providerName,
-            "계정: \(identityRail.accountLabel)",
+        let account = identityRail.showsAccountLabel ? ["계정: \(identityRail.accountLabel)"] : []
+        var lines = [identityRail.providerName] + account + [
             "조회: \(identityRail.sourceLabel)",
             "갱신: \(identityRail.freshnessLabel)",
         ]

@@ -140,6 +140,7 @@ nonisolated struct ProviderIdentityRailProjection:
 {
     let providerName: String
     let accountLabel: String
+    let showsAccountLabel: Bool
     let sourceLabel: String
     let freshnessLabel: String
     let statusLabels: [String]
@@ -149,7 +150,8 @@ nonisolated struct ProviderIdentityRailProjection:
     let accessibilityValue: String
 
     var visibleSegments: [String] {
-        [accountLabel, sourceLabel, freshnessLabel] + statusLabels
+        (showsAccountLabel ? [accountLabel] : [])
+            + [sourceLabel, freshnessLabel] + statusLabels
     }
 }
 

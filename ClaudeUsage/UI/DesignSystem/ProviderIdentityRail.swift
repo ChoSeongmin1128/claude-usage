@@ -6,11 +6,12 @@ struct ProviderIdentityRail: View {
     var compact = false
 
     var body: some View {
+        let segments = projection.visibleSegments
+        let firstStatusIndex = segments.count - projection.statusLabels.count
         HStack(spacing: AppDesign.Space.compact) {
-            ForEach(
-                Array(projection.visibleSegments.enumerated()),
-                id: \.offset
-            ) { index, segment in
+            ForEach(Array(segments.enumerated()), id: \.offset) { index, segment in
+                let isAccount = index == 0 && projection.showsAccountLabel
+                let isStatus = index >= firstStatusIndex
                 if index > 0 {
                     Text("·")
                         .font(font)
@@ -20,18 +21,10 @@ struct ProviderIdentityRail: View {
 
                 Text(segment)
                     .font(font)
-                    .foregroundStyle(
-                        index >= baseSegmentCount
-                            ? projection.tone.color
-                            : .secondary
-                    )
+                    .foregroundStyle(isStatus ? projection.tone.color : .secondary)
                     .lineLimit(1)
-                    .truncationMode(index == 0 ? .middle : .tail)
-                    .layoutPriority(
-                        index >= baseSegmentCount
-                            ? 2
-                            : (index == 0 ? 0 : 1)
-                    )
+                    .truncationMode(isAccount ? .middle : .tail)
+                    .layoutPriority(isStatus ? 2 : (isAccount ? 0 : 1))
             }
 
             Spacer(minLength: 0)
@@ -44,10 +37,6 @@ struct ProviderIdentityRail: View {
 
     private var font: Font {
         AppDesign.Typography.metadata
-    }
-
-    private var baseSegmentCount: Int {
-        3
     }
 }
 
