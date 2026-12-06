@@ -4,22 +4,23 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>ClaudeUsage-stg</title>
         <item>
-            <title>Version 2.12.1-stg.1</title>
-            <pubDate>Sun, 06 Dec 2026 19:14:19 +0900</pubDate>
-            <sparkle:version>20685</sparkle:version>
-            <sparkle:shortVersionString>2.12.1-stg.1</sparkle:shortVersionString>
+            <title>Version 2.12.1-stg.2</title>
+            <pubDate>Sun, 06 Dec 2026 20:35:38 +0900</pubDate>
+            <sparkle:version>20686</sparkle:version>
+            <sparkle:shortVersionString>2.12.1-stg.2</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/ChoSeongmin1128/claude-usage/releases/download/v2.12.1-stg.1/ClaudeUsage.dmg" length="9011350" type="application/octet-stream" sparkle:edSignature="8HZsBi/EhvRE1lAymcEZ+ywiboVHu4CXE3X/gQJt2L0Jdwx0bA3aqh5iJ5L9lZvsTwyMvD9iLN4t20rHwADqAg=="></enclosure>
+            <enclosure url="https://github.com/ChoSeongmin1128/claude-usage/releases/download/v2.12.1-stg.2/ClaudeUsage.dmg" length="9012493" type="application/octet-stream" sparkle:edSignature="xkTVM7eoa2AhETJGYx4SYSmQE3m2K7pbEnM48DaamvpejvupZu9+pIE/Ft/7TiNE03BaXC3hXdCotjGQGFRzBA=="></enclosure>
             <description sparkle:format="plain-text"># 2.12.1
 
 - 팝오버에서 메뉴바에 선택된 계정은 같은 계정과 조직의 메뉴바 조회값을 표시합니다.
 - 한도에 닿으면 메뉴바의 숫자 대신 기호를 표시하던 동작을 바꿨습니다. 사용량 숫자는 유지하고 색상 설정에 맞춰 게이지 테두리나 숫자를 강조합니다.
 - 메뉴바에는 설정에서 선택한 한도의 초기화 시간을 표시합니다. 다른 한도가 사용을 막고 있으면 호버와 팝오버에서 소진된 한도와 알려진 초기화 시각을 확인할 수 있습니다.
+- Antigravity 팝오버에 AGY CLI 조회 출처가 두 번 표시되는 문제를 수정했습니다.
 </description>
-            <claudeusage:zipSHA256>82f1aecf785bbad34c9e3c3449795ca1f0bfaa5a122074ca353cf37587543685</claudeusage:zipSHA256>
+            <claudeusage:zipSHA256>0ef9e8c83426b67a95d8d889967c479083f2a63eb631cf75b736896c979bfa3d</claudeusage:zipSHA256>
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: 3klwfhxvUHMRGNqnQgsdW7SKZ8m7iAGxD8rNw/5mwOnYqW1qwZO0n33iCYzKHJuu4jFPaDC+S0lOSzrI3qnsDA==
-length: 1943
+edSignature: WdB0X+cpqtMWpF0iX17aAulzdH3WVZPuolB0po1VphIwCvINCTyYuzY+eF82yTHowKkvLALD2XF67/24fRWPAg==
+length: 2046
 -->
