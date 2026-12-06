@@ -505,6 +505,7 @@ final class AntigravityQuotaPresentationMapperTests: XCTestCase {
         model.antigravityRuntimeSnapshot = runtime
         let rail = stalePresentation.identityRail
         XCTAssertEqual(rail.accountLabel, "조회 당시 CLI 계정")
+        XCTAssertEqual(rail.visibleSegments, ["AGY CLI", rail.freshnessLabel, UsageStatusLabel.previousValue])
         XCTAssertTrue(rail.accessibilityValue.contains("당시 로그인 이메일은 보고서에 포함되지 않았습니다"))
         let compact = try XCTUnwrap(model.compactHeaderContext(for: .antigravity, settings: .shared))
         XCTAssertEqual(compact.accountLabel, rail.accountLabel)
@@ -965,18 +966,21 @@ final class AntigravityQuotaPresentationMapperTests: XCTestCase {
         )
     }
 
-    func testCLIReportWithoutIdentityNamesTheCLILoginInsteadOfAnUnknownAccount() {
+    func testCLIReportWithoutIdentityShowsTheSourceOnce() {
         let lane = makeLane(
             id: AntigravityQuotaLaneID.geminiWeekly.rawValue, scope: .gemini, cadence: .weekly, remaining: 0.5)
         let report = makeSnapshot(lanes: [lane], fetchedAt: now)
 
-        let reportRail = AntigravityQuotaPresentationMapper.map(
+        let presentation = AntigravityQuotaPresentationMapper.map(
             snapshot: report, settings: .default, now: now, timeZone: utc
-        ).identityRail
+        )
+        let reportRail = presentation.identityRail
 
-        XCTAssertEqual(reportRail.accountLabel, "AGY CLI 로그인 계정")
-        XCTAssertEqual(reportRail.sourceLabel, "AGY CLI")
-        XCTAssertTrue(reportRail.tooltip.contains("조회 계정: AGY CLI 로그인 계정"))
+        XCTAssertEqual(reportRail.visibleSegments, ["AGY CLI", "방금 갱신"])
+        XCTAssertFalse(reportRail.tooltip.contains("조회 계정:"))
+        XCTAssertFalse(reportRail.accessibilityValue.contains("조회 계정"))
+        XCTAssertTrue(presentation.menuBar.tooltip.contains("조회: AGY CLI"))
+        XCTAssertFalse(presentation.menuBar.tooltip.contains("계정:"))
     }
 
     @MainActor
