@@ -4,23 +4,22 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>ClaudeUsage</title>
         <item>
-            <title>Version 2.12.2</title>
-            <pubDate>Mon, 21 Dec 2026 01:01:48 +0900</pubDate>
-            <sparkle:version>20689</sparkle:version>
-            <sparkle:shortVersionString>2.12.2</sparkle:shortVersionString>
+            <title>Version 2.12.3</title>
+            <pubDate>Mon, 21 Dec 2026 02:00:38 +0900</pubDate>
+            <sparkle:version>20690</sparkle:version>
+            <sparkle:shortVersionString>2.12.3</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/ChoSeongmin1128/claude-usage/releases/download/v2.12.2/ClaudeUsage.dmg" length="9047357" type="application/octet-stream" sparkle:edSignature="OssC8AO7nstHKeUMgqwk+yuWIcxzb2IKMqb7fIZm+cjuXkBlBCzDejdD6uWhWCRctE/27zF/a7b1u9ri+1JXCQ=="></enclosure>
-            <description sparkle:format="plain-text"># 2.12.2
+            <enclosure url="https://github.com/ChoSeongmin1128/claude-usage/releases/download/v2.12.3/ClaudeUsage.dmg" length="9049272" type="application/octet-stream" sparkle:edSignature="A7EZDNq6oXHdcNV/A0xMQObUtUSNmWLgjKQz4o4nSjuxxki9lsSTH0plh1oYw+Trist8f8pjolDXoWtY7NgBAQ=="></enclosure>
+            <description sparkle:format="plain-text"># 2.12.3
 
-- Claude와 Codex의 비선택 계정을 팝오버를 닫아도 계정별 주기에 맞춰 갱신합니다.
-- 한도가 초기화되면 해당 계정을 다시 조회합니다. 응답을 기다리는 동안 초기화된 항목에 확인 중을 표시하고, 다른 한도의 수치는 유지합니다.
-- 팝오버 새로고침은 현재 서비스에 표시된 계정을 확인합니다. 갱신 중이거나 서버 재시도를 기다리는 계정의 상태를 각 행에 표시합니다.
-- macOS 14 이상을 지원하며, Intel Mac에서 실행되는 마지막 universal 릴리스입니다.
+- Claude 웹 조직의 일시적인 조회 거절이나 키체인 읽기 오류가 로그인 만료로 표시되는 문제를 수정했습니다.
+- 여러 계정을 보는 팝오버에서 갱신 상태와 사용량이 바뀌어도 창 크기를 유지합니다. 본문이 늘어나면 스크롤할 수 있습니다.
+- macOS 14 이상을 지원하는 마지막 Intel 및 Apple Silicon universal 릴리스입니다.
 </description>
-            <claudeusage:zipSHA256>9f7837eaf7edee90432afbb3c14fd45bd5b44831961f67cdd825d2c5b49446c0</claudeusage:zipSHA256>
+            <claudeusage:zipSHA256>21a4715223c270dd5ff0fe978fd9888346b784f5f65a2a3e765031d46e14b77a</claudeusage:zipSHA256>
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: Oz4F+jIFU0DcssSDacs34oQaIM2HDL06JcUzE+dCP9yjCOQw3DsgpPO4R6g/59PxuBxl8TQM8xphKDpFvtX9Dg==
-length: 1953
+edSignature: qtrjD2EEDECb083Hh0Q/YJVTs962oVJFMxCHfIj5BebhxKTYq6aLj+iiF+LGnNxK4/oeY+CiVklIwgVu9DbrCQ==
+length: 1775
 -->
