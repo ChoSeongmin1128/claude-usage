@@ -448,6 +448,8 @@ nonisolated struct UsageAccountUsage: Equatable, Sendable {
     var weekly: Window?
     var planLabel: String?
 
+    var resetDates: [Date] { [fiveHour?.resetsAt, weekly?.resetsAt].compactMap { $0 } }
+
     var lowestRemainingPercent: Double? {
         [fiveHour, weekly].compactMap { $0.map { 100 - $0.usedPercent } }.min()
     }
@@ -478,9 +480,7 @@ nonisolated struct UsageAccountState: Equatable, Sendable {
     }
 
     func expirationDate(maxAge: TimeInterval) -> Date? {
-        guard let fetchedAt else { return nil }
-        return [fetchedAt.addingTimeInterval(maxAge), usage?.fiveHour?.resetsAt, usage?.weekly?.resetsAt]
-            .compactMap { $0 }.min()
+        fetchedAt?.addingTimeInterval(maxAge)
     }
 
     func status(isArchived: Bool) -> Status {

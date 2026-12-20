@@ -47,6 +47,8 @@ extension AppDelegate {
         sessionActivityMonitor.stop()
         resetFollowUpTimers.values.forEach { $0.invalidate() }
         resetFollowUpTimers.removeAll()
+        usagePresentationTimer?.invalidate()
+        usagePresentationTimer = nil
         if let popoverCloseObserver {
             NotificationCenter.default.removeObserver(popoverCloseObserver)
             self.popoverCloseObserver = nil
@@ -57,11 +59,7 @@ extension AppDelegate {
         if service == .antigravity { return currentAntigravityRuntimeSnapshot.adaptiveUsageLimits }
         let snapshot = runtimeProviderSnapshot(for: service)
         if snapshot.isClaudeDisplayPreviewUnverified { return [] }
-        switch snapshot.displayPayload {
-        case .claude(let usage): return UsageLimitCatalog.claude(usage)
-        case .codex(let usage): return UsageLimitCatalog.codex(usage)
-        case nil: return []
-        }
+        return snapshot.displayPayload?.usageLimits ?? []
     }
 
     /// 초기화 뒤 허용되는 첫 시각까지 예약을 유지한다.

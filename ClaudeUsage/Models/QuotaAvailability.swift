@@ -28,8 +28,8 @@ nonisolated struct QuotaAvailability: Equatable, Sendable {
         let canUsePaidCredits: Bool
 
         var indicator: QuotaIndicator? {
-            if !blockers.isEmpty { return .exhausted }
-            return awaitingRefresh ? .checking : nil
+            if awaitingRefresh { return .checking }
+            return blockers.isEmpty ? nil : .exhausted
         }
 
         func blocks(_ limitID: String) -> Bool { blockers.contains { $0.limitID == limitID } }
@@ -38,6 +38,7 @@ nonisolated struct QuotaAvailability: Equatable, Sendable {
     struct Row: Equatable, Sendable {
         let status: Status
         let isExhausted: Bool
+        var isResetPending: Bool { status.awaitingRefresh }
     }
 
     private var statuses: [String: Status] = [:]
@@ -52,16 +53,19 @@ nonisolated struct QuotaAvailability: Equatable, Sendable {
         paidCoverage: QuotaCoverage? = nil, now: Date = Date()
     ) {
         self.limits = limits
-        guard isCurrent else { return }
-        self.accountRestriction = accountRestriction
-        let exhausted = limits.filter { ($0.usedPercentage ?? -1) >= 100 }
+        self.accountRestriction = isCurrent ? accountRestriction : nil
+        let exhausted =
+            isCurrent
+            ? limits.filter {
+                ($0.usedPercentage ?? -1) >= 100 && ($0.resetAt.map { $0 > now } ?? true)
+            } : []
         for target in limits {
             let applicable = exhausted.filter { Self.applies($0.coverage, limitID: $0.id, to: target) }
-            var blockers = applicable.filter { $0.resetAt.map { $0 > now } ?? true }.map {
+            var blockers = applicable.map {
                 Blocker(limitID: $0.id, title: $0.title, resetAt: $0.resetAt, periodSeconds: $0.periodSeconds)
             }
-            let awaitingRefresh = applicable.count != blockers.count
-            if let accountRestriction {
+            let awaitingRefresh = target.usedPercentage != nil && target.resetAt.map { $0 <= now } == true
+            if let accountRestriction = self.accountRestriction {
                 blockers.insert(
                     Blocker(limitID: nil, title: accountRestriction, resetAt: nil, periodSeconds: nil), at: 0)
             }
@@ -69,7 +73,7 @@ nonisolated struct QuotaAvailability: Equatable, Sendable {
             let paid = paidCoverage.map { Self.applies($0, limitID: nil, to: target) } ?? false
             statuses[target.id] = Status(
                 blockers: blockers, awaitingRefresh: awaitingRefresh,
-                canUsePaidCredits: paid && accountRestriction == nil && !blockers.isEmpty)
+                canUsePaidCredits: paid && self.accountRestriction == nil && !blockers.isEmpty)
         }
     }
 
@@ -83,6 +87,10 @@ nonisolated struct QuotaAvailability: Equatable, Sendable {
     }
 
     subscript(id: String) -> Status? { statuses[id] }
+
+    func nextReset(after now: Date) -> Date? {
+        limits.compactMap(\.resetAt).filter { $0 > now }.min()
+    }
 
     func row(for id: String) -> Row? {
         statuses[id].map { Row(status: $0, isExhausted: $0.blocks(id)) }

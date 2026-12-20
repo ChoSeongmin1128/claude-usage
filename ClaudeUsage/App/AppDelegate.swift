@@ -21,12 +21,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var antigravityRefreshTask: Task<Void, Never>?
     var antigravityRefreshGeneration: UInt64 = 0
     var resetFollowUpTimers: [PopoverService: Timer] = [:]
+    var usagePresentationTimer: Timer?
     var popoverCloseObserver: NSObjectProtocol?
     var viewedResetCreditRows: Set<ResetCreditVisibility.SeenRow> = []
     let usageAccountsController = AppDelegate.makeUsageAccountsController()
     var usageAccountsObserver: NSObjectProtocol?
     var usageAccountsProviderObservation: AnyCancellable?
-    var usageAccountsTimer: Timer?
     let updateCoordinator = AppUpdateCoordinator()
     lazy var apiService = ClaudeAPIService()
     let codexAPIService = CodexAPIService(authManager: CodexAuthManager.shared)

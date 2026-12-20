@@ -573,18 +573,25 @@ extension RuntimeProviderSnapshot {
 }
 
 extension RuntimeProviderPayload {
+    nonisolated var usageLimits: [UsageLimit] {
+        switch self {
+        case .claude(let usage): UsageLimitCatalog.claude(usage)
+        case .codex(let usage): UsageLimitCatalog.codex(usage)
+        }
+    }
+
     nonisolated func quotaAvailability(
         isCurrent: Bool, claudePaidCoverage: Bool = false, now: Date
     ) -> QuotaAvailability {
         switch self {
-        case .claude(let usage):
+        case .claude:
             return QuotaAvailability(
-                limits: UsageLimitCatalog.claude(usage), isCurrent: isCurrent,
+                limits: usageLimits, isCurrent: isCurrent,
                 paidCoverage: claudePaidCoverage ? .shared : nil, now: now)
         case .codex(let usage):
             let paid = usage.credits.map { $0.unlimited || ($0.hasCredits && ($0.balance ?? 0) > 0) } == true
             return QuotaAvailability(
-                limits: UsageLimitCatalog.codex(usage), isCurrent: isCurrent,
+                limits: usageLimits, isCurrent: isCurrent,
                 accountRestriction: usage.workspaceLimitNotice,
                 paidCoverage: paid ? .baseGroup : nil, now: now)
         }

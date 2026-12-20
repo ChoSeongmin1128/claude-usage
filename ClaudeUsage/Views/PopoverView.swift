@@ -152,7 +152,9 @@ struct PopoverView: View {
     }
 
     private var headerUtilityControls: some View {
-        HStack(spacing: AppDesign.Space.tight) {
+        let canRefresh = viewModel.canRefresh(service: selectedService)
+        let isRefreshing = currentServiceLoading || viewModel.isRefreshingComparisonAccounts(selectedService)
+        return HStack(spacing: AppDesign.Space.tight) {
             if viewModel.shouldShowUpdateButton {
                 IconActionButton(
                     symbol: viewModel.updateButtonSymbolName, label: viewModel.updateButtonHelpText, isActive: true
@@ -162,9 +164,9 @@ struct PopoverView: View {
             }
             IconActionButton(
                 symbol: "arrow.clockwise",
-                label: viewModel.refreshHelp(for: selectedService, isLoading: currentServiceLoading),
-                isLoading: currentServiceLoading,
-                isEnabled: viewModel.canRefresh(service: selectedService)
+                label: viewModel.refreshHelp(for: selectedService, isLoading: isRefreshing && !canRefresh),
+                isLoading: isRefreshing && !canRefresh,
+                isEnabled: canRefresh
             ) { viewModel.refresh() }
             IconActionButton(
                 symbol: isCompact ? "rectangle.expand.vertical" : "rectangle.compress.vertical",
@@ -468,7 +470,7 @@ struct PopoverView: View {
             for: selectedService,
             settings: settings
         ) {
-            viewModel.refresh(service: selectedService)
+            viewModel.refreshSelectedAccount(selectedService)
         }
     }
 

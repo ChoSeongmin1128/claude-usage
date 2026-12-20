@@ -4,13 +4,11 @@ extension AppDelegate {
     // MARK: - Popover
 
     func setupPopovers() {
-        popoverViewModel.onComparisonExpiration = { [weak self] in
-            guard let self, self.popover?.isShown == true else { return }
-            self.popoverViewModel.multiAccount = self.multiAccountPresentations()
-            self.refreshVisiblePopoverSizeForCurrentState()
-        }
         popoverViewModel.onSelectMenuBarAccount = { [weak self] id, service in
             self?.usageAccountsController.selectMenuBarAccount(id, for: service)
+        }
+        popoverViewModel.onRefreshComparisonAccounts = { [weak self] service in
+            self?.usageAccountsController.refreshIfNeeded(force: true, service: service)
         }
         popoverViewModel.onResetCreditVisible = { [weak self] receipt in self?.recordVisibleResetCredits(receipt) }
         popoverCoordinator.configure(
@@ -97,9 +95,11 @@ extension AppDelegate {
         isPresentingPopover = false
         stopPopoverClickMonitors()
         popoverCoordinator.close()
+        scheduleUsagePresentationUpdate(after: Date())
     }
 
     func updatePopoverViewModel() {
+        let now = Date()
         let snapshots = runtimeProviderSnapshots()
         let claude = snapshots.first { $0.service == .claude }
         let claudeCredits = claude.map {
@@ -120,8 +120,29 @@ extension AppDelegate {
         )
         popoverViewModel.systemStatus = systemStatus
         popoverViewModel.nextUsageRetryAt = claude?.nextRefreshAllowedAt
-        popoverViewModel.multiAccount = multiAccountPresentations()
+        popoverViewModel.multiAccount = multiAccountPresentations(now: now)
+        scheduleUsagePresentationUpdate(after: now)
         refreshVisiblePopoverSizeForCurrentState()
+    }
+
+    private func scheduleUsagePresentationUpdate(after now: Date) {
+        guard !isTerminating else { return }
+        let deadline = popoverViewModel.nextUsagePresentationDeadline(
+            after: now, includesComparisons: isPresentingPopover || popover?.isShown == true)
+        guard usagePresentationTimer?.fireDate != deadline else { return }
+        usagePresentationTimer?.invalidate()
+        usagePresentationTimer = deadline.map { fireDate in
+            let timer = Timer(fire: fireDate, interval: 0, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.usagePresentationTimer = nil
+                    self.updatePopoverViewModel()
+                    self.updateMenuBar()
+                }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            return timer
+        }
     }
 
     /// Read the owner attached to these values, including when showing the last successful report.

@@ -22,6 +22,8 @@ struct StandardUsageRow: View {
     @Environment(\.usagePaceMarkerVisible) private var paceMarkerVisible
 
     var body: some View {
+        let waitingForReset = quota?.isResetPending == true
+        let percentage = waitingForReset ? nil : self.percentage
         let marker = percentage == nil ? nil : pace?.visibleMarker(isEnabled: paceMarkerVisible, basis: basis)
         VStack(alignment: .leading, spacing: PopoverLayoutMetrics.standardUsageRowSpacing) {
             HStack(alignment: .firstTextBaseline, spacing: AppDesign.Space.label) {
@@ -39,7 +41,7 @@ struct StandardUsageRow: View {
                     )
                     .fixedSize(horizontal: true, vertical: false)
                 } else {
-                    Text(unavailableText ?? "사용량 알 수 없음")
+                    Text(waitingForReset ? "확인 중" : unavailableText ?? "사용량 알 수 없음")
                         .font(AppDesign.Typography.caption)
                         .foregroundStyle(AppDesign.Text.secondary)
                         .lineLimit(1)
@@ -54,7 +56,7 @@ struct StandardUsageRow: View {
             } else {
                 Color.clear.frame(height: PopoverLayoutMetrics.standardUsageRowBarHeight)
             }
-            if let detail = quota?.status.detail(timeFormat: timeFormatStyle) ?? detailText {
+            if let detail = quota?.status.detail(timeFormat: timeFormatStyle) ?? detailText, !waitingForReset {
                 detailLabel(detail.components(separatedBy: "\n").joined(separator: " / "))
                     .font(AppDesign.Typography.caption)
                     .lineLimit(1)
@@ -70,7 +72,9 @@ struct StandardUsageRow: View {
     }
 
     private func withQuotaDetail(_ text: String) -> String {
-        [text, quota?.status.detail(timeFormat: timeFormatStyle)].compactMap { $0 }.joined(separator: ", ")
+        let detail = quota?.status.detail(timeFormat: timeFormatStyle)
+        if quota?.isResetPending == true { return detail ?? "한도 초기화 확인 중" }
+        return [text, detail].compactMap { $0 }.joined(separator: ", ")
     }
 
     private func detailLabel(_ text: String) -> Text {

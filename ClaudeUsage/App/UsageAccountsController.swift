@@ -6,10 +6,8 @@ import Foundation
 /// 서비스마다 다른 일은 `UsageAccountProvider`가 하고, 여기에는 서비스 분기가 없다.
 @MainActor
 final class UsageAccountsController: ObservableObject {
-    /// 다른 계정 조회 주기. 앱의 주기 타이머도 이 값으로 돈다.
     static let refreshInterval: TimeInterval = 300
-    /// 한 주기 안에서 계정을 차례로 조회하므로 뒤 계정은 늦게 시작한다. 그만큼 일찍 다음 차례로 본다.
-    static let refreshTolerance: TimeInterval = 30
+    private static let comparisonConcurrencyLimit = 2
 
     let providers: [any UsageAccountProvider]
     @Published private(set) var accounts: [PopoverService: [UsageAccount]] = [:]
@@ -449,14 +447,17 @@ final class UsageAccountsController: ObservableObject {
     private let recoveryCoordinator: CredentialRecoveryCoordinator
     private let isServiceEnabled: (PopoverService) -> Bool
     private let notifyAccountChange: @MainActor (String, String) -> Void
-    private var refreshTask: Task<Void, Never>?
     private var refreshTasks: [UUID: Task<Void, Never>] = [:]
     private let isAutomaticRefreshEnabled: () -> Bool
+    private let now: () -> Date
+    private var comparisonTimer: Timer?
+    private var scheduledComparisonAt: Date?
+    private var comparisonTimerGeneration = 0
     private var isStopped = false
     private var managedLoginDeletionGeneration = 0
     private var managedLoginRecoveryChecked: Set<PopoverService> = []
-    /// 조회를 기다리거나 조회 중인 계정. 같은 계정을 겹쳐 조회하지 않는다.
-    private var queued: Set<String> = []
+    private var activeComparisons: [String: (service: PopoverService, source: UsageAccountSource?)] = [:]
+    private var requestedComparisons: [String: Bool] = [:]  // Whether the request may confirm the local Claude login.
     private var refreshWaitersByAccount: [String: [CheckedContinuation<Void, Never>]] = [:]
     private var explicitRefreshTasks: [String: Task<Void, Never>] = [:]
     private var interactiveExplicitRefreshes: Set<String> = []
@@ -645,7 +646,7 @@ final class UsageAccountsController: ObservableObject {
         let provider = provider(for: .claude) as? ClaudeUsageAccountProvider
         let webSource = isAppManagedClaude(account) ? provider?.webResetCreditSource(for: account) : nil
         guard read != nil || webSource != nil else { return nil }
-        return enqueueRefresh(waitsForUsage: false) { controller in
+        return enqueueRefresh { controller in
             let isCurrent: @MainActor @Sendable () -> Bool = {
                 guard isLegacyCurrent?() != false else { return false }
                 return controller.matchesCurrentClaudeCreditBinding(
@@ -729,6 +730,7 @@ final class UsageAccountsController: ObservableObject {
             NotificationManager.shared.deliverAccountNotice(title: title, body: body)
         },
         isAutomaticRefreshEnabled: @escaping () -> Bool = { true },
+        now: @escaping () -> Date = Date.init,
         isServiceEnabled: @escaping (PopoverService) -> Bool
     ) {
         self.providers = providers
@@ -736,6 +738,7 @@ final class UsageAccountsController: ObservableObject {
         self.recoveryCoordinator = recoveryCoordinator
         self.isServiceEnabled = isServiceEnabled
         self.isAutomaticRefreshEnabled = isAutomaticRefreshEnabled
+        self.now = now
         self.notifyAccountChange = notifyAccountChange
         self.adoptsCurrentMenuBarAccount = adoptsCurrentMenuBarAccount
         storedPreferences = UsageAccountPreferences.load(from: defaults)
@@ -1013,15 +1016,18 @@ final class UsageAccountsController: ObservableObject {
     }
 
     func hasCompleteCachedDisplay(_ preview: RuntimeProviderState) -> Bool {
-        guard preview.cachedAccountObservation == .recent else { return false }
-        switch preview.lastSuccessfulPayload {
+        guard preview.cachedAccountObservation == .recent, let payload = preview.lastSuccessfulPayload else {
+            return false
+        }
+        let instant = now()
+        guard !payload.usageLimits.contains(where: { $0.resetAt.map { $0 <= instant } == true }) else { return false }
+        switch payload {
         case .claude(let usage):
             return usage.extraUsage != nil && !usage.hasMalformedExtraUsage && !usage.hasMalformedSessionWindow
                 && preview.lastSuccessfulMetadata?.claudeProfileMetadata != nil
         case .codex(let usage):
             guard let credits = usage.resetCredits, let count = credits.availableCountField else { return false }
             return count == 0 || credits.hasCompleteDetails
-        case nil: return false
         }
     }
 
@@ -1097,7 +1103,7 @@ final class UsageAccountsController: ObservableObject {
         }
         guard !isStopped, !Task.isCancelled, isServiceEnabled(.claude),
             let row = accounts[.claude]?.first(where: { $0.matches(candidate) }),
-            !preferences.hidden.contains(row.id), !isArchived(row), !queued.contains(row.id),
+            !preferences.hidden.contains(row.id), !isArchived(row), activeComparisons[row.id] == nil,
             explicitRefreshTasks[row.id] == nil, !runningExplicitRefreshes.contains(row.id),
             [states[row.id]?.attemptedAt, states[row.id]?.fetchedAt, lastAttempts[row.id]]
                 .compactMap({ $0 }).allSatisfy({ $0 <= observedAt })
@@ -1155,12 +1161,12 @@ final class UsageAccountsController: ObservableObject {
                         && controller.canRefresh(account)
             }
             for account in affected {
+                    await controller.waitForAccountRefresh(account.id)
                 guard !Task.isCancelled else { return }
                     controller.lastAttempts[account.id] = nil
-                    guard controller.queued.insert(account.id).inserted else { continue }
-                    await controller.refresh(
-                        account, preferredWebReference: newReference, releasesComparisonQueue: true)
+                    await controller.refresh(account, preferredWebReference: newReference, requiresExactSource: true)
             }
+                controller.scheduleComparisonRefresh()
             })
         else { return }
         await withTaskCancellationHandler {
@@ -1514,9 +1520,10 @@ final class UsageAccountsController: ObservableObject {
             selectedClaudeRefreshTasks[claudeSelectionRevision] == nil
         else { return nil }
         let revision = claudeSelectionRevision
-        let task = enqueueRefresh(waitsForUsage: false) { controller in
+        let task = enqueueRefresh { controller in
             defer {
                 controller.selectedClaudeRefreshTasks[revision] = nil
+                controller.scheduleComparisonRefresh()
                 if controller.claudeSelectionRevision == revision { controller.onChange?() }
             }
             await controller.waitForAccountRefresh(account.id)
@@ -1709,42 +1716,139 @@ final class UsageAccountsController: ObservableObject {
     /// 앱 종료 중에는 다른 계정 조회(CLI 실행 포함)를 새로 시작하지 않는다.
     func stop() {
         isStopped = true
+        comparisonTimer?.invalidate()
+        comparisonTimer = nil
+        scheduledComparisonAt = nil
+        comparisonTimerGeneration += 1
         cancelManagedClaudeLogin()
         refreshTasks.values.forEach { $0.cancel() }
         discoveryTask?.cancel()
-        queued.removeAll()
+        activeComparisons.removeAll()
+        requestedComparisons.removeAll()
         explicitRefreshTasks.removeAll()
         interactiveExplicitRefreshes.removeAll()
         runningExplicitRefreshes.removeAll()
         selectedClaudeRefreshTasks.removeAll()
     }
 
-    func refreshIfNeeded(force: Bool = false) {
-        guard !isStopped, force || isAutomaticRefreshEnabled() else { return }
-        let now = Date()
-        let selectedClaudeID = managedClaudeSelection?.id
-        let due = activeProviders.flatMap { provider in
-            (accounts[provider.service] ?? []).filter { account in
-                account.id != selectedClaudeID && canRefresh(account) && !queued.contains(account.id)
-                    && explicitRefreshTasks[account.id] == nil && !runningExplicitRefreshes.contains(account.id)
-                    && isRetryAllowed(account, now: now) && (force || isDue(account.id, now: now))
+    func refreshIfNeeded(force: Bool = false, service: PopoverService? = nil) {
+        guard !isStopped else { return }
+        let instant = now()
+        if force {
+            for account in comparisonCandidates where service == nil || account.service == service {
+                if !isComparisonPending(account), isRetryAllowed(account, now: instant) {
+                    if service != nil, let fetchedAt = states[account.id]?.fetchedAt,
+                        instant.timeIntervalSince(fetchedAt) < AdaptiveRefreshPolicy.manualRefreshQuietPeriod
+                    {
+                        continue
+                    }
+                    requestedComparisons[account.id] =
+                        service != nil && isAppManagedClaude(account)
+                        && states[account.id]?.issue == .manualRefreshRequired
+                }
             }
         }
-        guard !due.isEmpty else { return }
-        queued.formUnion(due.map(\.id))
-        enqueueRefresh { controller in
-            for account in due {
-                guard !Task.isCancelled else { return }
-                guard account.id != controller.managedClaudeSelection?.id,
-                    controller.explicitRefreshTasks[account.id] == nil,
-                    controller.lastAttempts[account.id].map({ $0 < now }) ?? true,
-                    force || controller.isAutomaticRefreshEnabled()
-                else {
-                    controller.queued.remove(account.id)
-                    continue
+        let requestedIDs = Set(requestedComparisons.keys)
+        let due = readyComparisonCandidates(at: instant).filter { $0.date <= instant }.sorted { lhs, rhs in
+            let lhsRequested = requestedIDs.contains(lhs.account.id)
+            let rhsRequested = requestedIDs.contains(rhs.account.id)
+            return lhsRequested == rhsRequested ? lhs.date < rhs.date : lhsRequested
+        }
+        for (account, _) in due {
+            guard activeComparisons.count < Self.comparisonConcurrencyLimit else { break }
+            guard !sharesActiveComparisonSource(account) else { continue }
+            let interactive = requestedComparisons.removeValue(forKey: account.id)
+            activeComparisons[account.id] = (account.service, comparisonSource(for: account))
+            enqueueRefresh { controller in
+                defer {
+                    controller.activeComparisons[account.id] = nil
+                    controller.scheduleComparisonRefresh()
+                    controller.onChange?()
                 }
-                await controller.refresh(account, releasesComparisonQueue: true)
+                guard let current = controller.accounts[account.service]?.first(where: { $0.id == account.id }),
+                    current.sources == account.sources, controller.canRefreshComparison(current),
+                    interactive != nil || controller.isAutomaticRefreshEnabled()
+                else { return }
+                await controller.refresh(current, interactive: interactive == true, requiresExactSource: true)
             }
+        }
+        scheduleComparisonRefresh()
+        if force || !due.isEmpty { onChange?() }
+    }
+
+    func scheduleComparisonRefresh() {
+        let eligible =
+            isStopped || activeComparisons.count >= Self.comparisonConcurrencyLimit
+            ? [] : readyComparisonCandidates(at: now())
+        let next = eligible.map(\.date).min()
+        guard next != scheduledComparisonAt else { return }
+        comparisonTimer?.invalidate()
+        comparisonTimer = nil
+        scheduledComparisonAt = next
+        comparisonTimerGeneration += 1
+        guard let next else { return }
+        let generation = comparisonTimerGeneration
+        let timer = Timer(fire: max(next, now()), interval: 0, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.comparisonTimerGeneration == generation else { return }
+                self.comparisonTimer = nil
+                self.scheduledComparisonAt = nil
+                self.refreshIfNeeded()
+            }
+        }
+        comparisonTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private var comparisonCandidates: [UsageAccount] {
+        activeProviders.flatMap { accounts[$0.service] ?? [] }.filter(canRefreshComparison)
+    }
+
+    func canRefreshComparison(_ account: UsageAccount) -> Bool {
+        canRefresh(account) && !isMenuBarSelected(account)
+    }
+
+    func isComparisonPending(_ account: UsageAccount) -> Bool {
+        activeComparisons[account.id] != nil || requestedComparisons[account.id] != nil
+            || explicitRefreshTasks[account.id] != nil || refreshWaitersByAccount[account.id] != nil
+    }
+
+    private func comparisonSource(for account: UsageAccount) -> UsageAccountSource? {
+        if account.service == .codex { return account.source(.defaultLogin) ?? account.source(.directory) }
+        return managedClaudeSource(for: account) ?? account.source(.web) ?? account.source(.directory)
+            ?? account.source(.defaultLogin)
+    }
+
+    private func sharesActiveComparisonSource(_ account: UsageAccount) -> Bool {
+        guard let source = comparisonSource(for: account) else { return false }
+        return activeComparisons.values.contains { active in
+            active.service == account.service && active.source?.reference == source.reference
+                && (active.source?.role == .web) == (source.role == .web)
+        }
+    }
+
+    private func readyComparisonCandidates(at instant: Date) -> [(account: UsageAccount, date: Date)] {
+        let candidates = comparisonCandidates
+        let ids = Set(candidates.map(\.id))
+        requestedComparisons = requestedComparisons.filter { ids.contains($0.key) }
+        return candidates.compactMap { account in
+            let requested = requestedComparisons[account.id] != nil
+            guard (requested || isAutomaticRefreshEnabled()), activeComparisons[account.id] == nil,
+                explicitRefreshTasks[account.id] == nil, refreshWaitersByAccount[account.id] == nil,
+                !sharesActiveComparisonSource(account)
+            else { return nil }
+            let state = states[account.id]
+            let lastAttempt = [lastAttempts[account.id], state?.attemptedAt].compactMap { $0 }.max()
+            let latest = [lastAttempt, state?.fetchedAt].compactMap { $0 }.max()
+            let periodic = latest?.addingTimeInterval(Self.refreshInterval) ?? .distantPast
+            let resetDates =
+                cachedComparisonPayload(for: account)?.usageLimits.compactMap(\.resetAt)
+                ?? state?.usage?.resetDates ?? []
+            // A request starting after the grace period consumes that reset even if the server echoes it.
+            let reset = AdaptiveRefreshPolicy.nextResetFollowUp(
+                resetDates: resetDates, now: lastAttempt ?? state?.fetchedAt ?? .distantPast)
+            let due = requested ? Date.distantPast : min(periodic, reset ?? .distantFuture)
+            return (account, max(due, comparisonRetryAt(for: account, now: instant) ?? .distantPast))
         }
     }
 
@@ -1794,17 +1898,16 @@ final class UsageAccountsController: ObservableObject {
         }
     }
 
-    private func isRetryAllowed(_ account: UsageAccount, now: Date) -> Bool {
+    func comparisonRetryAt(for account: UsageAccount, now: Date) -> Date? {
         if let scope = retryScope(for: account) {
             return [scope, scope.claudeWebLoginFallback].compactMap { $0 }
-                .allSatisfy { scopedRetryDeadlines.deadline(for: $0, now: now) == nil }
+                .compactMap { scopedRetryDeadlines.deadline(for: $0, now: now) }.max()
         }
-        return retryNotBefore[account.id].map { now >= $0 } ?? true
+        return retryNotBefore[account.id].flatMap { $0 > now ? $0 : nil }
     }
 
-    private func isDue(_ id: String, now: Date) -> Bool {
-        guard let attempted = [states[id]?.attemptedAt, lastAttempts[id]].compactMap({ $0 }).max() else { return true }
-        return now.timeIntervalSince(attempted) >= Self.refreshInterval - Self.refreshTolerance
+    private func isRetryAllowed(_ account: UsageAccount, now: Date) -> Bool {
+        comparisonRetryAt(for: account, now: now) == nil
     }
 
     func grantPermission(for account: UsageAccount) {
@@ -1816,8 +1919,11 @@ final class UsageAccountsController: ObservableObject {
             _ = refreshManagedClaudeSelection(force: true)
             return
         }
-        guard !isStopped, isRetryAllowed(account, now: Date()), queued.insert(account.id).inserted else { return }
-        enqueueRefresh { controller in await controller.refresh(account, releasesComparisonQueue: true) }
+        guard !isStopped, canRefreshComparison(account), !isComparisonPending(account),
+            isRetryAllowed(account, now: now())
+        else { return }
+        requestedComparisons[account.id] = false
+        refreshIfNeeded()
     }
 
     /// 설정에서 다시 확인한 CLI 로그인 한 행만 조회한다.
@@ -1829,7 +1935,7 @@ final class UsageAccountsController: ObservableObject {
     private func enqueueExplicitRefresh(_ account: UsageAccount, interactive: Bool = false, isCLIRecheck: Bool = false)
         -> Task<Void, Never>?
     {
-        guard !isStopped, canRefresh(account, isCLIRecheck: isCLIRecheck), isRetryAllowed(account, now: Date())
+        guard !isStopped, canRefresh(account, isCLIRecheck: isCLIRecheck), isRetryAllowed(account, now: now())
         else { return nil }
         if let pending = explicitRefreshTasks[account.id] {
             if interactive, !runningExplicitRefreshes.contains(account.id) {
@@ -1840,12 +1946,13 @@ final class UsageAccountsController: ObservableObject {
         if interactive { interactiveExplicitRefreshes.insert(account.id) }
         let selectedRevision = managedClaudeSelection?.id == account.id ? claudeSelectionRevision : nil
         let expectedManagedSource = managedClaudeSource(for: account)
-        let task = enqueueRefresh(waitsForUsage: false) { controller in
+        let task = enqueueRefresh { controller in
             defer {
                 controller.explicitRefreshTasks[account.id] = nil
                 controller.interactiveExplicitRefreshes.remove(account.id)
                 controller.runningExplicitRefreshes.remove(account.id)
-                if controller.managedClaudeSelection?.id == account.id { controller.onChange?() }
+                controller.scheduleComparisonRefresh()
+                controller.onChange?()
             }
             await controller.waitForAccountRefresh(account.id)
             guard !Task.isCancelled else { return }
@@ -1859,7 +1966,7 @@ final class UsageAccountsController: ObservableObject {
                 expectedManagedSource: expectedManagedSource)
         }
         explicitRefreshTasks[account.id] = task
-        if selectedRevision != nil { onChange?() }
+        onChange?()
         return task
     }
 
@@ -1870,21 +1977,17 @@ final class UsageAccountsController: ObservableObject {
     }
 
     @discardableResult
-    private func enqueueRefresh(
-        waitsForUsage: Bool = true,
-        _ operation: @escaping @MainActor (UsageAccountsController) async -> Void
-    ) -> Task<Void, Never>? {
+    private func enqueueRefresh(_ operation: @escaping @MainActor (UsageAccountsController) async -> Void)
+        -> Task<Void, Never>?
+    {
         guard !isStopped else { return nil }
         let id = UUID()
-        let previous = waitsForUsage ? refreshTask : nil
         let task = Task { [weak self] in
-            await previous?.value
             guard let self else { return }
             defer { self.refreshTasks[id] = nil }
             guard !self.isStopped, !Task.isCancelled else { return }
             await operation(self)
         }
-        if waitsForUsage { refreshTask = task }
         refreshTasks[id] = task
         return task
     }
@@ -1892,11 +1995,8 @@ final class UsageAccountsController: ObservableObject {
     private func refresh(
         _ queuedAccount: UsageAccount, preferredWebReference: String? = nil, isCLIRecheck: Bool = false,
         interactive: Bool = false, selectedClaudeRevision: Int? = nil, requiresExactSource: Bool = false,
-        expectedManagedSource: UsageAccountSource? = nil, releasesComparisonQueue: Bool = false
+        expectedManagedSource: UsageAccountSource? = nil
     ) async {
-        defer {
-            if releasesComparisonQueue { queued.remove(queuedAccount.id) }
-        }
         guard !isStopped, !Task.isCancelled,
             let provider = provider(for: queuedAccount.service),
             let account = accounts[queuedAccount.service]?.first(where: { $0.id == queuedAccount.id }),
@@ -1919,7 +2019,7 @@ final class UsageAccountsController: ObservableObject {
         {
             queryAccount.sources = [preferred] + account.sources.filter { $0 != preferred }
         }
-        guard isRetryAllowed(queryAccount, now: Date()) else { return }
+        guard isRetryAllowed(queryAccount, now: now()) else { return }
         let queriedClaudeSource =
             account.service == .claude
             ? queryAccount.source(.web) ?? queryAccount.source(.directory) ?? queryAccount.source(.defaultLogin)
@@ -1934,7 +2034,7 @@ final class UsageAccountsController: ObservableObject {
             return states[account.id]?.fetchedAt == previousFetchedAt
         }
         var state = states[account.id] ?? UsageAccountState()
-        state.attemptedAt = Date()
+        state.attemptedAt = now()
         // 계정 불일치나 전환으로 끝나 상태를 남기지 않아도 다음 주기 전에는 다시 조회하지 않는다.
         lastAttempts[account.id] = state.attemptedAt
         do {
@@ -1991,7 +2091,7 @@ final class UsageAccountsController: ObservableObject {
                 ? adoptObservedAccount(result.binding.account, replacing: current) : current
             guard canRefresh(destination, isCLIRecheck: isCLIRecheck) else { return }
             state.usage = result.usage
-            let fetchedAt = Date()
+            let fetchedAt = now()
             state.fetchedAt = fetchedAt
             let candidate = result.binding.account
             let accountID =
@@ -2066,7 +2166,7 @@ final class UsageAccountsController: ObservableObject {
         } catch UsageAccountFetchError.rateLimited(let retryAfter) {
             state.consecutiveFailures += 1
             state.issue = nil
-            if let retryAfter, !Task.isCancelled { recordRetryAfter(retryAfter, for: queryAccount) }
+            if let retryAfter, !Task.isCancelled { recordRetryAfter(retryAfter, for: queryAccount, now: now()) }
         } catch is CancellationError {
             return
         } catch {

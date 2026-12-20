@@ -109,8 +109,6 @@ extension AppDelegate {
         CredentialRecoveryCoordinator.shared.beginClosing()
         refreshScheduler.stop()
         stopAdaptiveRefresh()
-        usageAccountsTimer?.invalidate()
-        usageAccountsTimer = nil
         usageAccountsController.stop()
         claudeCredentialRefreshTask?.cancel()
         claudeWebRecovery.cancel()

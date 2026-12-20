@@ -56,6 +56,9 @@ struct PopoverAccountRowData: Identifiable {
     var resetCreditIsNew = false
     var resetCreditReceipt: ResetCreditSeenReceipt?
     var comparisonExpiresAt: Date?
+    var canRefreshComparison = false
+    var isCheckingUsage = false
+    var usageRetryAt: Date?
     var displayPayload: RuntimeProviderPayload?
     var claudeOverage: OverageSpendLimitResponse?
     var claudeOverageUpdatedAt: Date?
@@ -64,16 +67,19 @@ struct PopoverAccountRowData: Identifiable {
     var codexSessionSlot: String?
     var codexWeeklySlot: String?
 
+    func comparisonRefreshAvailable(at now: Date) -> Bool {
+        canRefreshComparison && !isCheckingUsage
+            && AdaptiveRefreshPolicy.manualRefreshBlockedUntil(
+                lastCompletedAt: fetchedAt, retryAllowedAt: usageRetryAt, now: now) == nil
+    }
+
     func quota(weekly: Bool) -> QuotaAvailability.Row? {
-        switch service {
-        case .claude:
-            return quotaAvailability.row(legacyKey: weekly ? "weekly" : "fiveHour")
-        case .codex:
+        guard service != .antigravity else { return nil }
+        if service == .codex, displayPayload != nil {
             guard let slot = weekly ? codexWeeklySlot : codexSessionSlot else { return nil }
             return quotaAvailability.row(legacyKey: "base", slot: slot)
-        case .antigravity:
-            return nil
         }
+        return quotaAvailability.row(legacyKey: weekly ? "weekly" : "fiveHour")
     }
 }
 

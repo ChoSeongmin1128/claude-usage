@@ -92,6 +92,18 @@ nonisolated enum UsageLimitCatalog {
         return checked(result)
     }
 
+    static func comparisonFallback(_ usage: UsageAccountUsage, service: PopoverService) -> [UsageLimit] {
+        [
+            (usage.fiveHour, "fiveHour", "5시간", UsageWindowLength.fiveHour),
+            (usage.weekly, "weekly", "주간", UsageWindowLength.weekly),
+        ].compactMap { window, key, title, duration in
+            guard let window else { return nil }
+            return make(
+                provider: service, scope: key, period: window.lengthSeconds ?? duration, title: title,
+                used: window.usedPercent, reset: window.resetsAt, legacy: key)
+        }
+    }
+
     static func antigravity(_ snapshot: AntigravityQuotaSnapshot) -> [UsageLimit] {
         checked(
             snapshot.lanes.map { lane in
