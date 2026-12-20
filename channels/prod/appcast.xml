@@ -4,23 +4,23 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>ClaudeUsage</title>
         <item>
-            <title>Version 2.12.1</title>
-            <pubDate>Sun, 06 Dec 2026 20:53:38 +0900</pubDate>
-            <sparkle:version>20686</sparkle:version>
-            <sparkle:shortVersionString>2.12.1</sparkle:shortVersionString>
+            <title>Version 2.12.2</title>
+            <pubDate>Mon, 21 Dec 2026 01:01:48 +0900</pubDate>
+            <sparkle:version>20689</sparkle:version>
+            <sparkle:shortVersionString>2.12.2</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/ChoSeongmin1128/claude-usage/releases/download/v2.12.1/ClaudeUsage.dmg" length="9012050" type="application/octet-stream" sparkle:edSignature="kBNvHpBZofJwibqp/v248IRXZh4bSIhEgFgo+3GZhll1z+I2gsje+YpuNJTFDXj623roRU/fGfWt/VftIljbCQ=="></enclosure>
-            <description sparkle:format="plain-text"># 2.12.1
+            <enclosure url="https://github.com/ChoSeongmin1128/claude-usage/releases/download/v2.12.2/ClaudeUsage.dmg" length="9047357" type="application/octet-stream" sparkle:edSignature="OssC8AO7nstHKeUMgqwk+yuWIcxzb2IKMqb7fIZm+cjuXkBlBCzDejdD6uWhWCRctE/27zF/a7b1u9ri+1JXCQ=="></enclosure>
+            <description sparkle:format="plain-text"># 2.12.2
 
-- 팝오버에서 메뉴바에 선택된 계정은 같은 계정과 조직의 메뉴바 조회값을 표시합니다.
-- 한도에 닿으면 메뉴바의 숫자 대신 기호를 표시하던 동작을 바꿨습니다. 사용량 숫자는 유지하고 색상 설정에 맞춰 게이지 테두리나 숫자를 강조합니다.
-- 메뉴바에는 설정에서 선택한 한도의 초기화 시간을 표시합니다. 다른 한도가 사용을 막고 있으면 호버와 팝오버에서 소진된 한도와 알려진 초기화 시각을 확인할 수 있습니다.
-- Antigravity 팝오버에 AGY CLI 조회 출처가 두 번 표시되는 문제를 수정했습니다.
+- Claude와 Codex의 비선택 계정을 팝오버를 닫아도 계정별 주기에 맞춰 갱신합니다.
+- 한도가 초기화되면 해당 계정을 다시 조회합니다. 응답을 기다리는 동안 초기화된 항목에 확인 중을 표시하고, 다른 한도의 수치는 유지합니다.
+- 팝오버 새로고침은 현재 서비스에 표시된 계정을 확인합니다. 갱신 중이거나 서버 재시도를 기다리는 계정의 상태를 각 행에 표시합니다.
+- macOS 14 이상을 지원하며, Intel Mac에서 실행되는 마지막 universal 릴리스입니다.
 </description>
-            <claudeusage:zipSHA256>025103837b763d78a74cf5515eafa9bd6bb4706c922999e22b6ab92eab7240ed</claudeusage:zipSHA256>
+            <claudeusage:zipSHA256>9f7837eaf7edee90432afbb3c14fd45bd5b44831961f67cdd825d2c5b49446c0</claudeusage:zipSHA256>
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: dW3SOwMpIzG3OpYutpLOub2al83Yy6jCB2dSeB/g5eKf9v7PiyW4i9H88VbA+BcIpZeNhtiBZzB4O2kY/v6XDg==
-length: 2024
+edSignature: Oz4F+jIFU0DcssSDacs34oQaIM2HDL06JcUzE+dCP9yjCOQw3DsgpPO4R6g/59PxuBxl8TQM8xphKDpFvtX9Dg==
+length: 1953
 -->
