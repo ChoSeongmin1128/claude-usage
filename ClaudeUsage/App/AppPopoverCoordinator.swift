@@ -3,6 +3,14 @@ import QuartzCore
 
 @MainActor
 final class AppPopoverCoordinator: NSObject, NSPopoverDelegate {
+    private struct AccountLayout: Equatable {
+        let service: PopoverService
+        let density: PopoverDensity
+        let accounts: Set<String>
+        let visibleItems: [String]
+        let introductionHeight: CGFloat
+    }
+
     let viewModel = PopoverViewModel()
     private let settings: AppSettings
     private(set) var popover = NSPopover()
@@ -12,6 +20,7 @@ final class AppPopoverCoordinator: NSObject, NSPopoverDelegate {
     private var pendingSizeUpdate: Task<Void, Never>?
     private var isResizing = false
     private var acceptsSizeUpdates = false
+    private var accountViewport: (layout: AccountLayout, size: CGSize)?
     private weak var observedWindow: NSWindow?
     private var windowObservationTokens: [NSObjectProtocol] = []
 
@@ -58,6 +67,7 @@ final class AppPopoverCoordinator: NSObject, NSPopoverDelegate {
         resizeRevision += 1
         isResizing = false
         acceptsSizeUpdates = false
+        accountViewport = nil
         endWindowDiagnostics()
     }
 
@@ -76,6 +86,7 @@ final class AppPopoverCoordinator: NSObject, NSPopoverDelegate {
                 guard let self, let newPopover, self.popover === newPopover else { return }
                 self.refreshSizeIfShown()
             },
+            accountViewportSize: { [weak newPopover] in newPopover?.contentSize },
             onServiceSelectionRequest: { [weak self] service in
                 self?.requestServiceSelection(service)
             },
@@ -93,6 +104,25 @@ final class AppPopoverCoordinator: NSObject, NSPopoverDelegate {
         newPopover.delegate = self
         popover = newPopover
         acceptsSizeUpdates = true
+    }
+
+    func presentationSize() -> CGSize {
+        let service = viewModel.selectedService
+        let spec = viewModel.layoutSpec(for: service, settings: settings)
+        guard let accounts = viewModel.multiAccount[service]?.rows, !accounts.isEmpty else {
+            accountViewport = nil
+            return spec.size
+        }
+
+        let layout = AccountLayout(
+            service: service, density: spec.density, accounts: Set(accounts.map(\.id)),
+            visibleItems: settings.effectivePopoverItems(for: service, density: spec.density).filter(\.visible).map(
+                \.id),
+            introductionHeight: spec.designIntroductionHeight)
+        if let accountViewport, accountViewport.layout == layout { return accountViewport.size }
+        // Keep the window fixed while the same accounts update. Overflow belongs to the scroll view.
+        accountViewport = (layout, spec.size)
+        return spec.size
     }
 
     func refreshSizeIfShown() {
@@ -113,7 +143,7 @@ final class AppPopoverCoordinator: NSObject, NSPopoverDelegate {
                 return
             }
             let requestRevision = self.sizeRequestRevision
-            let size = self.viewModel.layoutSpec(for: self.viewModel.selectedService, settings: self.settings).size
+            let size = self.presentationSize()
             self.applyPopoverSizeIfNeeded(size: size, to: requestedPopover)
             guard !Task.isCancelled, self.popover === requestedPopover else { return }
             self.pendingSizeUpdate = nil

@@ -69,7 +69,7 @@ extension AppDelegate {
             }
             applyPopoverBehavior()
             updatePopoverViewModel()
-            let initialSize = popoverLayoutSpec(for: service).size
+            let initialSize = popoverCoordinator.presentationSize()
             // show() 전에 크기를 명시적으로 설정하여 fittingSize에 의한 확장 방지
             popover.contentViewController?.preferredContentSize = initialSize
             popover.contentSize = initialSize

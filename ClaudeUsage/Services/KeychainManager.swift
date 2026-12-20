@@ -150,16 +150,23 @@ nonisolated final class KeychainManager: @unchecked Sendable {
     }
 
     nonisolated func load(for accountID: String, bypassCache: Bool = false) -> String? {
+        do {
+            return try readSessionKey(for: accountID, bypassCache: bypassCache)
+        } catch {
+            if bypassCache { setCachedSessionKey(nil, for: accountID) }
+            return nil
+        }
+    }
+
+    nonisolated func readSessionKey(for accountID: String, bypassCache: Bool = false) throws -> String? {
         if !bypassCache, let cached = self.cachedSessionKeyValue(for: accountID), !cached.isEmpty {
             return cached
         }
 
         let scopedAccount = ClaudeKeychainStore.accountName(for: accountID)
-        if let existing = try? self.keychainStore.loadString(account: scopedAccount) {
-            if !existing.isEmpty {
-                self.setCachedSessionKey(existing, for: accountID)
-                return existing
-            }
+        if let existing = try self.keychainStore.loadString(account: scopedAccount), !existing.isEmpty {
+            self.setCachedSessionKey(existing, for: accountID)
+            return existing
         }
 
         if bypassCache { setCachedSessionKey(nil, for: accountID) }

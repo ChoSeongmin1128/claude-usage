@@ -1,8 +1,8 @@
 # 업데이트 호환 안내
 
-## 2.12.2와 Intel Mac
+## 2.12.3과 Intel Mac
 
-2.12.2는 Apple Silicon과 Intel Mac에서 실행되는 마지막 universal 버전입니다. 두 아키텍처 모두 macOS 14 이상에서 기존 앱 내 업데이트나 Homebrew Cask로 설치할 수 있습니다.
+2.12.3은 Apple Silicon과 Intel Mac에서 실행되는 마지막 universal 버전입니다. 두 아키텍처 모두 macOS 14 이상에서 기존 앱 내 업데이트나 Homebrew Cask로 설치할 수 있습니다.
 
 ## 2.10.1의 로그인 복구와 설정 보존
 

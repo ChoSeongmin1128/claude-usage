@@ -120,6 +120,67 @@ final class UsageAccountBindingTests: XCTestCase {
         } catch { XCTAssertEqual(error as? UsageAccountFetchError, .unavailable) }
     }
 
+    func testRejectedWebRequestIsOnlyExpiryWhenTheAccountEndpointConfirmsIt() async throws {
+        let accountPath = "/api/account"
+        let usagePath = "/api/organizations/team/usage"
+        for rejectedPath in [accountPath, usagePath] {
+            let rejectedRequests = BindingRequestCounter()
+            let accountRequests = BindingRequestCounter()
+            let client = session { request in
+                let path = request.url!.path
+                if path == accountPath { accountRequests.increment() }
+                if path == rejectedPath {
+                    rejectedRequests.increment()
+                    if rejectedRequests.count == 1 {
+                        return (
+                            HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: nil, headerFields: nil)!,
+                            Data()
+                        )
+                    }
+                }
+                return Self.response(
+                    request,
+                    body: path == accountPath
+                        ? #"{"uuid":"a","memberships":[{"organization":{"uuid":"team"}}]}"# : Self.claudeUsage)
+            }
+            do {
+                _ = try await ClaudeWebUsageFetcher.fetch(
+                    sessionKey: "fixture-a", organizationID: "team", session: client)
+                XCTFail("The rejected request must not publish a new quota")
+            } catch {
+                XCTAssertEqual(error as? UsageAccountFetchError, .unavailable)
+            }
+            XCTAssertEqual(accountRequests.count, 2)
+            let recovered = try await ClaudeWebUsageFetcher.fetch(
+                sessionKey: "fixture-a", organizationID: "team", session: client)
+            XCTAssertEqual(recovered.usage.fiveHour?.utilization, 42)
+        }
+    }
+
+    func testWebKeychainReadErrorDoesNotReportAnExpiredOrganizationLogin() async throws {
+        let suite = "UsageAccountBindingTests.keychain.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ClaudeAccountStore(
+            defaults: defaults, keychainVault: BindingEmptyVault(), postsNotifications: false)
+        let source = UsageAccountSource(role: .web, reference: "fixture-web", organizationID: "team")
+        let identity = Self.claudeIdentity("a")
+        let account = UsageAccount(id: "fixture-a", service: .claude, identity: identity, sources: [source])
+        let provider = ClaudeUsageAccountProvider(
+            store: store, keychain: .none,
+            loadSessionKey: { _ in
+                throw ClaudeKeychainStoreError.unexpectedStatus(-25308)
+            })
+        do {
+            _ = try await provider.fetchUsage(for: account, interactive: false)
+            XCTFail("A keychain read error must not publish usage")
+        } catch ClaudeKeychainStoreError.unexpectedStatus(let status) {
+            XCTAssertEqual(status, -25308)
+        } catch {
+            XCTFail("Expected the underlying keychain failure, received \(error)")
+        }
+    }
+
     func testClaudeBindingIsRecheckedAfterTheProviderReturns() async throws {
         let fixture = try BindingAccountFixture()
         defer { fixture.remove() }

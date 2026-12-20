@@ -32,9 +32,10 @@ nonisolated enum ClaudeWebUsageFetcher {
             account = try await ClaudeWebAccountClient.membershipSnapshot(
                 sessionKey: sessionKey, verifiedOwner: verifiedSessionOwner, runner: { try await session.data(for: $0) }
             )
-        } catch APIError.invalidSessionKey { throw UsageAccountFetchError.loginExpired } catch APIError.rateLimited(
-            let retryAfter), APIError.cloudflareBlocked(let retryAfter)
-        {
+        } catch APIError.invalidSessionKey {
+            throw try await rejectedWebCredential(
+                sessionKey: sessionKey, session: session, reportsRateLimitOrganization: reportsRateLimitOrganization)
+        } catch APIError.rateLimited(let retryAfter), APIError.cloudflareBlocked(let retryAfter) {
             if reportsRateLimitOrganization {
                 throw ClaudeWebUsageRateLimit(retryAfter: retryAfter, organizationID: nil)
             }
@@ -63,6 +64,9 @@ nonisolated enum ClaudeWebUsageFetcher {
             ClaudeResetCreditDiagnostics.record(data, response: response, route: .web)
             try check(data, response)
             usageData = data
+        } catch UsageAccountFetchError.loginExpired {
+            throw try await rejectedWebCredential(
+                sessionKey: sessionKey, session: session, reportsRateLimitOrganization: reportsRateLimitOrganization)
         } catch UsageAccountFetchError.rateLimited(let retryAfter) where reportsRateLimitOrganization {
             throw ClaudeWebUsageRateLimit(retryAfter: retryAfter, organizationID: organization.id)
         }
@@ -74,6 +78,25 @@ nonisolated enum ClaudeWebUsageFetcher {
                 accountID: account.accountID, organizationID: organization.id,
                 email: account.email, organizationName: organization.name),
             usage: usage)
+    }
+
+    private static func rejectedWebCredential(
+        sessionKey: String, session: URLSession, reportsRateLimitOrganization: Bool
+    ) async throws -> UsageAccountFetchError {
+        try Task.checkCancellation()
+        do {
+            // Organization membership and usage endpoints can reject access while the session is valid.
+            _ = try await ClaudeWebAccountClient.fetch(
+                sessionKey: sessionKey, runner: { try await session.data(for: $0) })
+        } catch APIError.invalidSessionKey {
+            return .loginExpired
+        } catch APIError.rateLimited(let retryAfter), APIError.cloudflareBlocked(let retryAfter) {
+            if reportsRateLimitOrganization {
+                throw ClaudeWebUsageRateLimit(retryAfter: retryAfter, organizationID: nil)
+            }
+            return .rateLimited(retryAfter: retryAfter)
+        }
+        return .unavailable
     }
 
     static func fetchOAuthUsage(

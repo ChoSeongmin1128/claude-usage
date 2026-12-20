@@ -2178,6 +2178,9 @@ final class UsageAccountsController: ObservableObject {
             canRefresh(current, isCLIRecheck: isCLIRecheck)
         else { return }
         if let managedSource, managedClaudeSource(for: account) != managedSource { return }
+        if state.issue == nil, states[account.id]?.issue == .loginExpired {
+            state.issue = .loginExpired
+        }
         if account.service == .claude,
             let source = queryAccount.source(.web) ?? queryAccount.source(.directory)
                 ?? queryAccount.source(.defaultLogin), let attemptedAt = state.attemptedAt
