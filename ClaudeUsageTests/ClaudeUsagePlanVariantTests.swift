@@ -108,7 +108,9 @@ final class ClaudeUsagePlanVariantTests: XCTestCase {
             hasAuthError: false,
             hasCredential: true,
             secondaryColor: .secondaryLabelColor,
-            icon: nil
+            icon: nil,
+            availability: QuotaAvailability(
+                limits: UsageLimitCatalog.claude(usage), now: Date(timeIntervalSince1970: 1_790_000_000))
         ).text
     }
 }

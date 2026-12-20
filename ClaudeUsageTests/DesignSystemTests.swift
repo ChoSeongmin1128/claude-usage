@@ -151,7 +151,9 @@ final class DesignSystemTests: XCTestCase {
             let snapshot = MenuBarStatusComposer.claudeSnapshot(
                 config: try XCTUnwrap(settings.menuBarDisplayConfig(for: .claude)), usage: usage,
                 error: nil, hasAuthError: false, hasCredential: true,
-                secondaryColor: .secondaryLabelColor, icon: nil, renderImages: false
+                secondaryColor: .secondaryLabelColor, icon: nil, renderImages: false,
+                availability: QuotaAvailability(
+                    limits: UsageLimitCatalog.claude(usage), now: Date(timeIntervalSince1970: 1_790_000_000))
             )
             XCTAssertTrue(snapshot.regularText?.contains("92%") == true)
             XCTAssertTrue(snapshot.tooltip.contains("남음"))

@@ -146,9 +146,11 @@ struct MenuBarHoverUsageContent: Equatable {
     private static func item(_ section: PopoverDisplaySection) -> Item? {
         switch section.payload {
         case .usage(let usage):
+            let waitingForReset = usage.quota?.isResetPending == true
             return Item(
                 id: section.id, title: usage.title, compactTitle: usage.compactLabel,
-                value: usage.basis.text(fromUsed: usage.percentage), isUnknown: !usage.percentage.isFinite)
+                value: waitingForReset ? "확인 중" : usage.basis.text(fromUsed: usage.percentage),
+                isUnknown: waitingForReset || !usage.percentage.isFinite)
         case .credits(let data):
             return Item(id: section.id, title: "크레딧 잔액", compactTitle: "크레딧 잔액", value: data.credits.formattedBalance)
         case .resetCredits(let data):

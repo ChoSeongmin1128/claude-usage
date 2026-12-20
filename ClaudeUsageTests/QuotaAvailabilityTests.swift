@@ -142,12 +142,63 @@ final class QuotaAvailabilityTests: XCTestCase {
             """)
         let limits = UsageLimitCatalog.claude(usage)
         let session = try XCTUnwrap(limits.first)
-        XCTAssertEqual(QuotaAvailability(limits: limits, now: now)[session.id]?.indicator, .checking)
+        let afterReset = QuotaAvailability(limits: limits, now: now)
+        XCTAssertNil(afterReset[session.id])
+        XCTAssertEqual(afterReset.row(legacyKey: "weekly")?.isResetPending, true)
         XCTAssertNil(QuotaAvailability(limits: limits, isCurrent: false, now: now)[session.id])
         XCTAssertNil(QuotaAvailability(limits: [session], now: now)[session.id])
         let stillExhausted = QuotaAvailability(limits: limits, paidCoverage: .shared, now: now.addingTimeInterval(-1))
         XCTAssertEqual(stillExhausted[session.id]?.indicator, .exhausted)
         XCTAssertEqual(stillExhausted[session.id]?.canUsePaidCredits, true)
+    }
+
+    func testElapsedSessionKeepsWeeklyMeasurementAndHidesItsOwnValueInBothMenuBarModes() throws {
+        let usage = ClaudeUsageResponse(
+            fiveHour: .init(utilization: 24, resetsAt: ISO8601DateFormatter().string(from: now)),
+            sevenDay: .init(utilization: 8, resetsAt: ISO8601DateFormatter().string(from: now.addingTimeInterval(60))))
+        let limits = UsageLimitCatalog.claude(usage)
+        let session = try XCTUnwrap(limits.first { $0.legacyKey == "fiveHour" })
+        let weekly = try XCTUnwrap(limits.first { $0.legacyKey == "weekly" })
+        for current in [true, false] {
+            let quota = QuotaAvailability(limits: limits, isCurrent: current, now: now)
+            XCTAssertEqual(quota.row(for: session.id)?.isResetPending, true)
+            XCTAssertNil(quota.row(for: weekly.id))
+            let text = MenuBarQuotaProjection(
+                selection: .init(percentageIDs: [session.id, weekly.id]), limits: limits, basis: .remaining,
+                timeFormat: .remaining, availability: quota, showsGauges: false)
+            XCTAssertEqual(text.percentageText, "?·92%")
+            XCTAssertTrue(text.tooltip.contains("5시간: 초기화 확인 중"))
+            XCTAssertFalse(text.tooltip.contains("76%"))
+            let gauge = MenuBarQuotaProjection(
+                selection: .init(gaugeIDs: [session.id, weekly.id]), limits: limits, basis: .remaining,
+                timeFormat: .remaining, availability: quota)
+            XCTAssertEqual(gauge.gauges.map(\.indicator), [.checking, nil])
+        }
+    }
+
+    func testClosedPopoverKeepsOnlyTheSelectedAccountPresentationDeadline() {
+        let comparisonReset = now.addingTimeInterval(60)
+        let selectedReset = now.addingTimeInterval(120)
+        let usage = ClaudeUsageResponse(
+            fiveHour: .init(utilization: 43, resetsAt: ISO8601DateFormatter().string(from: selectedReset)),
+            sevenDay: nil)
+        let model = PopoverViewModel()
+        model.update(snapshots: [
+            .init(
+                service: .claude, payload: .claude(usage), lastUpdated: now,
+                credentialState: .usable, isDetected: true, canAttemptRefresh: true, hasAuthError: false,
+            )
+        ])
+        model.multiAccount[.claude] = .init(
+            service: .claude,
+            rows: [
+                .init(
+                    id: "comparison", service: .claude, name: "Comparison", status: .current, usage: nil,
+                    fetchedAt: now, isRuntime: false, basis: .used, comparisonExpiresAt: comparisonReset,
+                )
+            ])
+        XCTAssertEqual(model.nextUsagePresentationDeadline(after: now, includesComparisons: true), comparisonReset)
+        XCTAssertEqual(model.nextUsagePresentationDeadline(after: now, includesComparisons: false), selectedReset)
     }
 
     func testSelectedUsageAndResetArePreservedWhenWeeklyQuotaBlocksTheSession() throws {

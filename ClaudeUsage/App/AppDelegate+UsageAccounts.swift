@@ -40,6 +40,7 @@ extension AppDelegate {
                 }
                 usageAccountsController.refreshIfNeeded()
             }
+            controller.scheduleComparisonRefresh()
             updatePopoverViewModel()
             updateMenuBar()
             refreshServiceStatusPresentation()
@@ -123,11 +124,6 @@ extension AppDelegate {
                     controller?.refreshIfNeeded()
                 }
             }
-        usageAccountsTimer = Timer.scheduledOnMainRunLoop(
-            interval: UsageAccountsController.refreshInterval, repeats: true
-        ) { [weak controller] _ in
-            MainActor.assumeIsolated { controller?.refreshIfNeeded() }
-        }
         Task {
             await controller.discoverAndWait()
             controller.refreshIfNeeded()
@@ -169,14 +165,14 @@ extension AppDelegate {
         }
     }
 
-    func multiAccountPresentations() -> [PopoverService: MultiAccountPresentation] {
+    func multiAccountPresentations(now: Date = Date()) -> [PopoverService: MultiAccountPresentation] {
         let controller = usageAccountsController
         var result: [PopoverService: MultiAccountPresentation] = [:]
         for provider in controller.providers where controller.isMultiAccount(provider.service) {
             let service = provider.service
             result[service] = controller.comparisonPresentation(
                 provider: provider, runtime: runtimeProviderSnapshot(for: service),
-                basis: AppSettings.shared.usageValueBasis(for: service))
+                basis: AppSettings.shared.usageValueBasis(for: service), now: now)
         }
         return result
     }
@@ -194,7 +190,8 @@ extension UsageAccountsController {
         let runtimeOwner = runtime.service == service ? runtime.lastSuccessfulMetadata?.account : nil
         let labels = tableLabels(for: visible)
         let rows = visible.map { account -> PopoverAccountRowData in
-            let isRuntime = isMenuBarSelected(account) && runtimeOwner.map(account.matches) == true
+            let isSelected = isMenuBarSelected(account)
+            let isRuntime = isSelected && runtimeOwner.map(account.matches) == true
             let state = self.states[account.id] ?? UsageAccountState()
             let archived = self.isArchived(account)
             let status: UsageAccountState.Status
@@ -211,8 +208,14 @@ extension UsageAccountsController {
                 status: status,
                 usage: isRuntime ? runtimeUsage : state.usage,
                 fetchedAt: isRuntime ? runtime.lastUpdated : state.fetchedAt, isRuntime: isRuntime, basis: basis)
+            row.canRefreshComparison = canRefreshComparison(account)
+            row.usageRetryAt =
+                isSelected
+                ? runtime.nextRefreshAllowedAt : comparisonRetryAt(for: account, now: now)
+            row.isCheckingUsage =
+                isSelected ? runtime.isLoading : isComparisonPending(account) && row.usageRetryAt == nil
             if !archived, service == .claude || service == .codex {
-                if isMenuBarSelected(account) {
+                if isSelected {
                     row.menuBarSelection = .selected
                 } else if canShowInMenuBar(account) {
                     row.menuBarSelection = .available
@@ -247,16 +250,18 @@ extension UsageAccountsController {
                     row.resetCreditIsNew = credits.isNew
                     row.resetCreditReceipt = credits.receipt
                 }
-                if row.status == .current {
-                    row.quotaAvailability =
-                        isRuntime
-                        ? runtime.quotaAvailability(now: now)
-                        : payload?.quotaAvailability(isCurrent: true, now: now) ?? .empty
-                    if case .codex(let usage) = payload {
-                        row.codexSessionSlot = usage.sessionWindowWithSourceSlot?.slot
-                        row.codexWeeklySlot = usage.weeklyWindowWithSourceSlot?.slot
-                    }
+                row.quotaAvailability =
+                    isRuntime
+                    ? runtime.quotaAvailability(now: now)
+                    : payload?.quotaAvailability(isCurrent: status == .current, now: now) ?? .empty
+                if case .codex(let usage) = payload {
+                    row.codexSessionSlot = usage.sessionWindowWithSourceSlot?.slot
+                    row.codexWeeklySlot = usage.weeklyWindowWithSourceSlot?.slot
                 }
+            }
+            if !archived, row.displayPayload == nil, let usage = row.usage {
+                row.quotaAvailability = QuotaAvailability(
+                    limits: UsageLimitCatalog.comparisonFallback(usage, service: service), isCurrent: false, now: now)
             }
             if !archived, service == .claude {
                 let credits: ClaudeResetCreditPresentation

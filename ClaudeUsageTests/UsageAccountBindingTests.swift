@@ -804,7 +804,7 @@ final class UsageAccountBindingTests: XCTestCase {
         controller.refresh(soon: sameLogin)
         controller.refresh(soon: differentLogin)
         _ = try await awaitComparisonState(controller, rowID: differentLogin.id) { $0.usage != nil }
-        XCTAssertNotNil(controller.states[sameLogin.id]?.usage)
+        _ = try await awaitComparisonState(controller, rowID: sameLogin.id) { $0.usage != nil }
         XCTAssertEqual(controller.states[automatic.id], firstAttempt)
         XCTAssertEqual(limitedUsageRequests.count, 1)
         XCTAssertEqual(membershipRequests.count, 4)

@@ -101,9 +101,14 @@ struct PopoverAccountGroupView: View {
 
     private var heading: some View {
         let status = OtherAccountStatusPresentation(status: group.row.status, fetchedAt: group.row.fetchedAt)
-        let detail = group.row.status == .current ? nil : (status.compactText ?? status.stateLabel)
+        let refreshDetail =
+            if group.row.isCheckingUsage { "갱신 중" } else if let retry = group.row.usageRetryAt, retry > Date() {
+                "재시도 대기"
+            } else { nil as String? }
+        let detail = refreshDetail ?? (group.row.status == .current ? nil : status.compactText ?? status.stateLabel)
         let email = group.row.email.flatMap { group.title.localizedCaseInsensitiveContains($0) ? nil : $0 }
-        let accountDescription = [email, status.accessibilityState].compactMap { $0 }.joined(separator: ", ")
+        let accountDescription = [email, refreshDetail, status.accessibilityState].compactMap { $0 }.joined(
+            separator: ", ")
         return HStack(spacing: AppDesign.Space.control) {
             accountName(description: accountDescription)
             Spacer(minLength: 0)

@@ -18,19 +18,28 @@ struct CompactUsageRow: View {
     @Environment(\.usagePaceMarkerVisible) private var paceMarkerVisible
 
     var body: some View {
-        let marker = pace?.visibleMarker(isEnabled: paceMarkerVisible, basis: basis)
+        let waitingForReset = quota?.isResetPending == true
+        let marker = waitingForReset ? nil : pace?.visibleMarker(isEnabled: paceMarkerVisible, basis: basis)
         PopoverMetricRow(density: .compact) {
             compactLabelLine
         } middle: {
-            ProgressBarView(
-                percentage: percentage, height: PopoverLayoutMetrics.compactProgressBarHeight,
-                color: quota?.displayColor ?? color, basis: basis,
-                cornerRadius: PopoverLayoutMetrics.compactProgressBarCornerRadius,
-                elapsedPercentage: marker?.elapsedPercentage)
+            if !waitingForReset {
+                ProgressBarView(
+                    percentage: percentage, height: PopoverLayoutMetrics.compactProgressBarHeight,
+                    color: quota?.displayColor ?? color, basis: basis,
+                    cornerRadius: PopoverLayoutMetrics.compactProgressBarCornerRadius,
+                    elapsedPercentage: marker?.elapsedPercentage)
+            }
         } value: {
-            UsagePercentageLabel(
-                percentage: percentage, basis: basis, compact: true,
-                percentageText: percentageText, color: quota?.displayColor ?? color)
+            if waitingForReset {
+                Text("확인 중")
+                    .font(AppDesign.Typography.metadata)
+                    .foregroundStyle(AppDesign.Text.secondary)
+            } else {
+                UsagePercentageLabel(
+                    percentage: percentage, basis: basis, compact: true,
+                    percentageText: percentageText, color: quota?.displayColor ?? color)
+            }
         } detail: {
             EmptyView()
         }
@@ -45,7 +54,9 @@ struct CompactUsageRow: View {
     }
 
     private func withQuotaDetail(_ text: String) -> String {
-        [text, quota?.status.detail(timeFormat: timeFormatStyle)].compactMap { $0 }.joined(separator: ", ")
+        let detail = quota?.status.detail(timeFormat: timeFormatStyle)
+        if quota?.isResetPending == true { return detail ?? "한도 초기화 확인 중" }
+        return [text, detail].compactMap { $0 }.joined(separator: ", ")
     }
 
     private var defaultAccessibilityValue: String {
@@ -63,7 +74,7 @@ struct CompactUsageRow: View {
 
     @ViewBuilder
     private var compactLabelLine: some View {
-        if showsResetDetail, let compactResetText {
+        if showsResetDetail, quota?.isResetPending != true, let compactResetText {
             HStack(alignment: .firstTextBaseline, spacing: AppDesign.Space.compact) {
                 labelText
                 Text(compactResetText)

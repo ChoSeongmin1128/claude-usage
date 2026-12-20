@@ -91,6 +91,7 @@ nonisolated struct MenuBarQuotaProjection {
             guard let limit = limit(id), let used = limit.usedPercentage else {
                 return "\(selection.titles[id] ?? "한도"): 데이터 없음"
             }
+            if availability[id]?.indicator == .checking { return "\(limit.title): 초기화 확인 중" }
             return "\(limit.title): \(basis.text(fromUsed: used)) \(basis.label)"
         }
         return (readings + [availability.detail(timeFormat: timeFormat)].compactMap { $0 }).joined(separator: "\n")

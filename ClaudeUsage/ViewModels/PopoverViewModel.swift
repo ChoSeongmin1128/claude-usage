@@ -68,9 +68,7 @@ final class PopoverViewModel: ObservableObject {
     @Published var usageHealthSnapshot: ClaudeAPIService.UsageHealthSnapshot?
     @Published var nextUsageRetryAt: Date?
     /// 계정이 2개 이상인 서비스만 들어 있다.
-    @Published var multiAccount: [PopoverService: MultiAccountPresentation] = [:] {
-        didSet { scheduleComparisonExpiration() }
-    }
+    @Published var multiAccount: [PopoverService: MultiAccountPresentation] = [:]
     struct DisplayedAccount: Equatable {
         let name: String
         let hasMultipleAccounts: Bool
@@ -94,6 +92,7 @@ final class PopoverViewModel: ObservableObject {
     var onResetCreditVisible: ((ResetCreditVisibility.SeenRow) -> Void)?
 
     var onRefreshService: ((PopoverService) -> Void)?
+    var onRefreshComparisonAccounts: ((PopoverService) -> Void)?
     var onOpenSettingsDestination: ((SettingsDestination) -> Void)?
     var onServiceSelected: ((PopoverService) -> Void)?
     var onPinChanged: ((PopoverService, Bool) -> Void)?
@@ -102,8 +101,6 @@ final class PopoverViewModel: ObservableObject {
     /// 수동 새로고침을 눌렀지만 아직 끝나지 않은 요청. 같은 서비스의 연타를 무시한다.
     @Published private var manualRequestedAt: [PopoverService: Date] = [:]
     private var availabilityTasks: [PopoverService: Task<Void, Never>] = [:]
-    private var comparisonExpirationTask: Task<Void, Never>?
-    var onComparisonExpiration: (() -> Void)?
     private let now: () -> Date
     private static let manualRequestTimeout: TimeInterval = 30
 
@@ -119,6 +116,7 @@ final class PopoverViewModel: ObservableObject {
     }
 
     func refreshHelp(for service: PopoverService, isLoading: Bool) -> String {
+        if canRefreshComparisonAccounts(service) { return "\(service.displayName) 계정 사용량 새로고침" }
         if isLoading { return "사용량 갱신 중" }
         let instant = now()
         if let requested = manualRequestedAt[service],
@@ -169,18 +167,21 @@ final class PopoverViewModel: ObservableObject {
         }
     }
 
-    private func scheduleComparisonExpiration() {
-        comparisonExpirationTask?.cancel()
-        comparisonExpirationTask = nil
-        guard let expiration = multiAccount.values.flatMap(\.rows).compactMap(\.comparisonExpiresAt).min() else {
-            return
+    func nextUsagePresentationDeadline(after instant: Date, includesComparisons: Bool) -> Date? {
+        let selectedResets = runtimeSnapshots.values.compactMap {
+            $0.quotaAvailability(now: instant).nextReset(after: instant)
         }
-        comparisonExpirationTask = Task { @MainActor [weak self] in
-            guard let delay = self.map({ max(0.05, expiration.timeIntervalSince($0.now())) }) else { return }
-            try? await Task.sleep(for: .seconds(delay))
-            guard !Task.isCancelled else { return }
-            self?.onComparisonExpiration?()
+        guard includesComparisons else { return selectedResets.min() }
+        let accountUpdates = multiAccount.values.flatMap(\.rows).flatMap { row in
+            [
+                row.comparisonExpiresAt,
+                row.quotaAvailability.nextReset(after: instant),
+                row.usageRetryAt,
+                row.canRefreshComparison
+                    ? row.fetchedAt?.addingTimeInterval(AdaptiveRefreshPolicy.manualRefreshQuietPeriod) : nil,
+            ].compactMap { $0 }
         }
+        return (selectedResets + accountUpdates).filter { $0 > instant }.min()
     }
 
     /// 팝오버의 미인증 상태에서 "다시 연결". 처음 설정과 같은 순서로 연결을 시도한다.
@@ -213,15 +214,33 @@ final class PopoverViewModel: ObservableObject {
         self.refresh(service: self.selectedService)
     }
 
-    /// 헤더 새로고침과 상태 패널의 다시 시도 버튼이 같은 기준으로 켜지고 꺼진다.
     func canRefresh(service: PopoverService) -> Bool {
+        canRefreshComparisonAccounts(service) || canRefreshSelectedAccount(service)
+    }
+
+    private func canRefreshComparisonAccounts(_ service: PopoverService) -> Bool {
+        let instant = now()
+        return multiAccount[service]?.rows.contains { $0.comparisonRefreshAvailable(at: instant) } == true
+    }
+
+    func isRefreshingComparisonAccounts(_ service: PopoverService) -> Bool {
+        multiAccount[service]?.rows.contains { $0.canRefreshComparison && $0.isCheckingUsage } == true
+    }
+
+    private func canRefreshSelectedAccount(_ service: PopoverService) -> Bool {
         let isLoading =
             service == .antigravity ? antigravityRuntimeSnapshot.isLoading : snapshot(for: service)?.isLoading ?? false
         return !isLoading && manualRefreshAvailableAt(for: service) == nil
     }
 
     func refresh(service: PopoverService) {
-        guard canRefresh(service: service) else { return }
+        let refreshComparison = canRefreshComparisonAccounts(service)
+        refreshSelectedAccount(service)
+        if refreshComparison { onRefreshComparisonAccounts?(service) }
+    }
+
+    func refreshSelectedAccount(_ service: PopoverService) {
+        guard canRefreshSelectedAccount(service) else { return }
         manualRequestedAt[service] = now()
         onRefreshService?(service)
         scheduleAvailabilityRefresh(for: service)

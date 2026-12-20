@@ -149,7 +149,9 @@ final class CodexUsagePlanVariantTests: XCTestCase {
             hasAuthError: false,
             isAuthenticated: true,
             secondaryColor: .secondaryLabelColor,
-            icon: nil
+            icon: nil,
+            availability: QuotaAvailability(
+                limits: UsageLimitCatalog.codex(usage), now: Date(timeIntervalSince1970: 1_790_000_000))
         ).text
     }
 }

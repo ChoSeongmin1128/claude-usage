@@ -22,7 +22,7 @@ final class PlanFixtureTests: XCTestCase {
                 "rows": Self.rows(UsageLimitCatalog.claude(usage)),
                 "menuBar": Dictionary(
                     uniqueKeysWithValues: Self.displays.map { key, display in
-                        (key, Self.claudeMenuBarText(usage, display: display))
+                        (key, Self.claudeMenuBarText(usage, display: display, at: fixture.date))
                     }),
             ]
             if let extra = usage.extraUsage, extra.isEnabled { actual["extraUsage"] = extra.formattedUsageLimitSummary }
@@ -47,7 +47,7 @@ final class PlanFixtureTests: XCTestCase {
                 "rows": Self.rows(UsageLimitCatalog.codex(usage)),
                 "menuBar": Dictionary(
                     uniqueKeysWithValues: Self.displays.map { key, display in
-                        (key, Self.codexMenuBarText(usage, display: display))
+                        (key, Self.codexMenuBarText(usage, display: display, at: fixture.date))
                     }),
             ]
             if let credits = usage.credits { actual["credits"] = credits.formattedBalance }
@@ -62,6 +62,7 @@ final class PlanFixtureTests: XCTestCase {
         let name: String
         let response: Data
         let expected: [String: Any]
+        let date: Date
         var expectsDecodeError: Bool { expected["decodeError"] as? Bool == true }
     }
 
@@ -80,7 +81,10 @@ final class PlanFixtureTests: XCTestCase {
                 JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any], url.lastPathComponent)
             let response = try JSONSerialization.data(withJSONObject: XCTUnwrap(object["response"]))
             let expected = try XCTUnwrap(object["expected"] as? [String: Any], url.lastPathComponent)
-            return Fixture(name: url.lastPathComponent, response: response, expected: expected)
+            let metadata = try XCTUnwrap(object["meta"] as? [String: Any], url.lastPathComponent)
+            let date = try XCTUnwrap(metadata["date"] as? String, url.lastPathComponent)
+            let instant = try XCTUnwrap(TimeFormatter.parseISO8601(date + "T00:00:00Z"), url.lastPathComponent)
+            return Fixture(name: url.lastPathComponent, response: response, expected: expected, date: instant)
         }
     }
 
@@ -97,17 +101,33 @@ final class PlanFixtureTests: XCTestCase {
             colorMode: .always)
     }
 
-    private static func claudeMenuBarText(_ usage: ClaudeUsageResponse, display: PercentageDisplay) -> String {
-        MenuBarStatusComposer.claudeSnapshot(
+    private static func claudeMenuBarText(_ usage: ClaudeUsageResponse, display: PercentageDisplay, at date: Date)
+        -> String
+    {
+        let limits = UsageLimitCatalog.claude(usage)
+        return MenuBarStatusComposer.claudeSnapshot(
             config: config(.claude, display: display), usage: usage, error: nil, hasAuthError: false,
-            hasCredential: true, secondaryColor: .secondaryLabelColor, icon: nil, renderImages: false
+            hasCredential: true, secondaryColor: .secondaryLabelColor, icon: nil, renderImages: false,
+            availability: QuotaAvailability(limits: limits, now: fixtureObservationDate(date, limits: limits))
         ).text
     }
 
-    private static func codexMenuBarText(_ usage: CodexUsageResponse, display: PercentageDisplay) -> String {
-        MenuBarStatusComposer.codexSnapshot(
+    private static func codexMenuBarText(_ usage: CodexUsageResponse, display: PercentageDisplay, at date: Date)
+        -> String
+    {
+        let limits = UsageLimitCatalog.codex(usage)
+        return MenuBarStatusComposer.codexSnapshot(
             config: config(.codex, display: display), usage: usage, error: nil, hasAuthError: false,
-            isAuthenticated: true, secondaryColor: .secondaryLabelColor, icon: nil, renderImages: false
+            isAuthenticated: true, secondaryColor: .secondaryLabelColor, icon: nil, renderImages: false,
+            availability: QuotaAvailability(
+                limits: limits, accountRestriction: usage.workspaceLimitNotice,
+                now: fixtureObservationDate(date, limits: limits))
         ).text
+    }
+
+    // Synthetic responses can use reset timestamps earlier than their documentation date.
+    private static func fixtureObservationDate(_ date: Date, limits: [UsageLimit]) -> Date {
+        guard let reset = limits.compactMap(\.resetAt).min() else { return date }
+        return min(date, reset.addingTimeInterval(-1))
     }
 }

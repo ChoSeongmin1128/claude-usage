@@ -191,6 +191,38 @@ final class PopoverInteractionTests: XCTestCase {
         XCTAssertTrue(viewModel.refreshHelp(for: .claude, isLoading: false).hasSuffix("초 후 다시 시도"))
     }
 
+    func testHeaderRefreshStillRequestsOtherAccountsWhenSelectedAccountIsRateLimited() {
+        let now = Date()
+        let viewModel = PopoverViewModel(now: { now })
+        let facade = AppRuntimeStateFacade()
+        var state = quotaState(accountID: "A")
+        _ = RuntimeProviderRefreshCoordinator.applyFailure(
+            state: &state, error: .rateLimited(retryAfter: 90), minimumInterval: 120)
+        facade[.claude] = state
+        viewModel.update(snapshots: [facade.snapshot(for: .claude, codexAuthenticated: false)])
+        var comparison = PopoverAccountRowData(
+            id: "B", service: .claude, name: "B", status: .stale, usage: nil,
+            fetchedAt: nil, isRuntime: false, basis: .remaining)
+        comparison.canRefreshComparison = true
+        viewModel.multiAccount[.claude] = .init(service: .claude, rows: [comparison])
+        var selectedRequests: [PopoverService] = []
+        var comparisonRequests: [PopoverService] = []
+        viewModel.onRefreshService = { selectedRequests.append($0) }
+        viewModel.onRefreshComparisonAccounts = { comparisonRequests.append($0) }
+
+        XCTAssertTrue(viewModel.canRefresh(service: .claude))
+        viewModel.refreshSelectedAccount(.claude)
+        XCTAssertTrue(comparisonRequests.isEmpty)
+        viewModel.refresh(service: .claude)
+        XCTAssertEqual(selectedRequests, [])
+        XCTAssertEqual(comparisonRequests, [.claude])
+
+        comparison.isCheckingUsage = true
+        viewModel.multiAccount[.claude] = .init(service: .claude, rows: [comparison])
+        XCTAssertFalse(viewModel.canRefresh(service: .claude))
+        XCTAssertTrue(viewModel.isRefreshingComparisonAccounts(.claude))
+    }
+
     func testServiceSettingsActionsUseCanonicalDestinationCallback() throws {
         let suite = "PopoverSettingsRouting.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

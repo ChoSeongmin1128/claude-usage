@@ -19,8 +19,7 @@ nonisolated extension QuotaAvailability.Status {
 
 nonisolated extension QuotaAvailability.Row {
     var titleSuffix: String {
-        if isExhausted { return " 소진" }
-        return status.indicator == .checking ? " 확인 중" : ""
+        isExhausted ? " 소진" : ""
     }
 }
 
