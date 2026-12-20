@@ -277,6 +277,70 @@ final class PopoverResizeTests: XCTestCase {
         }
     }
 
+    func testMultiAccountFreshnessAndQuotaUpdatesKeepTheNativeFrame() throws {
+        for density in [PopoverDensity.standard, .compact] {
+            try withNativePopover(service: .claude, compact: density.isCompact) { settings, coordinator, host, _ in
+                let items = [
+                    PopoverItemConfig(id: "currentSession", visible: true),
+                    PopoverItemConfig(id: "weeklyLimit", visible: true),
+                ]
+                if density.isCompact {
+                    settings.setCompactPopoverItems(items, for: .claude)
+                } else {
+                    settings.setPopoverItems(items, for: .claude)
+                }
+                let fetchedAt = Date()
+                let fiveHour = UsageAccountUsage.Window(usedPercent: 25, resetsAt: nil)
+                let account = PopoverAccountRowData(
+                    id: "personal", service: .claude, name: "Personal", status: .current,
+                    usage: .init(fiveHour: fiveHour), fetchedAt: fetchedAt, isRuntime: false, basis: .remaining)
+                var row = PopoverAccountRowData(
+                    id: "organization", service: .claude, name: "Organization", status: .current,
+                    usage: account.usage, fetchedAt: fetchedAt, isRuntime: false, basis: .remaining)
+                row.quotaAvailability = .init(limits: [], accountRestriction: "Fixture restriction")
+                coordinator.viewModel.multiAccount[.claude] = .init(service: .claude, rows: [row, account])
+                let size = coordinator.viewModel.layoutSpec(for: .claude, settings: settings).size
+                _ = try observeTransition(host: host, duration: 0.4)
+                let window = try XCTUnwrap(host.view.window)
+                let settledFrame = window.frame
+                assertFinalSize(host: host, popover: coordinator.popover, target: size)
+
+                let stale = PopoverAccountRowData(
+                    id: row.id, service: .claude, name: row.name, status: .stale,
+                    usage: row.usage, fetchedAt: fetchedAt, isRuntime: false, basis: .remaining)
+                let status = OtherAccountStatusPresentation(status: stale.status, fetchedAt: fetchedAt, now: fetchedAt)
+                XCTAssertEqual(status.compactText, "이전 값 / 방금")
+                coordinator.viewModel.multiAccount[.claude] = .init(service: .claude, rows: [stale, account])
+                XCTAssertLessThan(
+                    coordinator.viewModel.layoutSpec(for: .claude, settings: settings).size.height, size.height)
+                let staleFrames = try observeTransition(host: host, duration: 0.32)
+                XCTAssertTrue(staleFrames.allSatisfy { $0 == settledFrame })
+                XCTAssertTrue(bodyScrollViews(in: host.view).isEmpty)
+
+                let recovered = PopoverAccountRowData(
+                    id: row.id, service: .claude, name: row.name, status: .current,
+                    usage: .init(fiveHour: fiveHour, weekly: .init(usedPercent: 40, resetsAt: nil)),
+                    fetchedAt: fetchedAt, isRuntime: false, basis: .remaining)
+                var recoveredWithRestriction = recovered
+                recoveredWithRestriction.quotaAvailability = .init(
+                    limits: [], accountRestriction: "Fixture restriction")
+                coordinator.viewModel.multiAccount[.claude] = .init(
+                    service: .claude, rows: [recoveredWithRestriction, account])
+                XCTAssertGreaterThan(
+                    coordinator.viewModel.layoutSpec(for: .claude, settings: settings).size.height, size.height)
+                let recoveredFrames = try observeTransition(host: host, duration: 0.32)
+                XCTAssertTrue(recoveredFrames.allSatisfy { $0 == settledFrame })
+                let scroll = try XCTUnwrap(bodyScrollViews(in: host.view).first)
+                XCTAssertGreaterThan(try XCTUnwrap(scroll.documentView).bounds.height, scroll.contentView.bounds.height)
+
+                coordinator.requestCompactToggle()
+                _ = try observeTransition(host: host, duration: 0.4)
+                let toggled = coordinator.viewModel.layoutSpec(for: .claude, settings: settings).size
+                assertFinalSize(host: host, popover: coordinator.popover, target: toggled)
+            }
+        }
+    }
+
     func testServiceSelectionUsesCallbacksAndFinalNativeGeometry() throws {
         for (compact, motion, pinned) in [(true, AppMotionMode.smooth, true), (false, .instant, false)] {
             try withNativePopover(

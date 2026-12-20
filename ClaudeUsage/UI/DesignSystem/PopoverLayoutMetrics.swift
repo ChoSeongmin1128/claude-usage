@@ -394,16 +394,17 @@ extension PopoverLayoutSpec {
         return max(0, size.height - fixed - designIntroductionHeight)
     }
 
-    /// Adapt drawing bounds during native resizing, preserving content height and final scroll policy.
-    func fittingViewport(_ viewport: CGSize) -> PopoverLayoutSpec {
+    /// Draw within the animated frame. A retained account viewport determines overflow at its final size.
+    func fittingViewport(_ viewport: CGSize, scrollingWithin presentationSize: CGSize? = nil) -> PopoverLayoutSpec {
         let chromeHeight = size.height - bodyViewportHeight
         let fixedChrome = size.height - bodyRegionHeight - designIntroductionHeight
         let visibleIntroduction = min(designIntroductionHeight, max(0, viewport.height - fixedChrome))
+        let presentedBodyHeight = presentationSize.map { max(0, $0.height - chromeHeight) }
         return PopoverLayoutSpec(
             density: density, phase: phase, size: viewport,
             bodyContentHeight: bodyContentHeight,
             bodyViewportHeight: max(0, viewport.height - chromeHeight + designIntroductionHeight - visibleIntroduction),
-            scrollsBody: scrollsBody,
+            scrollsBody: presentedBodyHeight.map { phase == .content && bodyContentHeight > $0 } ?? scrollsBody,
             bodyInsets: bodyInsets, contentBottomSpacing: contentBottomSpacing, sectionSpacing: sectionSpacing,
             compactIdentityHeight: compactIdentityHeight, designIntroductionHeight: visibleIntroduction,
             hasAccountGroups: hasAccountGroups)

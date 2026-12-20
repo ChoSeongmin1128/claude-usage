@@ -13,12 +13,14 @@ struct PopoverView: View {
     @ObservedObject private var settings: AppSettings
     private let fillsViewport: Bool
     private let onLayoutSizeChange: (() -> Void)?
+    private let accountViewportSize: (() -> CGSize?)?
     private let onServiceSelectionRequest: ((PopoverService) -> Void)?
     private let onCompactToggleRequest: (() -> Void)?
 
     init(
         viewModel: PopoverViewModel, settings: AppSettings = .shared, fillsViewport: Bool = false,
         onLayoutSizeChange: (() -> Void)? = nil,
+        accountViewportSize: (() -> CGSize?)? = nil,
         onServiceSelectionRequest: ((PopoverService) -> Void)? = nil,
         onCompactToggleRequest: (() -> Void)? = nil
     ) {
@@ -26,6 +28,7 @@ struct PopoverView: View {
         self.settings = settings
         self.fillsViewport = fillsViewport
         self.onLayoutSizeChange = onLayoutSizeChange
+        self.accountViewportSize = accountViewportSize
         self.onServiceSelectionRequest = onServiceSelectionRequest
         self.onCompactToggleRequest = onCompactToggleRequest
     }
@@ -36,7 +39,9 @@ struct PopoverView: View {
             if fillsViewport {
                 GeometryReader { geometry in
                     popoverContent(
-                        layoutSpec: layout.spec.fittingViewport(geometry.size), sections: layout.sections)
+                        layoutSpec: layout.spec.fittingViewport(
+                            geometry.size, scrollingWithin: layout.spec.hasAccountGroups ? accountViewportSize?() : nil),
+                        sections: layout.sections)
                 }
             } else {
                 popoverContent(layoutSpec: layout.spec, sections: layout.sections)

@@ -7,7 +7,7 @@ Anthropic, OpenAI, Google과 제휴하지 않은 독립 프로젝트입니다.
 ## 설치
 
 - macOS 14 이상, Apple Silicon 및 Intel Mac 지원
-- 2.12.2는 Intel Mac을 지원하는 마지막 universal 릴리스입니다.
+- 2.12.3은 Intel Mac을 지원하는 마지막 universal 릴리스입니다.
 - [최신 안정 버전과 변경 사항](https://github.com/ChoSeongmin1128/claude-usage/releases/latest)
 
 Homebrew Cask로 설치할 수 있습니다.

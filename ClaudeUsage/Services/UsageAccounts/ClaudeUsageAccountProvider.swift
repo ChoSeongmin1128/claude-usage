@@ -19,8 +19,8 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
 
     private let store: ClaudeAccountStore
     private let keychain: ClaudeCodeKeychain
-    private let loadSessionKey: @Sendable (String) -> String?
-    private let readStoredSessionKey: @Sendable (String) -> String?
+    private let loadSessionKey: @Sendable (String) throws -> String?
+    private let readStoredSessionKey: @Sendable (String) throws -> String?
     private let session: URLSession
     private let cliRefresher: ClaudeCodeCredentialReader.CLIRefresher
     private let tokenOwner: ClaudeCodeFolderKeychain.TokenOwner
@@ -32,13 +32,16 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
             await ClaudeCodeCLI.refreshLogin(configDirectoryValue: $0)
         },
         tokenOwner: ClaudeCodeFolderKeychain.TokenOwner? = nil,
-        loadSessionKey: (@Sendable (String) -> String?)? = nil
+        loadSessionKey: (@Sendable (String) throws -> String?)? = nil
     ) {
         self.store = store
         self.keychain = keychain
         self.session = session
-        self.loadSessionKey = loadSessionKey ?? { KeychainManager.shared.load(for: $0) }
-        self.readStoredSessionKey = loadSessionKey ?? { KeychainManager.shared.load(for: $0, bypassCache: true) }
+        self.loadSessionKey = loadSessionKey ?? { try KeychainManager.shared.readSessionKey(for: $0) }
+        self.readStoredSessionKey =
+            loadSessionKey ?? {
+                try KeychainManager.shared.readSessionKey(for: $0, bypassCache: true)
+            }
         self.cliRefresher = cliRefresher
         self.tokenOwner = tokenOwner ?? ClaudeWebUsageFetcher.cachedOAuthOwner(session: session)
     }
@@ -199,7 +202,7 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
             throw UsageAccountFetchError.accountChanged
         }
         let readKey = readStoredSessionKey
-        let storedKey = await Task.detached(priority: .userInitiated) { readKey(reference) }.value
+        let storedKey = await Task.detached(priority: .userInitiated) { try? readKey(reference) }.value
         try Task.checkCancellation()
         guard let key = storedKey, !key.isEmpty,
             ClaudeAccountStore.webSessionAccountID(fingerprint: ClaudeAccountStore.fingerprint(for: key)) == reference
@@ -210,7 +213,7 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
         let snapshot = try await ClaudeWebAccountClient.membershipSnapshot(
             sessionKey: key, verifiedOwner: store.verifiedWebIdentity(for: reference, sessionKey: key),
             runner: { [session] in try await session.data(for: $0) })
-        let currentKey = await Task.detached(priority: .userInitiated) { readKey(reference) }.value
+        let currentKey = await Task.detached(priority: .userInitiated) { try? readKey(reference) }.value
         try Task.checkCancellation()
         guard store.accounts().contains(where: { $0.id == reference && $0.isWebSession }),
             currentKey == key
@@ -246,7 +249,7 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
     ) async throws -> (binding: UsageAccountFetchBinding, usage: ClaudeUsageResponse)? {
         guard source.role == .web, account.sources.contains(source),
             let organization = account.identity.organizationID, account.identity.mergeKey != nil,
-            usageOrganization(for: source) == organization, let key = readStoredSessionKey(source.reference),
+            usageOrganization(for: source) == organization, let key = try? readStoredSessionKey(source.reference),
             let verified = store.verifiedWebIdentity(for: source.reference, sessionKey: key),
             verified.accountID == account.identity.accountID
         else { return nil }
@@ -285,7 +288,7 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
         let identity = binding.account.identity
         guard source.role == .web, identity.mergeKey != nil, let organization = identity.organizationID,
             usageOrganization(for: source) == organization,
-            let key = readStoredSessionKey(source.reference),
+            let key = try? readStoredSessionKey(source.reference),
             store.verifiedWebIdentity(for: source.reference, sessionKey: key)?.accountID == identity.accountID,
             let revision = try? UsageAccountCredentialRevision.web(sessionKey: key, organizationID: organization)
         else { return false }
@@ -301,7 +304,7 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
         beforeWebUsageRequest: @escaping @MainActor @Sendable (String) throws -> Void
     ) async throws -> UsageAccountFetchResult {
         if let web = account.source(.web) {
-            guard let sessionKey = loadSessionKey(web.reference) else {
+            guard let sessionKey = try loadSessionKey(web.reference) else {
                 throw UsageAccountFetchError.loginExpired
             }
             let organization = usageOrganization(for: web)
@@ -316,18 +319,27 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
                 web.organizationID == nil
                 ? store.trackedOrganization(stored?.userSelectedPreferredOrganizationID, for: web.reference)
                 : account.identity
-            let result = try await ClaudeWebUsageFetcher.fetch(
-                sessionKey: sessionKey, organizationID: organization, requiredOwner: requiredOwner,
-                verifiedSessionOwner: store.verifiedWebIdentity(for: web.reference, sessionKey: sessionKey),
-                session: session, reportsRateLimitOrganization: true,
-                allowsOrganizationFallback: explicitOrganization == nil,
-                beforeUsageRequest: { [weak self] resolvedOrganization in
-                    guard let self else { throw CancellationError() }
-                    try await self.authorizeWebUsage(
-                        for: web, sessionKey: sessionKey, organization: organization,
-                        explicitOrganization: explicitOrganization, resolvedOrganization: resolvedOrganization,
-                        authorize: beforeWebUsageRequest)
-                })
+            let result: ClaudeWebUsageFetcher.Result
+            do {
+                result = try await ClaudeWebUsageFetcher.fetch(
+                    sessionKey: sessionKey, organizationID: organization, requiredOwner: requiredOwner,
+                    verifiedSessionOwner: store.verifiedWebIdentity(for: web.reference, sessionKey: sessionKey),
+                    session: session, reportsRateLimitOrganization: true,
+                    allowsOrganizationFallback: explicitOrganization == nil,
+                    beforeUsageRequest: { [weak self] resolvedOrganization in
+                        guard let self else { throw CancellationError() }
+                        try await self.authorizeWebUsage(
+                            for: web, sessionKey: sessionKey, organization: organization,
+                            explicitOrganization: explicitOrganization, resolvedOrganization: resolvedOrganization,
+                            authorize: beforeWebUsageRequest)
+                    })
+            } catch UsageAccountFetchError.loginExpired {
+                try Task.checkCancellation()
+                if let currentKey = try readStoredSessionKey(web.reference), currentKey != sessionKey {
+                    throw UsageAccountFetchError.accountChanged
+                }
+                throw UsageAccountFetchError.loginExpired
+            }
             let binding = UsageAccountFetchBinding(
                 account: .init(source: web, identity: result.identity),
                 credentialRevision: try UsageAccountCredentialRevision.web(
@@ -392,7 +404,7 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
     ) throws {
         try Task.checkCancellation()
         guard store.accounts().contains(where: { $0.id == source.reference }),
-            loadSessionKey(source.reference) == sessionKey,
+            try loadSessionKey(source.reference) == sessionKey,
             usageOrganization(for: source) == organization,
             explicitUsageOrganization(for: source) == explicitOrganization
         else { throw UsageAccountFetchError.accountChanged }
@@ -405,7 +417,7 @@ final class ClaudeUsageAccountProvider: UsageAccountProvider, UsageAccountMenuBa
         let revision: String
         if source.role == .web {
             guard let stored = store.accounts().first(where: { $0.id == source.reference }),
-                let sessionKey = loadSessionKey(source.reference)
+                let sessionKey = try loadSessionKey(source.reference)
             else { throw UsageAccountFetchError.accountChanged }
             revision = try UsageAccountCredentialRevision.web(
                 sessionKey: sessionKey,
